@@ -1,0 +1,6 @@
+The Touchstone generator, its task templates, the generate and gate commands, and
+the generator tests are derived from the Apache-2.0-licensed Harbor task generator:
+https://github.com/saml212/harbor/tree/b8835d61dffb50a993dd23959ac8207dfd186136
+
+Touchstone adapted the Python generator, CLI integration, and tests. The survey
+and author templates are unchanged from that revision.

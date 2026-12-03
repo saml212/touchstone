@@ -8,7 +8,8 @@ version = "0.1.13"
 description = "Turn a company's running AI agent into a Harbor benchmark of its own work — capture, survey, review, train."
 readme = "README.md"
 requires-python = ">=3.12"
-license = "MIT"
+license = "MIT AND Apache-2.0"
+license-files = ["LICENSE", "touchstone/generate/LICENSE", "touchstone/generate/NOTICE"]
 authors = [{ name = "Sam Larson", email = "sam@pebbleml.com" }]
 dependencies = [
     "typer>=0.12",
@@ -19,6 +20,9 @@ dependencies = [
     "python-multipart>=0.0.9",
     "websockets>=12",
     "tomli-w>=1.2.0",
+    "harbor==0.23.0",
+    "pyyaml>=6.0.2",
+    "toml>=0.10.2",
 ]
 
 [project.optional-dependencies]

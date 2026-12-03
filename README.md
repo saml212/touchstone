@@ -21,7 +21,7 @@ account, no Touchstone servers. Open source. By Pebble ML.
 Horizontal by design: nothing in `touchstone/harbor/` knows about any one customer, product, or
 domain.
 
-## The five commands
+## Commands
 
 ```
 touchstone init                          # write touchstone.toml + the .touchstone/ db
@@ -30,6 +30,8 @@ touchstone survey <repo>                 # read-only: map the code, simulate its
 touchstone bench -m <provider/model>     # run a model over the dataset; print pass rate per task
 touchstone jobs                          # list Harbor job dirs with their pass rate per task
 touchstone serve                         # the standalone local UI (overview, tasks, trials, train)
+touchstone generate -e <env> -o <out> -a <agent>  # create and check tasks from an environment
+touchstone gate <task>                   # keep passing tasks and delete failed task directories
 touchstone review                        # opens the browser and starts the voice review (server included)
 touchstone train                         # turn finished jobs into distill + RL datasets
 ```

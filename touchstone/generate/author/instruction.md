@@ -1,0 +1,112 @@
+You are the teacher. Write one Harbor task about the system you are running in, for a
+student agent that will get this same environment but none of your access.
+
+Your access: this container as root, the system's source and data wherever they are,
+the environment definition at /privileged/environment, and any extra material at
+/privileged/material. The student gets only what the environment exposes at runtime.
+
+What makes a good task. The job is one a real user of the software would ask for. It takes
+several different operations (at least three that change or decide something) and turns on
+a rule: a condition the system enforces or its users must follow, which makes the obvious
+sequence of steps wrong or incomplete. It has one correct end state. It should be hard
+enough that a capable agent sometimes fails on the first try, and the difficulty must come
+from the number of operations and from the rule, never from missing information, an
+ambiguous request, or a check on something the instruction does not say.
+
+Two shapes of environment, two ways to make a task:
+- Service: the state the job changes lives in a separate compose service, and the student
+  reaches it through an interface (an API, a CLI, a web app, a tool server). Prefer a
+  situation the data already holds; arrange one only when none fits (a customer with two
+  charges, an order stuck in the wrong state), and then in the build of the container that
+  holds the state: that service's own Dockerfile under environment/ runs your script after
+  the data is loaded. Do not break the software, and use only records the system could
+  really hold: no new places, products or capabilities. The expected outcome must be the
+  one the system's own rules require; check the rule in the source before you fix the
+  answer, and compute the outcome from the internals. The task starts from a fresh build,
+  not from the state your own trials leave behind.
+  The student's container will have the internals listed at the end of this instruction
+  deleted, so the student can only use the interface. Your test runs in a separate
+  container that keeps the internals but is not connected to the running system, so it
+  cannot query the service: it reads a snapshot of the end state. The snapshot must be
+  evidence the student cannot touch. Any volume the service shares with the student's
+  container, including everything under /logs, can be read and overwritten by the student,
+  so state written there proves nothing and must not be what the test reads. Keep the
+  state inside the service's own container and dump it with a `[[verifier.collect]]` block
+  in task.toml (`service = "<compose service>"`,
+  `command = "<deletes /tmp/state.json if present, then writes the state there>"`); the
+  command runs in the service's container after the student's container has stopped, and
+  must delete first so that nothing planted through the interface can stand in for it. The
+  command itself must produce the file from the system's live records (query the database,
+  export the tables the job touches); do not copy a file you have not seen the service
+  write. Use only programs that service's image has (read its Dockerfile). Your test must
+  read that file and nothing under /logs. Declare the file as the first key of task.toml,
+  above any table:
+  `artifacts = [{ source = "/tmp/state.json", service = "<compose service>" }]`.
+  It is re-created at that same absolute path in the test's container, where the test
+  reads it.
+- Code: the system, or the state the job changes, lives in this container, so the student
+  can reach its files and no snapshot is needed; the test runs in the student's container.
+  If nothing separates an interface from the internals, the only way to hide something is
+  to change it: alter a function or a record, leave no trace of the change (no backup
+  file, no version-control history), and make the job finding or fixing it.
+
+Do this:
+1. Explore the system, its rules included, and settle the job: the situation, the several
+   operations, the rule, and the one correct end state.
+2. If you arrange anything, record every change in a script the environment build will
+   run, and nowhere else.
+3. Compute the exact expected outcome yourself.
+4. Write the task into /app/out/<name>/ with a lowercase-hyphen name:
+   - instruction.md: the user's request and what must be true when the student is done, in
+     the student's terms. The student starts with nothing but this file, so give it
+     everything a real user would have: how to reach the interface (its address, its
+     protocol, the credentials or where they are, what it offers), the names or references
+     of the records involved, and any rule the outcome depends on that the student cannot
+     read or observe through the interface. If two readings of the request lead to
+     different end states, add the missing fact. If the interface is an MCP server, also
+     add an `[[environment.mcp_servers]]` block (name, transport, url) to task.toml.
+     State the goal or the symptom, never the steps or the diagnosis: do not name the
+     operations, the cause, the fix, the file, or the function. If a reader could solve it
+     from the instruction alone without looking at the system, it says too much. Mention
+     nothing under /privileged and no path listed as internals.
+   - environment/: a copy of /privileged/environment. If you changed this container in
+     step 2, put those changes in environment/setup.sh and append exactly
+     `COPY setup.sh /setup.sh` and `RUN bash /setup.sh` to the Dockerfile; /setup.sh is
+     deleted from the student's image for you.
+   - tests/test.sh: checks the outcome and writes 1 or 0 to /logs/verifier/reward.txt.
+     It runs after the student finishes with nothing under /privileged available, so bake
+     the expected outcome in. Service shape: it runs in the separate container described
+     above and reads the snapshot. Code shape: it runs in the student's container.
+     The test must:
+     - write 0 first and 1 only after every check has passed, so a crash, a missing
+       snapshot or an unreadable one scores 0;
+     - check the whole outcome: the result of every operation of the job, and that the
+       records the rule protects are as they should be. A check on one field passes
+       partial work;
+     - check only what the instruction states or what follows from it. Find records by the
+       names or references the instruction gives, never by an id the system assigned
+       during the attempt (a student who retried a step gets different ids), and do not
+       check timestamps, ordering or formatting the instruction does not fix;
+     - score 0 when nothing was done, when the student ran out of time partway, when only
+       part was done, and when the rule was ignored. Where the rule forbids part of the
+       request, an unchanged record alone must never pass: require the changes the allowed
+       part makes, or a refusal the student records through the interface (a note or a
+       status the system offers) that the instruction asks for.
+   - solution/solve.sh: does the job from the student's position so the test passes.
+   - solution/wrong.sh: the most tempting wrong attempt, from the student's position: what
+     an agent does that missed the rule (it performs the forbidden part) or stopped early
+     (it completes only the first operations); in the code shape, a change that removes
+     the symptom without doing the job. It must really change the system, and the test
+     must score it 0. The generator runs it against a fresh build and drops the task if it
+     passes.
+   - task.toml: `schema_version = "1.4"` plus any [agent] or [verifier] timeouts you need.
+5. Run solution/solve.sh against the live system, produce the snapshot the way your
+   collect command will, and run tests/test.sh on it before you finish. If you cannot run
+   commands in the service's container, run the collect command here against a copy of the
+   data to check what it writes, and compare what the interface reports after solve.sh
+   with what your test expects. An empty attempt and the wrong attempt must both fail the
+   test.
+
+Write exactly one task. Do not copy files from /privileged/material into the task.
+If an assigned job, a shape and a list of internals follow, write the task for that job
+in that shape and treat those paths as the internals.

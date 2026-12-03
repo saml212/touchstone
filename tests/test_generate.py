@@ -1,0 +1,857 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from Harbor's generator tests to exercise the Touchstone package and CLI.
+import json
+import tomllib
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from harbor.models.job.config import JobConfig
+from typer.testing import CliRunner
+
+from touchstone.cli import app
+from touchstone.generate import generator as g
+
+
+def _env(tmp_path: Path) -> Path:
+    env = tmp_path / "shop" / "environment"
+    env.mkdir(parents=True)
+    (env / "Dockerfile").write_text("FROM python:3.13\n")
+    return tmp_path / "shop"
+
+
+ART = 'artifacts = [{ source = "/tmp/state.json", service = "svc" }]\n'
+
+
+def _task(root: Path, name: str, **files: str) -> Path:
+    task = root / name
+    for rel, text in {
+        "instruction.md": "do it",
+        "task.toml": 'schema_version = "1.4"\n' + ART,
+        "environment/Dockerfile": "FROM python:3.13\n",
+        "tests/test.sh": "cat /tmp/state.json; echo 1 > /logs/verifier/reward.txt\n",
+        "solution/solve.sh": "true\n",
+        **files,
+    }.items():
+        (task / rel).parent.mkdir(parents=True, exist_ok=True)
+        (task / rel).write_text(text)
+    return task
+
+
+def _trial(
+    task: str | Path, agent: str, reward: float | None, error: str | None = None,
+    *, task_name: str | None = None,
+):
+    path = Path(task)
+    return NS(
+        task_name=task_name or path.name,
+        trial_name=f"{path.name}__{agent}",
+        config=NS(task=NS(path=path), agent=NS(name=agent)),
+        verifier_result=None if reward is None else NS(rewards={"reward": reward}),
+        exception_info=None if error is None else NS(exception_message=error),
+    )
+
+
+def _job(tmp_path: Path, trials):
+    job = NS(
+        job_dir=tmp_path / "jobs" / "j",
+        run=AsyncMock(return_value=NS(trial_results=trials)),
+    )
+    return AsyncMock(return_value=job), job
+
+
+class TestAuthor:
+    @pytest.mark.asyncio
+    async def test_builds_authoring_task_and_returns_produced_dirs(self, tmp_path):
+        env = _env(tmp_path)
+        trial = _trial("shop-1", "claude-code", 1.0)
+        create, job = _job(tmp_path, [trial])
+        produced_root = job.job_dir / trial.trial_name / "artifacts" / "out"
+        _task(produced_root, "refund-twice", **{"solution/wrong.sh": "false\n"})
+        _task(produced_root, "no-wrong-attempt")
+        (produced_root / "half-written" / "environment").mkdir(parents=True)
+        with patch.object(g.Job, "create", create):
+            produced, job_dir = await g.author(
+                env,
+                "claude-code",
+                None,
+                tmp_path / "docs",
+                ["", ""],
+                "docker",
+                tmp_path / "jobs",
+                True,
+            )
+        config = create.call_args.args[0]
+        assert [t.path.name for t in config.tasks] == ["shop-1", "shop-2"]
+        assert config.n_concurrent_trials == JobConfig().n_concurrent_trials
+        task_dir = config.tasks[0].path
+        assert (task_dir / "instruction.md").read_text() == (
+            g.TEMPLATE / "instruction.md"
+        ).read_text()
+        assert (
+            task_dir / "environment" / "Dockerfile"
+        ).read_text() == "FROM python:3.13\n"
+        assert config.n_attempts == 1
+        assert [m["target"] for m in config.environment.mounts] == [
+            "/privileged/environment",
+            "/privileged/material",
+        ]
+        assert all(m["read_only"] for m in config.environment.mounts)
+        assert produced == [produced_root / "refund-twice"]
+        assert job_dir == job.job_dir
+        check = (g.TEMPLATE / "tests" / "test.sh").read_text()
+        assert all(f in check for f in g.REQUIRED)
+
+    @pytest.mark.asyncio
+    async def test_sets_concurrency_when_asked(self, tmp_path):
+        env = _env(tmp_path)
+        create, _ = _job(tmp_path, [])
+        with patch.object(g.Job, "create", create):
+            await g.author(
+                env, "x", None, None, [""], "docker", tmp_path / "jobs", True, 6
+            )
+        assert create.call_args.args[0].n_concurrent_trials == 6
+
+    @pytest.mark.asyncio
+    async def test_rejects_env_without_dockerfile(self, tmp_path):
+        with pytest.raises(ValueError, match="Dockerfile"):
+            await g.author(
+                tmp_path, "claude-code", None, None, [""], "docker", None, True
+            )
+
+
+class TestCollect:
+    def test_copies_and_suffixes_name_collisions(self, tmp_path):
+        a = _task(tmp_path / "p1", "refund")
+        b = _task(tmp_path / "p2", "refund")
+        kept = g.collect([a, b], tmp_path / "out", None)
+        assert [k.name for k in kept] == ["refund", "refund-2"]
+        assert (kept[1] / "tests" / "test.sh").exists()
+
+    def test_rejects_bad_name_and_copied_material(self, tmp_path):
+        material = tmp_path / "m"
+        material.mkdir()
+        (material / "secret.txt").write_text("SECRET")
+        with pytest.raises(ValueError, match="bad task name"):
+            g.collect([_task(tmp_path / "p", "Refund_1")], tmp_path / "out", None)
+        leak = _task(tmp_path / "q", "leaky", **{"notes.txt": "SECRET"})
+        with pytest.raises(ValueError, match="verbatim"):
+            g.collect([leak], tmp_path / "out", material)
+        assert not (tmp_path / "out" / "leaky").exists()
+
+    def test_an_empty_material_file_bans_nothing(self, tmp_path):
+        material = tmp_path / "m"
+        material.mkdir()
+        (material / "__init__.py").write_text("")
+        task = _task(tmp_path / "p", "t", **{"environment/__init__.py": ""})
+        assert g.collect([task], tmp_path / "out", material)
+
+    def test_ignores_symlinks_out_of_the_task(self, tmp_path):
+        task = _task(tmp_path / "p", "linky")
+        (tmp_path / "outside.txt").write_text("x")
+        (task / "link.txt").symlink_to(tmp_path / "outside.txt")
+        (kept,) = g.collect([task], tmp_path / "out", None)
+        assert not (kept / "link.txt").exists()
+
+
+class TestGate:
+    @pytest.mark.asyncio
+    async def test_uses_the_trial_source_path_for_a_namespaced_task(self, tmp_path):
+        task = _task(tmp_path, "local-copy", **{"solution/wrong.sh": "true\n"})
+
+        async def create(config):
+            path = config.tasks[0].path
+            trials = [
+                _trial(path, agent.name, float(path == task and agent.name == "oracle"),
+                       task_name="inventory/create-location")
+                for agent in config.agents
+            ]
+            return NS(
+                job_dir=tmp_path / "job",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([task], "docker", tmp_path / "jobs", True)
+
+        assert verdicts[task] == {
+            "kept": True,
+            "rewards": {"oracle": 1.0, "nop": 0.0, "wrong": 0.0},
+        }
+
+    @pytest.mark.asyncio
+    async def test_keeps_passing_tasks_and_deletes_failing_ones(self, tmp_path):
+        good, bad = _task(tmp_path, "good"), _task(tmp_path, "bad")
+        create, job = _job(
+            tmp_path,
+            [
+                _trial(good, "oracle", 1.0),
+                _trial(good, "nop", 0.0),
+                _trial(bad, "oracle", 1.0),
+                _trial(bad, "nop", 1.0),
+            ],
+        )
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate(
+                [good, bad], "docker", None, True, {"agent": "claude-code"}
+            )
+        assert verdicts[good] == {"kept": True, "rewards": {"oracle": 1.0, "nop": 0.0}}
+        manifest = json.loads((good / "generation.json").read_text())
+        assert manifest["agent"] == "claude-code"
+        assert manifest["rewards"] == {"oracle": 1.0, "nop": 0.0}
+        assert verdicts[bad]["reason"] == "nop scored 1.0"
+        assert not bad.exists()
+
+    @pytest.mark.asyncio
+    async def test_reports_a_trial_exception_instead_of_a_score(self, tmp_path):
+        task = _task(tmp_path, "broken")
+        create, _ = _job(
+            tmp_path,
+            [
+                _trial(task, "oracle", None, "build failed"),
+                _trial(task, "nop", 0.0),
+            ],
+        )
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([task], "docker", None, True)
+        assert verdicts[task]["reason"] == "oracle raised: build failed"
+        assert not task.exists()
+
+    @pytest.mark.asyncio
+    async def test_drops_a_task_whose_oracle_raised_but_scored(self, tmp_path):
+        task = _task(tmp_path, "slow")
+        create, _ = _job(
+            tmp_path,
+            [_trial(task, "oracle", 1.0, "timed out"), _trial(task, "nop", 0.0)],
+        )
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([task], "docker", None, True)
+        assert verdicts[task]["reason"] == "oracle raised: timed out"
+        assert not task.exists()
+
+    @pytest.mark.asyncio
+    async def test_runs_the_wrong_attempt_and_drops_tasks_it_passes(self, tmp_path):
+        wrong = {"solution/wrong.sh": "echo partial\n"}
+        tasks = [_task(tmp_path, n, **wrong) for n in ("strict", "lax", "dead")]
+        plain = _task(tmp_path, "plain")
+        strict, lax, dead = tasks
+        first = [
+            _trial(t, a, r)
+            for t in (strict, lax, plain)
+            for a, r in (("oracle", 1.0), ("nop", 0.0))
+        ] + [_trial(dead, "oracle", 0.0), _trial(dead, "nop", 0.0)]
+        seen = {}
+
+        async def create(config):
+            twins = len(seen) == 1
+            seen[twins] = config
+            if twins:  # the twin dirs exist only while the second job runs
+                seen["solve"] = [
+                    (t.path / "solution" / "solve.sh").read_text() for t in config.tasks
+                ]
+            results = (
+                [_trial(t.path, "oracle", float(t.path.name == "lax")) for t in config.tasks]
+                if twins
+                else first
+            )
+            return NS(
+                job_dir=tmp_path / "jobs" / ("w" if twins else "j"),
+                run=AsyncMock(return_value=NS(trial_results=results)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([*tasks, plain], "docker", tmp_path / "jobs", True)
+        assert [a.name for a in seen[True].agents] == ["oracle"]
+        assert [t.path.name for t in seen[True].tasks] == ["strict", "lax"]
+        assert seen["solve"] == ["echo partial\n"] * 2
+        assert not seen[True].tasks[0].path.exists()
+        assert (strict / "solution" / "solve.sh").read_text() == "true\n"
+        assert verdicts[strict]["rewards"] == {"oracle": 1.0, "nop": 0.0, "wrong": 0.0}
+        assert (
+            json.loads((strict / "generation.json").read_text())["rewards"]["wrong"]
+            == 0.0
+        )
+        assert verdicts[lax]["reason"].startswith("wrong attempt scored 1.0")
+        assert not lax.exists() and not dead.exists()
+        assert verdicts[plain] == {"kept": True, "rewards": {"oracle": 1.0, "nop": 0.0}}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reward", [None, 0.0])
+    async def test_drops_a_task_whose_wrong_attempt_raised(self, tmp_path, reward):
+        task = _task(tmp_path, "t", **{"solution/wrong.sh": "x\n"})
+
+        async def create(config):
+            path = config.tasks[0].path
+            trials = (
+                [_trial(path, "oracle", 1.0), _trial(path, "nop", 0.0)]
+                if path == task else [_trial(path, "oracle", reward, "build failed")]
+            )
+            return NS(
+                job_dir=tmp_path / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([task], "docker", tmp_path / "jobs", True)
+        assert verdicts[task]["reason"].startswith("wrong attempt raised: build failed")
+
+
+class TestCli:
+    def test_generate_exits_nonzero_when_nothing_is_kept(self, tmp_path):
+        env = _env(tmp_path)
+        plan = {
+            "shape": "code",
+            "internals": [],
+            "jobs": [{"name": "a", "description": "d"}],
+        }
+        with (
+            patch(
+                "touchstone.generate.generator.survey",
+                AsyncMock(return_value=(plan, tmp_path / "s")),
+            ),
+            patch(
+                "touchstone.generate.generator.author",
+                AsyncMock(return_value=([], tmp_path / "j")),
+            ),
+            patch("touchstone.generate.generator.gate", AsyncMock()),
+        ):
+            result = CliRunner().invoke(
+                app,
+                [
+                    "generate",
+                    "-e",
+                    str(env),
+                    "-o",
+                    str(tmp_path / "out"),
+                    "-a",
+                    "claude-code",
+                ],
+            )
+        assert result.exit_code == 1
+        assert "No task written" in result.output
+
+    def test_gate_prints_verdicts(self, tmp_path):
+        task = _task(tmp_path, "t")
+        fake = AsyncMock(
+            return_value={task: {"kept": False, "reason": "nop scored 1.0", "job": "j"}}
+        )
+        with patch("touchstone.generate.generator.gate", fake):
+            result = CliRunner().invoke(app, ["gate", str(task)])
+        assert result.exit_code == 1
+        assert "Dropped: t: nop scored 1.0" in result.output
+
+
+class TestHardening:
+    @pytest.mark.asyncio
+    async def test_each_author_run_gets_its_own_task_dir(self, tmp_path):
+        env = _env(tmp_path)
+        create, _ = _job(tmp_path, [])
+        with patch.object(g.Job, "create", create):
+            await g.author(
+                env, "claude-code", None, None, [""], "docker", tmp_path / "jobs", True
+            )
+            await g.author(
+                env, "claude-code", None, None, [""], "docker", tmp_path / "jobs", True
+            )
+        first, second = (c.args[0].tasks[0].path for c in create.call_args_list)
+        assert first != second and first.exists() and second.exists()
+
+    @pytest.mark.asyncio
+    async def test_gate_refuses_duplicate_task_names(self, tmp_path):
+        a, b = _task(tmp_path / "x", "same"), _task(tmp_path / "y", "same")
+        with pytest.raises(ValueError, match="unique"):
+            await g.gate([a, b], "docker", None, True)
+
+    def test_material_hashes_skip_symlinks_and_key_by_relative_path(self, tmp_path):
+        material = tmp_path / "m"
+        (material / "sub").mkdir(parents=True)
+        (material / "sub" / "a.txt").write_text("a")
+        (tmp_path / "outside").write_text("x")
+        (material / "link").symlink_to(tmp_path / "outside")
+        assert list(g.material_hashes(material)) == ["sub/a.txt"]
+        assert g.material_hashes(None) == {}
+
+
+def _survey_json(**over):
+    return json.dumps(
+        {
+            "shape": "service",
+            "internals": ["/opt/sys/src", "/opt/sys/data"],
+            "jobs": [{"name": f"job-{i}", "description": f"do {i}"} for i in range(5)],
+            **over,
+        }
+    )
+
+
+class TestSurvey:
+    @pytest.mark.asyncio
+    async def test_runs_survey_template_and_reads_survey_json(self, tmp_path):
+        env = _env(tmp_path)
+        trial = _trial("shop", "claude-code", 1.0)
+        create, job = _job(tmp_path, [trial])
+        out = job.job_dir / trial.trial_name / "artifacts" / "out"
+        out.mkdir(parents=True)
+        (out / "survey.json").write_text(_survey_json())
+        with patch.object(g.Job, "create", create):
+            plan, job_dir = await g.survey(
+                env, "claude-code", None, None, "docker", tmp_path / "jobs", True
+            )
+        assert plan["internals"] == ["/opt/sys/src", "/opt/sys/data"]
+        assert job_dir == job.job_dir
+        task = create.call_args.args[0].tasks[0].path
+        assert task.name == "shop-1"
+        assert (task / "instruction.md").read_text().startswith("You are surveying")
+        assert (task / "environment" / "Dockerfile").exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reward, text", [(0.0, _survey_json()), (1.0, "not json"), (1.0, None)]
+    )
+    async def test_raises_unless_the_run_scored_and_wrote_a_survey(
+        self, tmp_path, reward, text
+    ):
+        env = _env(tmp_path)
+        trial = _trial("shop", "claude-code", reward)
+        create, job = _job(tmp_path, [trial])
+        if text is not None:
+            out = job.job_dir / trial.trial_name / "artifacts" / "out"
+            out.mkdir(parents=True)
+            (out / "survey.json").write_text(text)
+        with (
+            patch.object(g.Job, "create", create),
+            pytest.raises(ValueError, match="survey"),
+        ):
+            await g.survey(
+                env, "claude-code", None, None, "docker", tmp_path / "jobs", True
+            )
+
+    @pytest.mark.parametrize(
+        "over",
+        [
+            {"jobs": [{"name": "only", "description": "d"}]},
+            {"internals": ["relative/path"]},
+            {"internals": ["/"]},
+            {"internals": ["//"]},
+            {"internals": ["/opt/x/../.."]},
+            {"internals": ["/privileged/environment"]},
+            {"internals": ["/logs"]},
+            {"internals": ["/opt/x'\\nRUN echo pwned\\n#"]},
+            {"internals": {"/opt/x": 1}},
+            {"internals": [3]},
+            {"jobs": {"name": "x"}},
+            {"jobs": [{"name": 3, "description": "d"}] * 5},
+            {"shape": "other"},
+            {"jobs": [{"name": "Bad Name", "description": "d"}] * 5},
+            {"jobs": [{"name": "same", "description": "d"}] * 5},
+            {"jobs": [{"name": f"j{i}", "description": " "} for i in range(5)]},
+        ],
+    )
+    def test_check_survey_rejects_incomplete_surveys(self, over):
+        with pytest.raises(ValueError):
+            g.check_survey(json.loads(_survey_json(**over)))
+
+    def test_check_survey_drops_internals_for_the_code_shape(self):
+        plan = g.check_survey(json.loads(_survey_json(shape="code")))
+        assert plan["internals"] == []
+        assert g.check_survey(json.loads(_survey_json()))["internals"] == [
+            "/opt/sys/src",
+            "/opt/sys/data",
+        ]
+
+
+class TestAuthorAddenda:
+    @pytest.mark.asyncio
+    async def test_one_task_per_addendum_with_a_single_attempt_each(self, tmp_path):
+        env = _env(tmp_path)
+        create, _ = _job(
+            tmp_path,
+            [
+                _trial("shop-1", "claude-code", 1.0),
+                _trial("shop-2", "claude-code", 1.0),
+            ],
+        )
+        with patch.object(g.Job, "create", create):
+            await g.author(
+                env,
+                "claude-code",
+                None,
+                None,
+                [
+                    "Assigned job: a: do a\nInternals: /opt/x",
+                    "Assigned job: b: do b\nInternals: /opt/x",
+                ],
+                "docker",
+                tmp_path / "jobs",
+                True,
+            )
+        config = create.call_args.args[0]
+        assert config.n_attempts == 1
+        assert [t.path.name for t in config.tasks] == ["shop-1", "shop-2"]
+        texts = [(t.path / "instruction.md").read_text() for t in config.tasks]
+        assert texts[0].endswith("Assigned job: a: do a\nInternals: /opt/x\n")
+        assert "Assigned job: b" in texts[1] and "Assigned job: a" not in texts[1]
+
+
+class TestFence:
+    def test_strips_student_image_and_keeps_verifier_image(self, tmp_path):
+        dockerfile = "FROM python:3.13\nCOPY db.json /app/db.json\n"
+        task = _task(
+            tmp_path,
+            "t",
+            **{
+                "environment/Dockerfile": dockerfile,
+                "environment/db.json": "{}",
+                "environment/docker-compose.yaml": "services: {}\n",
+                "task.toml": 'schema_version = "1.4"\n'
+                + ART
+                + "\n[verifier]\ntimeout_sec = 120.0",
+            },
+        )
+        g.fence(task, ["/app/db.json", "/opt/it's"])
+        assert (task / "tests" / "Dockerfile").read_text() == (
+            dockerfile + "\nCOPY --chmod=755 . /tests/\n"
+        )
+        assert (task / "tests" / "db.json").exists()
+        assert (task / "tests" / "test.sh").exists()
+        assert not (task / "tests" / "docker-compose.yaml").exists()
+        assert (task / "environment" / "Dockerfile").read_text() == (
+            dockerfile + "\nRUN rm -rf -- '/app/db.json' '/opt/it'\\''s'\n"
+        )
+        cfg = tomllib.loads((task / "task.toml").read_text())
+        assert cfg["verifier"] == {"timeout_sec": 120.0, "environment_mode": "separate"}
+
+    def test_strips_as_root_and_restores_the_image_user(self, tmp_path):
+        task = _task(
+            tmp_path, "t", **{"environment/Dockerfile": "FROM x\nUSER app\nCMD true\n"}
+        )
+        g.fence(task, ["/srv/data"])
+        assert (
+            (task / "environment" / "Dockerfile")
+            .read_text()
+            .endswith("\nUSER root\nRUN rm -rf -- '/srv/data'\nUSER app\n")
+        )
+
+    def test_fences_a_snapshot_task_without_internals(self, tmp_path):
+        task = _task(tmp_path, "t")
+        before = (task / "environment" / "Dockerfile").read_text()
+        g.fence(task, [])
+        assert (task / "environment" / "Dockerfile").read_text() == before
+        assert (task / "tests" / "Dockerfile").read_text() == (
+            before + "\nCOPY --chmod=755 . /tests/\n"
+        )
+        cfg = tomllib.loads((task / "task.toml").read_text())
+        assert cfg["verifier"]["environment_mode"] == "separate"
+
+    def test_is_a_noop_for_the_code_shape(self, tmp_path):
+        task = _task(tmp_path, "t", **{"task.toml": 'schema_version = "1.4"\n'})
+        before = (task / "environment" / "Dockerfile").read_text()
+        g.fence(task, [])
+        assert (task / "environment" / "Dockerfile").read_text() == before
+        assert not (task / "tests" / "Dockerfile").exists()
+        assert "verifier" not in tomllib.loads((task / "task.toml").read_text())
+
+    def test_normalizes_a_collect_table_without_internals(self, tmp_path):
+        task = _task(
+            tmp_path,
+            "t",
+            **{
+                "task.toml": 'schema_version = "1.4"\n'
+                + ART
+                + '\n[verifier.collect]\nservice = "svc"\ncommand = "true"\n'
+            },
+        )
+        g.fence(task, [])
+        cfg = tomllib.loads((task / "task.toml").read_text())
+        assert cfg["verifier"]["collect"] == [{"service": "svc", "command": "true"}]
+        assert cfg["verifier"]["environment_mode"] == "separate"
+
+    def test_sets_the_mode_in_an_inline_verifier_table_and_keeps_the_rest(
+        self, tmp_path
+    ):
+        collect_cmd = (
+            "rm -f /tmp/state.json && echo '{\"a\": 1}' > /tmp/state.json"
+        )
+        toml_text = (
+            'schema_version = "1.4"\n'
+            + ART
+            + "verifier = { timeout_sec = 1, collect = [{ service = 'svc', "
+            + f'command = {json.dumps(collect_cmd)} }}] }}\n'
+            + '[[environment.mcp_servers]]\nname = "m"\ntransport = "streamable-http"\n'
+            + 'url = "http://svc:8000/mcp"\n'
+        )
+        task = _task(tmp_path, "t", **{"task.toml": toml_text})
+        want = tomllib.loads(toml_text)
+        g.fence(task, ["/opt/x"])
+        cfg = tomllib.loads((task / "task.toml").read_text())
+        assert cfg.pop("agent") == {"timeout_sec": 1800.0}
+        assert cfg["verifier"].pop("environment_mode") == "separate"
+        assert cfg == want
+
+    @pytest.mark.parametrize(
+        "extra, match",
+        [
+            ('[verifier.environment]\ndocker_image = "x"\n', "bypass the fence"),
+            ("[verifier\n", "does not parse"),
+        ],
+    )
+    def test_leaves_the_task_untouched_when_it_refuses(self, tmp_path, extra, match):
+        toml_text = 'schema_version = "1.4"\n' + ART + extra
+        task = _task(tmp_path, "t", **{"task.toml": toml_text})
+        with pytest.raises(ValueError, match=match):
+            g.fence(task, ["/opt/x"])
+        assert (task / "task.toml").read_text() == toml_text
+        assert not (task / "tests" / "Dockerfile").exists()
+        assert "rm -rf" not in (task / "environment" / "Dockerfile").read_text()
+
+    def test_a_service_task_without_a_snapshot_is_refused(self, tmp_path):
+        toml_text = 'schema_version = "1.4"\n'
+        task = _task(tmp_path, "t", **{"task.toml": toml_text})
+        with pytest.raises(ValueError, match="cannot touch"):
+            g.fence(task, [], True)
+        g.fence(task, [])  # the same task is fine as the code shape
+        assert (task / "task.toml").read_text() == toml_text
+
+    @pytest.mark.parametrize("named", ["/opt/x/rules.md", "/privileged/material"])
+    def test_refuses_an_instruction_naming_what_the_student_lacks(
+        self, tmp_path, named
+    ):
+        task = _task(tmp_path, "t", **{"instruction.md": f"read {named} first"})
+        with pytest.raises(ValueError, match="will not have"):
+            g.fence(task, ["/opt/x"])
+        assert not (task / "tests" / "Dockerfile").exists()
+
+    def test_deletes_the_setup_script_from_a_code_shape_image(self, tmp_path):
+        dockerfile = "FROM x\nUSER app\nCOPY setup.sh /setup.sh\nRUN bash /setup.sh\n"
+        task = _task(
+            tmp_path,
+            "t",
+            **{
+                "task.toml": 'schema_version = "1.4"\n',
+                "environment/Dockerfile": dockerfile,
+                "environment/setup.sh": "sed -i s/a/b/ /app/f.py\n",
+            },
+        )
+        g.fence(task, [])
+        assert (task / "environment" / "Dockerfile").read_text() == (
+            dockerfile + "\nUSER root\nRUN rm -rf -- '/setup.sh'\nUSER app\n"
+        )
+        assert not (task / "tests" / "Dockerfile").exists()
+        assert (task / "task.toml").read_text() == 'schema_version = "1.4"\n'
+
+    def test_deletes_the_setup_script_with_the_internals(self, tmp_path):
+        task = _task(tmp_path, "t", **{"environment/setup.sh": "true\n"})
+        g.fence(task, ["/opt/x"])
+        assert (
+            (task / "environment" / "Dockerfile")
+            .read_text()
+            .endswith("RUN rm -rf -- '/opt/x' '/setup.sh'\n")
+        )
+        assert "rm -rf" not in (task / "tests" / "Dockerfile").read_text()
+
+    @pytest.mark.parametrize(
+        "artifacts",
+        [
+            "",
+            'artifacts = [{ source = "/logs/agent/state.json", service = "svc" }]\n',
+            'artifacts = [{ source = "/tmp/state.json" }]\n',
+            'artifacts = [{ source = "/tmp/state.json", service = "main" }]\n',
+            'artifacts = ["/tmp/state.json"]\n',
+        ],
+    )
+    def test_refuses_snapshots_the_student_can_touch(self, tmp_path, artifacts):
+        task = _task(
+            tmp_path, "t", **{"task.toml": 'schema_version = "1.4"\n' + artifacts}
+        )
+        with pytest.raises(ValueError, match="cannot touch"):
+            g.fence(task, ["/opt/x"])
+        assert not (task / "tests" / "Dockerfile").exists()
+
+    @pytest.mark.parametrize(
+        "compose, test",
+        [
+            (
+                "services:\n  svc:\n    volumes:\n"
+                "      - ${HOST_AGENT_LOGS_PATH}:/tmp\n",
+                "cat /tmp/state.json\n",
+            ),
+            (
+                "services:\n  svc:\n    volumes:\n"
+                "      - type: bind\n        source: ./x\n        target: /tmp/\n",
+                "cat /tmp/state.json\n",
+            ),
+            ("services:\n  svc:\n    volumes_from: [main]\n", "cat /tmp/state.json\n"),
+            ("services:\n  svc: {}\n", "cat /logs/agent/state.json\n"),
+            ("services:\n  svc: {}\n", "cat /logs/artifacts/state.json\n"),
+            ("services:\n  svc: {}\n", "echo 1\n"),
+        ],
+    )
+    def test_refuses_mounted_or_unread_snapshots(self, tmp_path, compose, test):
+        task = _task(
+            tmp_path,
+            "t",
+            **{"environment/docker-compose.yaml": compose, "tests/test.sh": test},
+        )
+        with pytest.raises(ValueError, match="cannot touch"):
+            g.fence(task, ["/opt/x"])
+
+    def test_accepts_the_artifacts_table_form_and_a_private_sidecar_path(
+        self, tmp_path
+    ):
+        task = _task(
+            tmp_path,
+            "t",
+            **{
+                "task.toml": (
+                    'schema_version = "1.4"\n'
+                    '[[artifacts]]\nsource = "/var/x/state.json"\nservice = "svc"\n'
+                ),
+                "environment/docker-compose.yaml": (
+                    "services:\n  svc:\n    volumes:\n      - ./data:/data\n"
+                ),
+                "tests/test.sh": "cat /var/x/state.json\n",
+            },
+        )
+        g.fence(task, ["/opt/x"])
+        assert (task / "tests" / "Dockerfile").exists()
+
+    def test_normalizes_a_collect_table_into_the_list(self, tmp_path):
+        task = _task(
+            tmp_path,
+            "t",
+            **{
+                "task.toml": 'schema_version = "1.4"\n'
+                + ART
+                + '[verifier.collect]\nservice = "svc"\ncommand = "true"\n'
+            },
+        )
+        g.fence(task, ["/opt/x"])
+        cfg = tomllib.loads((task / "task.toml").read_text())
+        assert cfg["verifier"]["collect"] == [{"service": "svc", "command": "true"}]
+        assert cfg["verifier"]["environment_mode"] == "separate"
+
+    def test_refuses_a_task_toml_harbor_would_not_load(self, tmp_path):
+        task = _task(
+            tmp_path,
+            "t",
+            **{
+                "task.toml": 'schema_version = "1.4"\n'
+                + ART
+                + "[agent]\ntimeout_sec = 'x'\n"
+            },
+        )
+        with pytest.raises(ValueError, match="valid Harbor task config"):
+            g.fence(task, ["/opt/x"])
+        assert not (task / "tests" / "Dockerfile").exists()
+
+    @pytest.mark.parametrize(
+        "toml_text, want",
+        [
+            ('schema_version = "1.4"\n' + ART, 1800.0),
+            ('schema_version = "1.4"\n' + ART + "[agent]\nmax_steps = 5\n", 1800.0),
+            (
+                'schema_version = "1.4"\n' + ART + "[agent]\ntimeout_sec = 300.0\n",
+                300.0,
+            ),
+        ],
+    )
+    def test_gives_the_student_an_agent_timeout(self, tmp_path, toml_text, want):
+        task = _task(tmp_path, "t", **{"task.toml": toml_text})
+        g.fence(task, ["/opt/x"])
+        cfg = tomllib.loads((task / "task.toml").read_text())
+        assert cfg["agent"]["timeout_sec"] == want
+        assert cfg["verifier"]["environment_mode"] == "separate"
+
+
+class TestGenerateWiring:
+    def test_drops_tasks_the_fence_rejects_and_gates_the_rest(self, tmp_path):
+        env = _env(tmp_path)
+        plan = g.check_survey(json.loads(_survey_json()))
+        good = _task(tmp_path / "out", "job-0")
+        bad = _task(tmp_path / "out", "job-1", **{"environment/test.sh": "x\n"})
+        material = tmp_path / "m"
+        material.mkdir()
+        (material / "key.txt").write_text("SECRET")
+        leaky = _task(tmp_path / "out", "leaky", **{"tests/key.txt": "SECRET"})
+        gate = AsyncMock(return_value={good: {"kept": True, "rewards": {}}})
+        with (
+            patch(
+                "touchstone.generate.generator.survey",
+                AsyncMock(return_value=(plan, tmp_path / "s")),
+            ),
+            patch(
+                "touchstone.generate.generator.author",
+                AsyncMock(return_value=([leaky, good, bad], tmp_path / "j")),
+            ),
+            patch("touchstone.generate.generator.gate", gate),
+        ):
+            result = CliRunner().invoke(
+                app,
+                [
+                    "generate",
+                    "-e",
+                    str(env),
+                    "-o",
+                    str(tmp_path / "out2"),
+                    "-a",
+                    "x",
+                    "-n",
+                    "2",
+                    "--from",
+                    str(material),
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        assert [t.name for t in gate.call_args.args[0]] == ["job-0"]
+        assert not (tmp_path / "out2" / "job-1").exists()
+        assert not (tmp_path / "out2" / "leaky").exists()
+        assert "overwrite" in result.output and "verbatim" in result.output
+
+    @pytest.mark.parametrize(
+        "shape, n, want_addenda, want_internals",
+        [
+            ("service", 3, 3, ["/opt/sys/src", "/opt/sys/data"]),
+            ("service", 7, 7, ["/opt/sys/src", "/opt/sys/data"]),
+            ("service", None, 5, ["/opt/sys/src", "/opt/sys/data"]),
+            ("code", 2, 2, []),
+        ],
+    )
+    def test_assigns_jobs_round_robin_and_fences_only_services(
+        self, tmp_path, shape, n, want_addenda, want_internals
+    ):
+        env = _env(tmp_path)
+        plan = g.check_survey(json.loads(_survey_json(shape=shape)))
+        task = _task(tmp_path / "out", "job-0")
+        author = AsyncMock(return_value=([task], tmp_path / "j"))
+        fence = patch("touchstone.generate.generator.fence")
+        gate = AsyncMock(
+            return_value={task: {"kept": True, "rewards": {"oracle": 1.0, "nop": 0.0}}}
+        )
+        with (
+            patch(
+                "touchstone.generate.generator.survey",
+                AsyncMock(return_value=(plan, tmp_path / "s")),
+            ),
+            patch("touchstone.generate.generator.author", author),
+            fence as fenced,
+            patch("touchstone.generate.generator.gate", gate),
+        ):
+            args = [
+                "generate",
+                "-e",
+                str(env),
+                "-o",
+                str(tmp_path / "out2"),
+                "-a",
+                "x",
+            ]
+            result = CliRunner().invoke(app, args + (["-n", str(n)] if n else []))
+        assert result.exit_code == 0, result.output
+        addenda = author.call_args.args[4]
+        assert len(addenda) == want_addenda
+        assert [a.split(":")[1].strip() for a in addenda] == [
+            f"job-{i % 5}" for i in range(want_addenda)
+        ]
+        assert fenced.call_args.args[1:] == (want_internals, shape == "service")
+        assert all(a.split("\n")[1] == f"Shape: {shape}" for a in addenda)
+        assert gate.call_args.args[4]["survey"] == plan

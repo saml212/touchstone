@@ -214,7 +214,7 @@ def serve(
 # Register the remaining top-level commands. Imported last so `app` and the shared helpers above
 # already exist when each module binds onto them. The doctor rows are re-exported for callers that
 # reach them by name (e.g. tests) now that the command lives in its own module.
-from . import bench, doctor, review, survey, train  # noqa: E402,F401
+from . import bench, doctor, generate, review, survey, train  # noqa: E402,F401
 from .doctor import (  # noqa: E402,F401
     _docker_row,
     _harbor_host_docker_row,

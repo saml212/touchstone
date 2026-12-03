@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from Harbor's generate and gate CLI commands for Touchstone.
+"""CLI commands: `touchstone generate` and `touchstone gate`."""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+from typing import Annotated, Any
+
+from harbor.cli.utils import run_async
+from harbor.models.environment_type import EnvironmentType
+from pydantic import ValidationError
+from rich.console import Console
+from typer import Argument, Option
+
+from ..generate import generator as gen
+from . import app
+
+console = Console()
+
+
+def _report(verdicts: dict[Path, dict[str, Any]]) -> None:
+    for task, v in verdicts.items():
+        if v["kept"]:
+            console.print(f"[blue]Kept:[/blue] {task}")
+        else:
+            console.print(
+                f"[red]Dropped:[/red] {task.name}: {v['reason']} (job: {v['job']})"
+            )
+    if not any(v["kept"] for v in verdicts.values()):
+        raise SystemExit(1)
+
+
+def _build_addenda(plan: dict[str, Any], n: int | None) -> list[str]:
+    jobs, internals, shape = plan["jobs"], plan["internals"], plan["shape"]
+    count = n or len(jobs)
+    return [
+        f"Assigned job: {job['name']}: {job['description']}\n"
+        f"Shape: {shape}\n"
+        f"Internals: {', '.join(internals) or 'none'}"
+        for job in (jobs * count)[:count]
+    ]
+
+
+def _collect_and_fence_one(
+    one: Path, out: Path, src: Path | None, internals: list[str], is_service: bool
+) -> Path | None:
+    task = None
+    try:
+        (task,) = gen.collect([one], out, src)
+        gen.fence(task, internals, is_service)
+        return task
+    except ValueError as e:
+        if task is not None:
+            shutil.rmtree(task)
+        console.print(f"[red]Dropped:[/red] {one.name}: {e}")
+        return None
+
+
+def _collect_and_fence(
+    produced: list[Path],
+    out: Path,
+    src: Path | None,
+    internals: list[str],
+    is_service: bool,
+) -> list[Path]:
+    tasks = [
+        task
+        for one in produced
+        if (task := _collect_and_fence_one(one, out, src, internals, is_service)) is not None
+    ]
+    if not tasks:
+        raise SystemExit(1)
+    return tasks
+
+
+async def _run_generate(
+    env: Path,
+    out: Path,
+    agent: str,
+    model: str | None,
+    src: Path | None,
+    n: int | None,
+    env_type: EnvironmentType,
+    jobs_dir: Path | None,
+    quiet: bool,
+    concurrent: int | None,
+) -> None:
+    plan, survey_job = await gen.survey(
+        env, agent, model, src, env_type, jobs_dir, quiet
+    )
+    addenda = _build_addenda(plan, n)
+    produced, author_job = await gen.author(
+        env, agent, model, src, addenda, env_type, jobs_dir, quiet, concurrent
+    )
+    if not produced:
+        console.print(f"[red]No task written (job: {author_job})[/red]")
+        raise SystemExit(1)
+    tasks = _collect_and_fence(
+        produced, out, src, plan["internals"], plan["shape"] == "service"
+    )
+    record = {
+        "environment": env.resolve().name,
+        "material": gen.material_hashes(src),
+        "agent": agent,
+        "model": model,
+        "survey": plan,
+        "survey_job": str(survey_job),
+        "author_job": str(author_job),
+    }
+    _report(await gen.gate(tasks, env_type, jobs_dir, quiet, record, concurrent))
+
+
+@app.command()
+def generate(
+    env: Annotated[
+        Path,
+        Option(
+            "-e", "--env", help="Task or environment directory the teacher works in."
+        ),
+    ],
+    out: Annotated[Path, Option("-o", "--out", help="Directory to write kept tasks.")],
+    agent: Annotated[str, Option("-a", "--agent", help="Agent that authors the task.")],
+    model: Annotated[
+        str | None, Option("-m", "--model", help="Model for the agent.")
+    ] = None,
+    src: Annotated[
+        Path | None,
+        Option(
+            "--from",
+            help="Privileged material, mounted read-only for the teacher only.",
+        ),
+    ] = None,
+    n: Annotated[
+        int | None,
+        Option(
+            "-n", help="Tasks to author, one per surveyed job (default: every job)."
+        ),
+    ] = None,
+    env_type: Annotated[
+        EnvironmentType, Option("--env-type", help="Environment type for the runs.")
+    ] = EnvironmentType.DOCKER,
+    jobs_dir: Annotated[
+        Path | None,
+        Option("--jobs-dir", help="Directory for job results (default: jobs)."),
+    ] = None,
+    quiet: Annotated[
+        bool, Option("-q", "--quiet", help="Suppress trial progress.")
+    ] = False,
+    concurrent: Annotated[
+        int | None,
+        Option("--n-concurrent", min=1, help="Trials to run at once in each phase."),
+    ] = None,
+) -> None:
+    """Survey ENV, author one task per job in a privileged copy of it, fence, then gate."""
+    try:
+        run_async(
+            _run_generate(
+                env, out, agent, model, src, n, env_type, jobs_dir, quiet, concurrent
+            )
+        )
+    except (OSError, ValueError, RuntimeError, ValidationError) as e:
+        console.print(f"[red]Error: {e}[/red]")
+        raise SystemExit(1) from None
+
+
+@app.command()
+def gate(
+    tasks: Annotated[list[Path], Argument(help="Task directories to check.")],
+    env_type: Annotated[
+        EnvironmentType, Option("--env-type", help="Environment type for the runs.")
+    ] = EnvironmentType.DOCKER,
+    jobs_dir: Annotated[
+        Path | None,
+        Option("--jobs-dir", help="Directory for job results (default: jobs)."),
+    ] = None,
+    quiet: Annotated[
+        bool, Option("-q", "--quiet", help="Suppress trial progress.")
+    ] = False,
+) -> None:
+    """Keep each task only if oracle scores 1 and nop scores 0; delete the rest."""
+    try:
+        _report(run_async(gen.gate(tasks, env_type, jobs_dir, quiet)))
+    except (OSError, ValueError, RuntimeError, ValidationError) as e:
+        console.print(f"[red]Error: {e}[/red]")
+        raise SystemExit(1) from None
