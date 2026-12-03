@@ -1,11 +1,11 @@
 """Gate every task with Harbor's oracle and nop agents; a task counts only when it is solvable and
 not trivially passable.
 
-Runs `harbor run -a oracle` and `-a nop` once each over `touchstone/tasks` (all tasks per job) and
-keeps a task iff oracle == 1.0 and nop < 1.0. A task that fails either side MOVES to
-`touchstone/needs-review/<name>/` with a `gate.json` naming the failing side and the rewards, so
-`harbor run -p touchstone/tasks` only ever runs gated tasks. Passing tasks record their result in
-`task.toml` [metadata.touchstone].
+Runs `harbor run -a oracle` and `-a nop` once each over `touchstone/tasks` (all tasks per job).
+A task stays if both controls completed with oracle pass rate 1.0 and nop pass rate below 1.0.
+Otherwise it moves to `touchstone/needs-review/<name>/` with the failed control in `gate.json`.
+`harbor run -p touchstone/tasks` only ever runs gated tasks. Passing tasks record their result
+in `task.toml` [metadata.touchstone].
 
 Idempotent: when every task is already gated, no Harbor run happens (unless force). A Harbor build
 or run failure moves the pending tasks to needs-review with the exception type; the survey exits 0.
@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import tomllib
 from datetime import UTC, datetime
+from math import isfinite
 from pathlib import Path
 
 import tomli_w
@@ -42,8 +43,14 @@ def _is_gated(doc: dict) -> bool:
     return "oracle" in doc.get("metadata", {}).get("touchstone", {})
 
 
-def _rates(job_dir: Path) -> dict:
-    return jobs.pass_rates(jobs.Job.read(job_dir))
+def _rates(job_dir: Path) -> dict[str, float | None]:
+    job = jobs.Job.read(job_dir)
+    rates: dict[str, float | None] = dict(jobs.pass_rates(job))
+    for trial in job.trials:
+        if trial.exception or trial.error or trial.reward is None or not isfinite(trial.reward):
+            # A failed control is inconclusive, even if it left a reward file behind.
+            rates[trial.task_name] = None
+    return rates
 
 
 def _rate_for(rates: dict, name: str) -> float | None:

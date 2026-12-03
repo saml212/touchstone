@@ -4,6 +4,7 @@ import json
 import tomllib
 from pathlib import Path
 
+import pytest
 import tomli_w
 
 from touchstone.survey import gate
@@ -81,6 +82,43 @@ def test_gate_idempotent_when_all_gated(tmp_path, monkeypatch):
     assert result["gated"] == ["done"]
 
 
+@pytest.mark.parametrize(
+    ("failed_agent", "failed_reward", "exception_type"),
+    [
+        ("nop", None, "VerifierTimeoutError"),
+        ("nop", None, None),
+        ("nop", 0.0, "VerifierTimeoutError"),
+        ("nop", "NaN", None),
+        ("oracle", 1.0, "AgentTimeoutError"),
+    ],
+)
+def test_gate_rejects_incomplete_controls(
+    tmp_path, monkeypatch, failed_agent, failed_reward, exception_type
+):
+    out = tmp_path / "touchstone"
+    _task(out, "example")
+    for agent, reward in (("oracle", 1.0), ("nop", 0.0)):
+        trial_dir = tmp_path / agent / "example__trial"
+        trial_dir.mkdir(parents=True)
+        result = {"task_name": "dataset/example", "agent_info": {"name": agent}}
+        if agent == failed_agent:
+            reward = failed_reward
+            if exception_type:
+                result["exception_info"] = {"exception_type": exception_type}
+        if reward is not None:
+            result["verifier_result"] = {"rewards": {"reward": reward}}
+        (trial_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
+
+    monkeypatch.setattr(gate.run_mod, "build_image", lambda *_args: None)
+    monkeypatch.setattr(gate.run_mod, "run", lambda _out, agent, **_kwargs: tmp_path / agent)
+
+    result = gate.run_gate(tmp_path, _env(), settings=None)
+
+    assert result["gated"] == []
+    assert result["needs_review"][0]["failed_side"] == failed_agent
+    assert result["rates"]["example"][failed_agent] is None
+
+
 def test_gate_skipped_when_deps_unresolved(tmp_path, monkeypatch):
     out = tmp_path / "touchstone"
     _task(out, "good")
@@ -119,8 +157,6 @@ def test_gate_force_reruns_gated(tmp_path, monkeypatch):
 
 
 def test_call_captures_output_on_failure():
-    import pytest
-
     from touchstone.harbor import run as run_mod
     with pytest.raises(RuntimeError) as exc:
         run_mod._call(["sh", "-c", "echo hello-stdout; echo boom-stderr >&2; exit 3"])
