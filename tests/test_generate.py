@@ -326,6 +326,42 @@ class TestGate:
         assert not task.exists()
 
     @pytest.mark.asyncio
+    async def test_handles_zero_and_corrupt_wrong_attempt_exit_code_files(
+        self, tmp_path
+    ):
+        good = _task(tmp_path, "good", **{"solution/wrong.sh": "true\n"})
+        bad = _task(tmp_path, "bad", **{"solution/wrong.sh": "true\n"})
+        td_good = tmp_path / "jobs" / "w" / "good__oracle"
+        td_bad = tmp_path / "jobs" / "w" / "bad__oracle"
+        for td, text in ((td_good, "0\n"), (td_bad, "")):
+            (td / "agent").mkdir(parents=True)
+            (td / "agent" / "exit-code.txt").write_text(text)
+
+        async def create(config):
+            if len(config.agents) == 2:
+                trials = [
+                    _trial(t.path, a.name, float(a.name == "oracle"))
+                    for t in config.tasks
+                    for a in config.agents
+                ] * config.n_attempts
+            else:
+                dirs = {"good": td_good, "bad": td_bad}
+                trials = [
+                    _trial(t.path, "oracle", 0.0, trial_dir=dirs[t.path.name])
+                    for t in config.tasks
+                ] * config.n_attempts
+            return NS(
+                job_dir=tmp_path / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([good, bad], "docker", tmp_path / "jobs", True)
+        assert verdicts[good]["kept"]
+        assert verdicts[bad]["reason"].startswith("wrong attempt exited <empty>")
+        assert not bad.exists()
+
+    @pytest.mark.asyncio
     async def test_runs_every_control_twice_by_default(self, tmp_path):
         task = _task(tmp_path, "t", **{"solution/wrong.sh": "x\n"})
         create, _ = _job(tmp_path, [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)])

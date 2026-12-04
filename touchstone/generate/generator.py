@@ -128,14 +128,23 @@ def _trial_errors(result: Any) -> dict[tuple[Path, str], str]:
     }
 
 
-def _exit_codes(result: Any) -> dict[tuple[Path, str], list[int]]:
+def _read_exit_code(path: Path) -> int | str | None:
+    raw = path.read_text(errors="replace").strip()
+    try:
+        code = int(raw)
+    except ValueError:
+        return raw or "<empty>"
+    return code or None
+
+
+def _exit_codes(result: Any) -> dict[tuple[Path, str], list[int | str]]:
     """Non-zero exit codes of each trial's agent; Harbor's oracle writes
     agent/exit-code.txt in the trial directory when solve.sh exits non-zero."""
-    codes: dict[tuple[Path, str], list[int]] = {}
+    codes: dict[tuple[Path, str], list[int | str]] = {}
     for trial in result.trial_results:
         path = Path(unquote(urlparse(trial.trial_uri).path)) / "agent" / "exit-code.txt"
-        if path.is_file():
-            codes.setdefault(_trial_key(trial), []).append(int(path.read_text().strip()))
+        if path.is_file() and (code := _read_exit_code(path)) is not None:
+            codes.setdefault(_trial_key(trial), []).append(code)
     return codes
 
 
