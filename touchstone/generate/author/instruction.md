@@ -46,7 +46,19 @@ Two shapes of environment, two ways to make a task:
   It is re-created at that same absolute path in the test's container, where the test
   reads it.
 - Code: the system, or the state the job changes, lives in this container, so the student
-  can reach its files and no snapshot is needed; the test runs in the student's container.
+  can reach its files. The student is root there and can change anything in it, a grader's
+  tools and its reward file included, so your test does not run in the student's
+  container. It runs in a fresh container built from this environment as you leave it,
+  and the paths the job changes are copied into it from the student's container when the
+  student finishes. Declare those paths as the first key of task.toml, above any table:
+  `artifacts = [{ source = "/app/project" }]` (absolute directories or files; the smallest
+  set that holds the student's work, never "/"). Nothing else the student did reaches the
+  test: no running process, no installed package, no file outside those paths. So the
+  test must itself build, start or run whatever it checks, from those paths. The copied
+  files are the student's and may contain anything, so the test's own process decides the
+  score: run the student's code as a separate command, read what it prints or writes, and
+  compare that with the expected values the test holds. Never let code under those paths
+  report its own pass or fail, and never score on an exit status alone.
   If nothing separates an interface from the internals, the only way to hide something is
   to change it: alter a function or a record, leave no trace of the change (no backup
   file, no version-control history), and make the job finding or fixing it.
@@ -78,7 +90,8 @@ Do this:
    - tests/test.sh: checks the outcome and writes 1 or 0 to /logs/verifier/reward.txt.
      It runs after the student finishes with nothing under /privileged available, so bake
      the expected outcome in. Service shape: it runs in the separate container described
-     above and reads the snapshot. Code shape: it runs in the student's container.
+     above and reads the snapshot. Code shape: it runs in the fresh container described
+     above, on the copied paths.
      The test must:
      - write 0 first and 1 only after every check has passed, so a crash, a missing
        snapshot or an unreadable one scores 0;

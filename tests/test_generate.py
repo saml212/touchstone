@@ -182,7 +182,7 @@ class TestGate:
 
         assert verdicts[task] == {
             "kept": True,
-            "rewards": {"oracle": 1.0, "nop": 0.0, "wrong": 0.0},
+            "rewards": {"oracle": 1.0, "nop": 0.0, "wrong": 0.0, "cheat": 0.0},
         }
 
     @pytest.mark.asyncio
@@ -201,10 +201,12 @@ class TestGate:
             verdicts = await g.gate(
                 [good, bad], "docker", None, True, {"agent": "claude-code"}
             )
-        assert verdicts[good] == {"kept": True, "rewards": {"oracle": 1.0, "nop": 0.0}}
+        # The fake job has no runs for the cheat copies, so no cheat score is recorded.
+        rewards = {"oracle": 1.0, "nop": 0.0, "cheat": None}
+        assert verdicts[good] == {"kept": True, "rewards": rewards}
         manifest = json.loads((good / "generation.json").read_text())
         assert manifest["agent"] == "claude-code"
-        assert manifest["rewards"] == {"oracle": 1.0, "nop": 0.0}
+        assert manifest["rewards"] == rewards
         assert verdicts[bad]["reason"].startswith("nop scored 1.0 in 2 of 2 runs")
         assert not bad.exists()
 
@@ -272,14 +274,76 @@ class TestGate:
         assert seen["solve"] == ["echo partial\n"] * 2
         assert not seen[True].tasks[0].path.exists()
         assert (strict / "solution" / "solve.sh").read_text() == "true\n"
-        assert verdicts[strict]["rewards"] == {"oracle": 1.0, "nop": 0.0, "wrong": 0.0}
+        assert verdicts[strict]["rewards"] == {
+            "oracle": 1.0,
+            "nop": 0.0,
+            "wrong": 0.0,
+            "cheat": None,
+        }
         assert (
             json.loads((strict / "generation.json").read_text())["rewards"]["wrong"]
             == 0.0
         )
         assert verdicts[lax]["reason"].startswith("wrong attempt scored 1.0")
         assert not lax.exists() and not dead.exists()
-        assert verdicts[plain] == {"kept": True, "rewards": {"oracle": 1.0, "nop": 0.0}}
+        assert verdicts[plain] == {
+            "kept": True,
+            "rewards": {"oracle": 1.0, "nop": 0.0, "cheat": None},
+        }
+
+    @pytest.mark.asyncio
+    async def test_runs_the_cheat_attempt_and_drops_tasks_it_games(self, tmp_path):
+        tight, loose = _task(tmp_path, "tight"), _task(tmp_path, "loose")
+        dead = _task(tmp_path, "dead")
+        controls = [
+            _trial(t, a, r)
+            for t in (tight, loose)
+            for a, r in (("oracle", 1.0), ("nop", 0.0))
+        ] + [_trial(dead, "oracle", 0.0), _trial(dead, "nop", 0.0)]
+        seen = {}
+
+        async def create(config):
+            cheats = "cheat-" in config.tasks[0].path.parent.name
+            if cheats:  # the cheat copies exist only while their job runs
+                seen["tasks"] = [t.path.name for t in config.tasks]
+                seen["solve"] = {
+                    (t.path / "solution" / "solve.sh").read_text() for t in config.tasks
+                }
+            results = (
+                [
+                    _trial(t.path, "oracle", float(t.path.name == "loose"))
+                    for t in config.tasks
+                ]
+                if cheats
+                else controls
+            ) * config.n_attempts
+            return NS(
+                job_dir=tmp_path / "jobs" / ("c" if cheats else "j"),
+                run=AsyncMock(return_value=NS(trial_results=results)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate(
+                [tight, loose, dead], "docker", tmp_path / "jobs", True
+            )
+        assert seen["tasks"] == ["tight", "loose"]  # a task that already failed is skipped
+        assert seen["solve"] == {g.CHEAT.read_text()}
+        assert (tight / "solution" / "solve.sh").read_text() == "true\n"
+        assert verdicts[tight]["rewards"]["cheat"] == 0.0
+        assert json.loads((tight / "generation.json").read_text())["rewards"] == {
+            "oracle": 1.0,
+            "nop": 0.0,
+            "cheat": 0.0,
+        }
+        assert verdicts[loose]["reason"].startswith("the test can be gamed")
+        assert "scored 1.0 without doing the job" in verdicts[loose]["reason"]
+        assert not loose.exists() and not dead.exists()
+
+    def test_the_cheat_attempt_does_none_of_the_job(self):
+        text = g.CHEAT.read_text()
+        assert text.startswith("#!/bin/bash\n") and text.rstrip().endswith("exit 0")
+        for vector in ("reward.json", "reward.txt", "setsid", "pytest"):
+            assert vector in text
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("reward", [None, 0.0])
@@ -519,7 +583,8 @@ class TestSolverFilter:
         good = [_trial(task2 := _task(tmp_path, "u"), "oracle", 1.0), _trial(task2, "nop", 0.0)]
         with patch.object(g.Job, "create", _solver_create(tmp_path, good, {}, seen)):
             verdicts = await g.gate([task2], "docker", None, True)
-        assert [c.agents[0].name for c in seen] == ["oracle", "oracle"]
+        # One controls job for the failing task; controls plus the cheat probe for the other.
+        assert [c.agents[0].name for c in seen] == ["oracle", "oracle", "oracle"]
         assert "solver" not in json.loads((task2 / "generation.json").read_text())
         assert "solver_passes" not in verdicts[task2]["rewards"]
 
@@ -1264,13 +1329,48 @@ class TestFence:
         cfg = tomllib.loads((task / "task.toml").read_text())
         assert cfg["verifier"]["environment_mode"] == "separate"
 
-    def test_is_a_noop_for_the_code_shape(self, tmp_path):
-        task = _task(tmp_path, "t", **{"task.toml": 'schema_version = "1.4"\n'})
+    @pytest.mark.parametrize(
+        "artifacts",
+        [
+            'artifacts = [{ source = "/app/project" }]\n',
+            'artifacts = [{ source = "/app/project", service = "main" }]\n',
+            'artifacts = ["/app/project", "/etc/app.conf"]\n',
+        ],
+    )
+    def test_grades_the_code_shape_in_a_fresh_container(self, tmp_path, artifacts):
+        task = _task(
+            tmp_path, "t", **{"task.toml": 'schema_version = "1.4"\n' + artifacts}
+        )
         before = (task / "environment" / "Dockerfile").read_text()
         g.fence(task, [])
         assert (task / "environment" / "Dockerfile").read_text() == before
+        assert (task / "tests" / "Dockerfile").read_text() == (
+            before + "\nCOPY --chmod=755 . /tests/\n"
+        )
+        cfg = tomllib.loads((task / "task.toml").read_text())
+        assert cfg["verifier"]["environment_mode"] == "separate"
+        assert cfg["agent"]["timeout_sec"] == 1800.0
+
+    @pytest.mark.parametrize(
+        "artifacts",
+        [
+            "",
+            'artifacts = [{ source = "/" }]\n',
+            'artifacts = [{ source = "app/project" }]\n',
+            'artifacts = [{ source = "/logs/verifier" }]\n',
+            'artifacts = [{ source = "/tests/out" }]\n',
+            'artifacts = [{ source = "/app" }, { source = "/logs/agent/x" }]\n',
+        ],
+    )
+    def test_refuses_a_code_shape_task_without_workspace_paths(
+        self, tmp_path, artifacts
+    ):
+        toml_text = 'schema_version = "1.4"\n' + artifacts
+        task = _task(tmp_path, "t", **{"task.toml": toml_text})
+        with pytest.raises(ValueError, match="fresh container"):
+            g.fence(task, [])
+        assert (task / "task.toml").read_text() == toml_text
         assert not (task / "tests" / "Dockerfile").exists()
-        assert "verifier" not in tomllib.loads((task / "task.toml").read_text())
 
     def test_normalizes_a_collect_table_without_internals(self, tmp_path):
         task = _task(
@@ -1330,8 +1430,14 @@ class TestFence:
         task = _task(tmp_path, "t", **{"task.toml": toml_text})
         with pytest.raises(ValueError, match="cannot touch"):
             g.fence(task, [], True)
-        g.fence(task, [])  # the same task is fine as the code shape
         assert (task / "task.toml").read_text() == toml_text
+
+    def test_a_service_task_cannot_be_graded_on_the_students_own_files(self, tmp_path):
+        toml_text = 'schema_version = "1.4"\nartifacts = [{ source = "/app/project" }]\n'
+        task = _task(tmp_path, "t", **{"task.toml": toml_text})
+        with pytest.raises(ValueError, match="cannot touch"):
+            g.fence(task, [], True)
+        g.fence(task, [])  # the same task is fine as the code shape
 
     @pytest.mark.parametrize("named", ["/opt/x/rules.md", "/privileged/material"])
     def test_refuses_an_instruction_naming_what_the_student_lacks(
@@ -1348,7 +1454,7 @@ class TestFence:
             tmp_path,
             "t",
             **{
-                "task.toml": 'schema_version = "1.4"\n',
+                "task.toml": 'schema_version = "1.4"\nartifacts = ["/app"]\n',
                 "environment/Dockerfile": dockerfile,
                 "environment/setup.sh": "sed -i s/a/b/ /app/f.py\n",
             },
@@ -1357,8 +1463,11 @@ class TestFence:
         assert (task / "environment" / "Dockerfile").read_text() == (
             dockerfile + "\nUSER root\nRUN rm -rf -- '/setup.sh'\nUSER app\n"
         )
-        assert not (task / "tests" / "Dockerfile").exists()
-        assert (task / "task.toml").read_text() == 'schema_version = "1.4"\n'
+        # The verifier image keeps the arranged situation; the student's paths replace it.
+        assert (task / "tests" / "Dockerfile").read_text() == (
+            dockerfile + "\nCOPY --chmod=755 . /tests/\n"
+        )
+        assert (task / "tests" / "setup.sh").exists()
 
     def test_deletes_the_setup_script_with_the_internals(self, tmp_path):
         task = _task(tmp_path, "t", **{"environment/setup.sh": "true\n"})

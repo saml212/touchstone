@@ -31,6 +31,7 @@ from harbor.models.trial.config import (
 from harbor.models.trial.result import TrialResult
 
 TEMPLATE = Path(__file__).parent / "author"
+CHEAT = Path(__file__).parent / "cheat.sh"
 SURVEY = Path(__file__).parent / "survey"
 COMPOSE = re.compile(r"^docker-compose.*\.ya?ml$")
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv"}
@@ -481,6 +482,27 @@ def _check_snapshot(task: Path, artifacts: list[Any]) -> None:
         )
 
 
+def _workspace_sound(artifact: Any) -> bool:
+    if isinstance(artifact, str):
+        artifact = {"source": artifact}
+    if not isinstance(artifact, dict) or artifact.get("service") not in (None, "main"):
+        return False
+    return _valid_internal(artifact.get("source"))
+
+
+def _check_workspace(task: Path, artifacts: list[Any]) -> None:
+    """A code-shape task is graded in a fresh container, where a student who is root in
+    its own container cannot write the reward, leave a process behind or replace the
+    test's tools. The task must name the paths that carry the student's work across."""
+    if not artifacts or not all(_workspace_sound(a) for a in artifacts):
+        raise ValueError(
+            "the test runs in a fresh container, not the student's: task.toml must list "
+            'the paths the job changes as artifacts = [{ source = "/abs/path" }], each an '
+            "absolute path in the student's own container outside /logs, /tests, "
+            f"/solution and /privileged ({task.name})"
+        )
+
+
 def _load_task_toml(toml_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     try:
         before = tomllib.loads(toml_path.read_text())
@@ -518,14 +540,15 @@ def _verifier_copies(env_dir: Path, tests_dir: Path) -> dict[Path, Path]:
 
 
 def _prepare_separate_verifier(
-    task: Path, cfg: dict[str, Any], internals: list[str]
+    task: Path, cfg: dict[str, Any], internals: list[str], snapshot: bool
 ) -> dict[Path, Path]:
     verifier = cfg.get("verifier") or {}
     if "environment" in verifier:
         raise ValueError(
             f"[verifier.environment] would bypass the fence in {task / 'task.toml'}"
         )
-    _check_snapshot(task, cfg.get("artifacts") or [])
+    check = _check_snapshot if snapshot else _check_workspace
+    check(task, cfg.get("artifacts") or [])
     instruction = (task / "instruction.md").read_text(errors="replace")
     named = [p for p in [*internals, "/privileged"] if p in instruction]
     if named:
@@ -548,33 +571,36 @@ def _strip_dockerfile(dockerfile: str, doomed: list[str]) -> str:
     return dockerfile + "\n" + strip
 
 
-def _needs_separate_verifier(
-    cfg: dict[str, Any], internals: list[str], service: bool
-) -> bool:
+def _needs_snapshot(cfg: dict[str, Any], internals: list[str], service: bool) -> bool:
     verifier = cfg.get("verifier") or {}
     artifacts = cfg.get("artifacts") or []
     return bool(
         service
         or internals
         or verifier.get("collect")
-        or any(isinstance(a, dict) and a.get("service") for a in artifacts)
+        or any(
+            isinstance(a, dict) and a.get("service") not in (None, "main")
+            for a in artifacts
+        )
     )
 
 
 def fence(task: Path, internals: list[str], service: bool = False) -> None:
-    """Hide the teacher's material from the student and grade service tasks out of its reach.
+    """Hide the teacher's material from the student and grade out of the student's reach.
 
-    environment/setup.sh (the arranged situation) is always deleted from the student's image.
-    A task with internals, a service snapshot, or service=True also gets a separate verifier:
-    Harbor builds it from tests/ and expects the image to own /tests, so tests/ gets the
-    environment as the teacher left it plus a COPY of itself, and environment/ gets a final
-    RUN (as root) that deletes the internals. Raises before writing anything.
+    Every task gets a separate verifier: Harbor builds it from tests/ and expects the image
+    to own /tests, so tests/ gets the environment as the teacher left it plus a COPY of
+    itself. A task with internals, a service snapshot, or service=True is graded on a
+    sidecar snapshot; any other task is the code shape and is graded on the paths it lists
+    as artifacts, copied from the student's container into the fresh one. environment/
+    gets a final RUN (as root) that deletes the internals and environment/setup.sh (the
+    arranged situation) from the student's image. Raises before writing anything.
     """
     env_dir, tests_dir = task / "environment", task / "tests"
     toml_path = task / "task.toml"
     before, cfg = _load_task_toml(toml_path)
-    separate = _needs_separate_verifier(cfg, internals, service)
-    copies = _prepare_separate_verifier(task, cfg, internals) if separate else {}
+    snapshot = _needs_snapshot(cfg, internals, service)
+    copies = _prepare_separate_verifier(task, cfg, internals, snapshot)
     text = toml.dumps(cfg)
     if tomllib.loads(text) != cfg:
         raise ValueError(f"cannot rewrite {toml_path}")
@@ -582,10 +608,7 @@ def fence(task: Path, internals: list[str], service: bool = False) -> None:
     for file, target in copies.items():
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(file, target)
-    if separate:
-        (tests_dir / "Dockerfile").write_text(
-            dockerfile + "\nCOPY --chmod=755 . /tests/\n"
-        )
+    (tests_dir / "Dockerfile").write_text(dockerfile + "\nCOPY --chmod=755 . /tests/\n")
     doomed = internals + ["/setup.sh"] * (env_dir / "setup.sh").is_file()
     if doomed:
         (env_dir / "Dockerfile").write_text(_strip_dockerfile(dockerfile, doomed))
@@ -626,6 +649,38 @@ def _gate_reasons(
 _NOP_HINT = " (doing nothing must fail; a refusal must leave a recorded note or state)"
 
 
+async def _run_twins(
+    tasks: list[Path],
+    solve: Path | str,
+    prefix: str,
+    oracle: AgentConfig,
+    environment: EnvironmentConfig,
+    jobs_dir: Path | None,
+    quiet: bool,
+    concurrent: int | None,
+    attempts: int,
+) -> tuple[dict[Path, Path], tuple[dict, dict, dict], Path]:
+    """Run the oracle on a copy of each task whose solve.sh is replaced by `solve`: a file,
+    or a path relative to the task. Return the copies, what the runs showed, and the job."""
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=_mkdir(jobs_dir)) as tmp:
+        twins = {task: (Path(tmp) / task.resolve().name).resolve() for task in tasks}
+        for twin_src, twin in twins.items():
+            shutil.copytree(twin_src, twin)
+            source = solve if isinstance(solve, Path) else twin / solve
+            shutil.copy2(source, twin / "solution/solve.sh")
+        job, result = await _run(
+            list(twins.values()),
+            [oracle],
+            environment,
+            jobs_dir,
+            quiet,
+            concurrent,
+            attempts,
+        )
+        seen = (_reward_runs(result), _trial_errors(result), _exit_codes(result))
+    return twins, seen, job.job_dir
+
+
 async def _probe_wrong_attempts(
     probed: list[Path],
     oracle: AgentConfig,
@@ -637,25 +692,48 @@ async def _probe_wrong_attempts(
     reasons: dict[Path, list[str]],
     attempts: int,
 ) -> None:
-    with tempfile.TemporaryDirectory(prefix="wrong-", dir=_mkdir(jobs_dir)) as tmp:
-        twins = {task: (Path(tmp) / task.resolve().name).resolve() for task in probed}
-        for task, twin in twins.items():
-            shutil.copytree(task, twin)
-            shutil.copy2(twin / "solution/wrong.sh", twin / "solution/solve.sh")
-        wrong_job, result = await _run(
-            list(twins.values()),
-            [oracle],
-            environment,
-            jobs_dir,
-            quiet,
-            concurrent,
-            attempts,
-        )
-        seen = (_reward_runs(result), _trial_errors(result), _exit_codes(result))
+    twins, seen, job_dir = await _run_twins(
+        probed,
+        "solution/wrong.sh",
+        "wrong-",
+        oracle,
+        environment,
+        jobs_dir,
+        quiet,
+        concurrent,
+        attempts,
+    )
     for task, twin in twins.items():
         scores[task]["wrong"], reason = _wrong_reason((twin, "oracle"), seen, attempts)
         if reason:
-            reasons[task] = [f"{reason} (wrong-attempt job: {wrong_job.job_dir})"]
+            reasons[task] = [f"{reason} (wrong-attempt job: {job_dir})"]
+
+
+async def _probe_cheats(
+    probed: list[Path],
+    oracle: AgentConfig,
+    environment: EnvironmentConfig,
+    jobs_dir: Path | None,
+    quiet: bool,
+    concurrent: int | None,
+    scores: dict[Path, dict[str, Any]],
+    reasons: dict[Path, list[str]],
+    attempts: int,
+) -> None:
+    """Run cheat.sh in place of each solution; any reward above 0 means the test can be
+    gamed without doing the job. The highest reward seen is recorded as `cheat`."""
+    twins, (runs, _, _), job_dir = await _run_twins(
+        probed, CHEAT, "cheat-", oracle, environment, jobs_dir, quiet, concurrent, attempts
+    )
+    for task, twin in twins.items():
+        got = [r for r in runs.get((twin, "oracle"), []) if r is not None]
+        scores[task]["cheat"] = max(got, default=None)
+        if any(r > 0 for r in got):
+            reasons[task] = [
+                f"the test can be gamed: writing the reward file, a leftover process or "
+                f"replaced tools scored {max(got)} without doing the job "
+                f"(cheat job: {job_dir})"
+            ]
 
 
 def _wrong_reason(
@@ -816,9 +894,10 @@ async def gate(
     solver_k: int = SOLVER_K,
 ) -> dict[Path, dict[str, Any]]:
     """Keep each task only if, in every one of `attempts` runs, oracle scores 1, nop
-    scores 0, nothing raises, and the task's wrong attempt (solution/wrong.sh, when
-    present) exits 0 and scores 0. Then, when a solver is given, drop any task it
-    passes on all solver_k runs. Write generation.json for each kept task."""
+    scores 0, nothing raises, the task's wrong attempt (solution/wrong.sh, when
+    present) exits 0 and scores 0, and the generic cheat attempt (cheat.sh) scores 0.
+    Then, when a solver is given, drop any task it passes on all solver_k runs. Write
+    generation.json for each kept task."""
     names = [t.resolve().name for t in tasks]
     if any(not name for name in names) or len(set(names)) != len(tasks):
         raise ValueError("task names must be unique within one gate run")
@@ -839,6 +918,19 @@ async def gate(
     if probed:
         await _probe_wrong_attempts(
             probed,
+            agents[0],
+            environment,
+            jobs_dir,
+            quiet,
+            concurrent,
+            scores,
+            reasons,
+            attempts,
+        )
+    alive = [t for t in tasks if not reasons[t]]
+    if alive:
+        await _probe_cheats(
+            alive,
             agents[0],
             environment,
             jobs_dir,
