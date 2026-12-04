@@ -850,6 +850,36 @@ class TestHardening:
             await g.gate([a, b], "docker", None, True)
 
     @pytest.mark.asyncio
+    async def test_gate_refuses_symlink_alias_to_same_task(self, tmp_path):
+        task = _task(tmp_path, "real-task")
+        alias = tmp_path / "alias-task"
+        alias.symlink_to(task)
+        with pytest.raises(ValueError, match="unique"):
+            await g.gate([task, alias], "docker", tmp_path / "jobs", True)
+
+    @pytest.mark.asyncio
+    async def test_gate_handles_dot_path_with_wrong_attempt(self, tmp_path, monkeypatch):
+        task = _task(tmp_path, "dot-task", **{"solution/wrong.sh": "true\n"})
+        jobs_dir = tmp_path / "jobs"
+        monkeypatch.chdir(task)
+
+        async def create(config):
+            path = config.tasks[0].path
+            is_main = path.resolve() == task.resolve()
+            trials = [
+                _trial(path, a.name, float(is_main and a.name == "oracle"))
+                for a in config.agents
+            ] * config.n_attempts
+            return NS(
+                job_dir=jobs_dir / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([Path(".")], "docker", jobs_dir, True)
+        assert verdicts[Path(".")]["kept"]
+
+    @pytest.mark.asyncio
     async def test_sequential_gate_jobs_do_not_collide_within_one_second(
         self, tmp_path
     ):

@@ -601,7 +601,7 @@ async def _probe_wrong_attempts(
     attempts: int,
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="wrong-", dir=_mkdir(jobs_dir)) as tmp:
-        twins = {task: (Path(tmp) / task.name).resolve() for task in probed}
+        twins = {task: (Path(tmp) / task.resolve().name).resolve() for task in probed}
         for task, twin in twins.items():
             shutil.copytree(task, twin)
             shutil.copy2(twin / "solution/wrong.sh", twin / "solution/solve.sh")
@@ -781,7 +781,8 @@ async def gate(
     scores 0, nothing raises, and the task's wrong attempt (solution/wrong.sh, when
     present) exits 0 and scores 0. Then, when a solver is given, drop any task it
     passes on all solver_k runs. Write generation.json for each kept task."""
-    if len({t.name for t in tasks}) != len(tasks):
+    names = [t.resolve().name for t in tasks]
+    if any(not name for name in names) or len(set(names)) != len(tasks):
         raise ValueError("task names must be unique within one gate run")
     if min(attempts, solver_k) < 1:
         raise ValueError("attempts and solver_k must be at least 1")
