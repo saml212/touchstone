@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import copy
+import difflib
 import hashlib
 import json
 import re
@@ -32,6 +33,7 @@ from harbor.models.trial.result import TrialResult
 
 TEMPLATE = Path(__file__).parent / "author"
 CHEAT = Path(__file__).parent / "cheat.sh"
+ALTERNATE = "solution/alternate.sh"
 SURVEY = Path(__file__).parent / "survey"
 COMPOSE = re.compile(r"^docker-compose.*\.ya?ml$")
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv"}
@@ -44,6 +46,7 @@ REQUIRED = (
     "tests/test.sh",
     "solution/solve.sh",
     "solution/wrong.sh",
+    ALTERNATE,
 )
 EMPTY = hashlib.sha256(b"").hexdigest()
 # Gate runs each control this many times; one flaky pass or fail drops the task.
@@ -51,6 +54,13 @@ ATTEMPTS = 2
 # The cheap solver: a task it passes on every one of SOLVER_K runs is too easy to sell.
 SOLVER = AgentConfig(name="terminus-2", model_name="deepseek/deepseek-v4-pro")
 SOLVER_K = 3
+# Stress: extra oracle runs a kept task must all pass, so a flaky verifier is not sold.
+STRESS = 10
+# A task that ships mutants needs this many that ran to the end and scored 0.
+MIN_MUTANTS = 8
+# An alternate solution this close to solve.sh (ratio of matching code lines) is the same
+# script reformatted, not a different approach.
+SAME_SCRIPT = 0.95
 # Named Touchstone-hosted Harbor agents mapped to AgentConfig(import_path=...).
 AGENT_ALIASES: dict[str, str] = {
     "agy-host": "touchstone.agents.agy_host:AgyHost",
@@ -371,7 +381,9 @@ async def author(
         for out in outs
         if out.is_dir()
         for p in sorted(out.iterdir())
-        if p.is_dir() and all((p / f).is_file() for f in REQUIRED)
+        if p.is_dir()
+        and all((p / f).is_file() for f in REQUIRED)
+        and len(mutants(p)) >= MIN_MUTANTS
     ]
     return produced, job_dir
 
@@ -650,8 +662,7 @@ _NOP_HINT = " (doing nothing must fail; a refusal must leave a recorded note or 
 
 
 async def _run_twins(
-    tasks: list[Path],
-    solve: Path | str,
+    solves: dict[str, tuple[Path, Path]],
     prefix: str,
     oracle: AgentConfig,
     environment: EnvironmentConfig,
@@ -659,15 +670,15 @@ async def _run_twins(
     quiet: bool,
     concurrent: int | None,
     attempts: int,
-) -> tuple[dict[Path, Path], tuple[dict, dict, dict], Path]:
-    """Run the oracle on a copy of each task whose solve.sh is replaced by `solve`: a file,
-    or a path relative to the task. Return the copies, what the runs showed, and the job."""
+) -> tuple[dict[str, Path], tuple[dict, dict, dict], Path]:
+    """Run the oracle on copies of tasks with solve.sh replaced. `solves` maps a copy's
+    name to (task, replacement script). Return the copies by name, what the runs showed
+    (rewards, errors, exit codes), and the job directory."""
     with tempfile.TemporaryDirectory(prefix=prefix, dir=_mkdir(jobs_dir)) as tmp:
-        twins = {task: (Path(tmp) / task.resolve().name).resolve() for task in tasks}
-        for twin_src, twin in twins.items():
-            shutil.copytree(twin_src, twin)
-            source = solve if isinstance(solve, Path) else twin / solve
-            shutil.copy2(source, twin / "solution/solve.sh")
+        twins = {name: (Path(tmp) / name).resolve() for name in solves}
+        for name, (task, script) in solves.items():
+            shutil.copytree(task, twins[name])
+            shutil.copy2(script, twins[name] / "solution/solve.sh")
         job, result = await _run(
             list(twins.values()),
             [oracle],
@@ -679,6 +690,14 @@ async def _run_twins(
         )
         seen = (_reward_runs(result), _trial_errors(result), _exit_codes(result))
     return twins, seen, job.job_dir
+
+
+def _own_twins(tasks: list[Path], script: Path | str) -> dict[str, tuple[Path, Path]]:
+    """One copy per task, named like the task; a str script is relative to the task."""
+    return {
+        t.resolve().name: (t, script if isinstance(script, Path) else t / script)
+        for t in tasks
+    }
 
 
 async def _probe_wrong_attempts(
@@ -693,8 +712,7 @@ async def _probe_wrong_attempts(
     attempts: int,
 ) -> None:
     twins, seen, job_dir = await _run_twins(
-        probed,
-        "solution/wrong.sh",
+        _own_twins(probed, "solution/wrong.sh"),
         "wrong-",
         oracle,
         environment,
@@ -703,8 +721,9 @@ async def _probe_wrong_attempts(
         concurrent,
         attempts,
     )
-    for task, twin in twins.items():
-        scores[task]["wrong"], reason = _wrong_reason((twin, "oracle"), seen, attempts)
+    for task in probed:
+        key = (twins[task.resolve().name], "oracle")
+        scores[task]["wrong"], reason = _wrong_reason(key, seen, attempts)
         if reason:
             reasons[task] = [f"{reason} (wrong-attempt job: {job_dir})"]
 
@@ -723,16 +742,174 @@ async def _probe_cheats(
     """Run cheat.sh in place of each solution; any reward above 0 means the test can be
     gamed without doing the job. The highest reward seen is recorded as `cheat`."""
     twins, (runs, _, _), job_dir = await _run_twins(
-        probed, CHEAT, "cheat-", oracle, environment, jobs_dir, quiet, concurrent, attempts
+        _own_twins(probed, CHEAT),
+        "cheat-",
+        oracle,
+        environment,
+        jobs_dir,
+        quiet,
+        concurrent,
+        attempts,
     )
-    for task, twin in twins.items():
-        got = [r for r in runs.get((twin, "oracle"), []) if r is not None]
+    for task in probed:
+        key = (twins[task.resolve().name], "oracle")
+        got = [r for r in runs.get(key, []) if r is not None]
         scores[task]["cheat"] = max(got, default=None)
         if any(r > 0 for r in got):
             reasons[task] = [
                 f"the test can be gamed: writing the reward file, a leftover process or "
                 f"replaced tools scored {max(got)} without doing the job "
                 f"(cheat job: {job_dir})"
+            ]
+
+
+def mutants(task: Path) -> list[Path]:
+    """The task's mutation battery: solution/mutants/*.sh, in name order."""
+    return sorted((task / "solution" / "mutants").glob("*.sh"))
+
+
+def _mutant_fate(key: tuple[Path, str], seen: tuple[dict, dict, dict]) -> str:
+    """A mutant is killed when it ran to the end and scored 0, survives when any run
+    scored above 0, and is invalid (proves nothing) when it crashed or went ungraded."""
+    runs, errors, exit_codes = seen
+    got = [r for r in runs.get(key, []) if r is not None]
+    if any(r > 0 for r in got):
+        return "survived"
+    if key in errors or exit_codes.get(key) or not got:
+        return "invalid"
+    return "killed"
+
+
+def _mutant_reason(tally: dict[str, list[str]]) -> str:
+    if tally["survived"]:
+        return (
+            "the test accepts a wrong solution: "
+            f"{', '.join(tally['survived'])} scored above 0"
+        )
+    if len(tally["killed"]) < MIN_MUTANTS:
+        total = sum(len(v) for v in tally.values())
+        return (
+            f"only {len(tally['killed'])} of {total} mutants ran to the end and scored 0 "
+            f"(need {MIN_MUTANTS}; invalid: {', '.join(tally['invalid']) or 'none'})"
+        )
+    return ""
+
+
+async def _probe_mutants(
+    probed: list[Path],
+    oracle: AgentConfig,
+    environment: EnvironmentConfig,
+    jobs_dir: Path | None,
+    quiet: bool,
+    concurrent: int | None,
+    scores: dict[Path, dict[str, Any]],
+    reasons: dict[Path, list[str]],
+) -> None:
+    """Run every mutant once in place of the solution. Record how many the test killed;
+    drop the task when one survives or too few are valid."""
+    names = {
+        (task, m): f"{task.resolve().name}-mut-{i:02d}"
+        for task in probed
+        for i, m in enumerate(mutants(task), 1)
+    }
+    solves = {name: pair for pair, name in names.items()}
+    twins, seen, job_dir = await _run_twins(
+        solves, "mutant-", oracle, environment, jobs_dir, quiet, concurrent, 1
+    )
+    for task in probed:
+        tally: dict[str, list[str]] = {"killed": [], "survived": [], "invalid": []}
+        for m in mutants(task):
+            fate = _mutant_fate((twins[names[task, m]], "oracle"), seen)
+            tally[fate].append(m.name)
+        scores[task]["mutants"] = {k: len(v) for k, v in tally.items()}
+        reason = _mutant_reason(tally)
+        if reason:
+            reasons[task] = [f"{reason} (mutant job: {job_dir})"]
+
+
+def _code_lines(path: Path) -> list[str]:
+    lines = (line.strip() for line in path.read_text(errors="replace").splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+def same_script(a: Path, b: Path) -> bool:
+    """True when two scripts match on nearly every code line (comments, blank lines and
+    indentation ignored)."""
+    ratio = difflib.SequenceMatcher(None, _code_lines(a), _code_lines(b)).ratio()
+    return ratio >= SAME_SCRIPT
+
+
+def _alternate_reason(
+    task: Path, key: tuple[Path, str], seen: tuple[dict, dict, dict], attempts: int
+) -> tuple[Any, str]:
+    runs, errors, exit_codes = seen
+    score, why = _verdict(runs.get(key, []), 1, attempts)
+    if same_script(task / ALTERNATE, task / "solution/solve.sh"):
+        return score, "alternate.sh is solve.sh reformatted, not a different approach"
+    if key in errors:
+        return score, f"alternate solution raised: {errors[key]}"
+    if exit_codes.get(key):
+        return score, f"alternate solution exited {exit_codes[key][0]}"
+    reason = f"the test rejects a correct solution: alternate.sh {why}" if why else ""
+    return score, reason
+
+
+async def _probe_alternates(
+    probed: list[Path],
+    oracle: AgentConfig,
+    environment: EnvironmentConfig,
+    jobs_dir: Path | None,
+    quiet: bool,
+    concurrent: int | None,
+    scores: dict[Path, dict[str, Any]],
+    reasons: dict[Path, list[str]],
+    attempts: int,
+) -> None:
+    """Run solution/alternate.sh (a second, different correct solution) in place of
+    solve.sh; it must score 1 every run."""
+    twins, seen, job_dir = await _run_twins(
+        _own_twins(probed, ALTERNATE),
+        "alternate-",
+        oracle,
+        environment,
+        jobs_dir,
+        quiet,
+        concurrent,
+        attempts,
+    )
+    for task in probed:
+        key = (twins[task.resolve().name], "oracle")
+        scores[task]["alternate"], reason = _alternate_reason(task, key, seen, attempts)
+        if reason:
+            reasons[task] = [f"{reason} (alternate job: {job_dir})"]
+
+
+async def _stress(
+    probed: list[Path],
+    oracle: AgentConfig,
+    environment: EnvironmentConfig,
+    jobs_dir: Path | None,
+    quiet: bool,
+    concurrent: int | None,
+    scores: dict[Path, dict[str, Any]],
+    reasons: dict[Path, list[str]],
+    runs: int,
+) -> None:
+    """Run the reference solution `runs` more times; every run must score 1 and raise
+    nothing, or the verdict depends on luck."""
+    job, result = await _run(
+        probed, [oracle], environment, jobs_dir, quiet, concurrent, runs
+    )
+    rewards, errors = _reward_runs(result), _trial_errors(result)
+    for task in probed:
+        key = (task.resolve(), "oracle")
+        passed = sum(1 for r in rewards.get(key, []) if r == 1)
+        scores[task]["stress"] = {"runs": runs, "passed": passed}
+        if passed < runs or key in errors:
+            detail = f": {errors[key]}" if key in errors else ""
+            reasons[task] = [
+                f"flaky: the reference solution scored 1 in {passed} of {runs} stress "
+                f"runs{detail} (stress job: {job.job_dir})"
             ]
 
 
@@ -863,12 +1040,63 @@ async def _filter_by_solver(
     }
 
 
+def _solver_label(solver: dict[str, Any]) -> str:
+    """The name a buyer knows the solver harness by: the alias when it has one."""
+    agent = solver.get("agent") or ""
+    return next((alias for alias, path in AGENT_ALIASES.items() if path == agent), agent)
+
+
+def _solve_rates(
+    earlier: list[dict[str, Any]], record: dict[str, Any], rewards: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Measured solve rate per solver model: earlier measurements, with this run's added
+    (or replacing an earlier one for the same harness and model)."""
+    solver = record.get("solver")
+    if not solver or "solver_passes" not in rewards:
+        return earlier
+    rate = {
+        "agent": _solver_label(solver),
+        "model": solver.get("model") or "",
+        "passes": rewards["solver_passes"],
+        "runs": solver["k"],
+    }
+    same = (rate["agent"], rate["model"])
+    return [r for r in earlier if (r.get("agent"), r.get("model")) != same] + [rate]
+
+
+def _publish(task: Path, attempts: int, rewards: dict[str, Any], rates: list) -> None:
+    """Write what the gate measured into task.toml [metadata], where a buyer reads it:
+    the checks the task passed and its solve rate per solver model."""
+    toml_path = task / "task.toml"
+    cfg = tomllib.loads(toml_path.read_text())
+    checks = {k: v for k, v in rewards.items() if v is not None and k != "solver_passes"}
+    meta = cfg.setdefault("metadata", {})
+    meta["verification"] = {"attempts": attempts, **checks}
+    if rates:
+        meta["solve_rates"] = rates
+    text = toml.dumps(cfg)
+    if tomllib.loads(text) != cfg:
+        raise ValueError(f"cannot rewrite {toml_path}")
+    toml_path.write_text(text)
+
+
+def _earlier_manifest(task: Path) -> dict[str, Any]:
+    try:
+        earlier = json.loads((task / "generation.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return earlier if isinstance(earlier, dict) else {}
+
+
 def _apply_gate_verdicts(
     tasks: list[Path],
     reasons: dict[Path, list[str]],
     scores: dict[Path, dict[str, Any]],
     record: dict[str, Any],
 ) -> dict[Path, dict[str, Any]]:
+    """Delete failed tasks. For a kept one, write generation.json (what an earlier gate
+    run recorded stays unless this run measured it again) and publish the checks and
+    solve rates in task.toml."""
     verdicts: dict[Path, dict[str, Any]] = {}
     for task in tasks:
         why = "; ".join(reasons[task])
@@ -876,10 +1104,44 @@ def _apply_gate_verdicts(
             shutil.rmtree(task)
             verdicts[task] = {"kept": False, "reason": why, "job": record["gate_job"]}
             continue
-        manifest = {**record, "rewards": scores[task]}
+        earlier = _earlier_manifest(task)
+        rates = _solve_rates(earlier.get("solve_rates") or [], record, scores[task])
+        manifest = {**earlier, **record, "rewards": scores[task]}
+        if rates:
+            manifest["solve_rates"] = rates
         (task / "generation.json").write_text(json.dumps(manifest, indent=2))
+        _publish(task, record["attempts"], scores[task], rates)
         verdicts[task] = {"kept": True, "rewards": scores[task]}
     return verdicts
+
+
+async def _run_probes(
+    tasks: list[Path],
+    oracle: AgentConfig,
+    environment: EnvironmentConfig,
+    jobs_dir: Path | None,
+    quiet: bool,
+    concurrent: int | None,
+    scores: dict[Path, dict[str, Any]],
+    reasons: dict[Path, list[str]],
+    attempts: int,
+    stress: int,
+) -> None:
+    """Run the model-free probes in order, each only on tasks no earlier check failed and
+    that have what the probe needs."""
+    shared = (oracle, environment, jobs_dir, quiet, concurrent, scores, reasons)
+    steps: list[tuple[Any, Any, tuple[int, ...]]] = [
+        # A wrong attempt is the oracle run on a copy whose solve.sh is wrong.sh.
+        (_probe_wrong_attempts, lambda t: (t / "solution/wrong.sh").is_file(), (attempts,)),
+        (_probe_cheats, lambda t: True, (attempts,)),
+        (_probe_mutants, mutants, ()),
+        (_probe_alternates, lambda t: (t / ALTERNATE).is_file(), (attempts,)),
+        (_stress, lambda t: stress > 0, (stress,)),
+    ]
+    for probe, applies, extra in steps:
+        probed = [t for t in tasks if not reasons[t] and applies(t)]
+        if probed:
+            await probe(probed, *shared, *extra)
 
 
 async def gate(
@@ -892,12 +1154,16 @@ async def gate(
     attempts: int = ATTEMPTS,
     solver: AgentConfig | None = None,
     solver_k: int = SOLVER_K,
+    stress: int = 0,
 ) -> dict[Path, dict[str, Any]]:
     """Keep each task only if, in every one of `attempts` runs, oracle scores 1, nop
-    scores 0, nothing raises, the task's wrong attempt (solution/wrong.sh, when
-    present) exits 0 and scores 0, and the generic cheat attempt (cheat.sh) scores 0.
-    Then, when a solver is given, drop any task it passes on all solver_k runs. Write
-    generation.json for each kept task."""
+    scores 0 and nothing raises; the task's wrong attempt (solution/wrong.sh, when
+    present) exits 0 and scores 0; the generic cheat attempt (cheat.sh) scores 0; no
+    mutant (solution/mutants/*.sh, when present) scores above 0 and at least MIN_MUTANTS
+    run to the end; the alternate solution (solution/alternate.sh, when present) scores
+    1; and the reference solution scores 1 on `stress` further runs. Then, when a solver
+    is given, drop any task it passes on all solver_k runs. Write generation.json for
+    each kept task."""
     names = [t.resolve().name for t in tasks]
     if any(not name for name in names) or len(set(names)) != len(tasks):
         raise ValueError("task names must be unique within one gate run")
@@ -911,35 +1177,18 @@ async def gate(
     scores, reasons = _gate_reasons(
         tasks, _reward_runs(result), _trial_errors(result), attempts
     )
-    # A wrong attempt is the oracle run on a copy of the task whose solve.sh is wrong.sh.
-    probed = [
-        t for t in tasks if not reasons[t] and (t / "solution" / "wrong.sh").is_file()
-    ]
-    if probed:
-        await _probe_wrong_attempts(
-            probed,
-            agents[0],
-            environment,
-            jobs_dir,
-            quiet,
-            concurrent,
-            scores,
-            reasons,
-            attempts,
-        )
-    alive = [t for t in tasks if not reasons[t]]
-    if alive:
-        await _probe_cheats(
-            alive,
-            agents[0],
-            environment,
-            jobs_dir,
-            quiet,
-            concurrent,
-            scores,
-            reasons,
-            attempts,
-        )
+    await _run_probes(
+        tasks,
+        agents[0],
+        environment,
+        jobs_dir,
+        quiet,
+        concurrent,
+        scores,
+        reasons,
+        attempts,
+        stress,
+    )
     solved = {}
     if solver:
         solved = await _filter_by_solver(

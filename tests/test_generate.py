@@ -73,8 +73,13 @@ class TestAuthor:
         trial = _trial("shop-1", "claude-code", 1.0)
         create, job = _job(tmp_path, [trial])
         produced_root = job.job_dir / trial.trial_name / "artifacts" / "out"
-        _task(produced_root, "refund-twice", **{"solution/wrong.sh": "false\n"})
-        _task(produced_root, "no-wrong-attempt")
+        wrong = {"solution/wrong.sh": "false\n"}
+        _task(produced_root, "refund-twice", **wrong, **_battery(8))
+        _task(produced_root, "no-wrong-attempt", **_battery(8))
+        _task(produced_root, "seven-mutants", **wrong, **_battery(7))
+        no_alternate = _battery(8)
+        del no_alternate["solution/alternate.sh"]
+        _task(produced_root, "no-alternate", **wrong, **no_alternate)
         (produced_root / "half-written" / "environment").mkdir(parents=True)
         with patch.object(g.Job, "create", create):
             produced, job_dir = await g.author(
@@ -107,6 +112,10 @@ class TestAuthor:
         assert job_dir == job.job_dir
         check = (g.TEMPLATE / "tests" / "test.sh").read_text()
         assert all(f in check for f in g.REQUIRED)
+        assert "solution/mutants/*.sh" in check and f"-lt {g.MIN_MUTANTS}" in check
+        brief = (g.TEMPLATE / "instruction.md").read_text()
+        for asked in ("solution/mutants/", g.ALTERNATE, "expert_time_estimate_hours"):
+            assert asked in brief
 
     @pytest.mark.asyncio
     async def test_sets_concurrency_when_asked(self, tmp_path):
@@ -1685,7 +1694,7 @@ class TestGenerateWiring:
         assert fenced.call_args.args[1:] == (want_internals, shape == "service")
         assert all(a.split("\n")[1] == f"Shape: {shape}" for a in addenda)
         assert gate.call_args.args[4]["survey"] == plan
-        assert gate.call_args.args[7:] == (g.SOLVER, g.SOLVER_K)
+        assert gate.call_args.args[7:] == (g.SOLVER, g.SOLVER_K, g.STRESS)
 
 
 class TestSurveyReuse:
@@ -1760,3 +1769,310 @@ class TestSurveyReuse:
         bad.write_text("{not json")
         with pytest.raises(ValueError, match="cannot reuse survey"):
             g.load_survey(bad)
+
+
+def _probe_create(tmp_path, controls, twin_reward, seen):
+    """A fake Job.create: `controls` for jobs on the tasks themselves; for a job on
+    copies, twin_reward(copy name) as the oracle's reward (None leaves the copy unrun)."""
+
+    async def create(config):
+        first = config.tasks[0].path
+        kind = first.parent.name.split("-")[0] if first.parent != tmp_path else "plain"
+        seen.append((kind, config))
+        if kind == "plain":
+            results = list(controls)
+        else:
+            results = [
+                _trial(t.path, "oracle", reward)
+                for t in config.tasks
+                if (reward := twin_reward(t.path.name)) is not None
+            ]
+        return NS(
+            job_dir=tmp_path / "jobs" / kind,
+            run=AsyncMock(return_value=NS(trial_results=results * config.n_attempts)),
+        )
+
+    return create
+
+
+def _battery(n: int = 10, **more: str) -> dict[str, str]:
+    files = {f"solution/mutants/{i:02d}-m.sh": f"echo wrong {i}\n" for i in range(1, n + 1)}
+    return {**files, "solution/alternate.sh": "echo another way\ntrue\n", **more}
+
+
+class TestMutationBattery:
+    @pytest.mark.asyncio
+    async def test_keeps_a_task_whose_mutants_die_and_alternate_passes(self, tmp_path):
+        task = _task(tmp_path, "t", **_battery())
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        seen = []
+        create = _probe_create(
+            tmp_path, controls, lambda name: float(name == "t"), seen
+        )
+        # Copies named "t" are the cheat and alternate copies; only the alternate job
+        # may score 1, so the cheat copy is told apart by its job kind below.
+
+        async def by_kind(config):
+            job = await create(config)
+            if seen[-1][0] == "cheat":
+                job.run.return_value = NS(
+                    trial_results=[_trial(t.path, "oracle", 0.0) for t in config.tasks]
+                    * config.n_attempts
+                )
+            return job
+
+        with patch.object(g.Job, "create", by_kind):
+            verdicts = await g.gate([task], "docker", tmp_path / "jobs", True)
+        kinds = [k for k, _ in seen]
+        assert kinds == ["plain", "cheat", "mutant", "alternate"]
+        mutant_job = seen[2][1]
+        assert mutant_job.n_attempts == 1
+        assert [t.path.name for t in mutant_job.tasks] == [
+            f"t-mut-{i:02d}" for i in range(1, 11)
+        ]
+        assert verdicts[task]["rewards"]["mutants"] == {
+            "killed": 10,
+            "survived": 0,
+            "invalid": 0,
+        }
+        assert verdicts[task]["rewards"]["alternate"] == 1
+
+    @pytest.mark.asyncio
+    async def test_each_mutant_copy_runs_its_own_script(self, tmp_path):
+        files = _battery(8)
+        del files["solution/alternate.sh"]
+        task = _task(tmp_path, "t", **files)
+        solves = {}
+
+        async def create(config):
+            first = config.tasks[0].path
+            if first.parent.name.startswith("mutant-"):
+                for t in config.tasks:
+                    solves[t.path.name] = (t.path / "solution/solve.sh").read_text()
+            trials = [
+                _trial(t.path, a.name, float(t.path == task and a.name == "oracle"))
+                for t in config.tasks
+                for a in config.agents
+            ]
+            return NS(
+                job_dir=tmp_path / "jobs" / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials * config.n_attempts)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            await g.gate([task], "docker", tmp_path / "jobs", True)
+        assert solves == {f"t-mut-{i:02d}": f"echo wrong {i}\n" for i in range(1, 9)}
+        assert (task / "solution/solve.sh").read_text() == "true\n"
+
+    @pytest.mark.asyncio
+    async def test_drops_a_task_when_a_mutant_survives(self, tmp_path):
+        task = _task(tmp_path, "t", **_battery())
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        seen = []
+        create = _probe_create(
+            tmp_path, controls, lambda name: float(name == "t-mut-03"), seen
+        )
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([task], "docker", tmp_path / "jobs", True)
+        reason = verdicts[task]["reason"]
+        assert reason.startswith("the test accepts a wrong solution: 03-m.sh scored")
+        assert "mutant job:" in reason
+        assert [k for k, _ in seen] == ["plain", "cheat", "mutant"]
+        assert not task.exists()
+
+    @pytest.mark.asyncio
+    async def test_crashed_and_unrun_mutants_do_not_count_as_killed(self, tmp_path):
+        task = _task(tmp_path, "t", **_battery())
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        trial_dirs = tmp_path / "trials"
+
+        async def create(config):
+            first = config.tasks[0].path
+            if not first.parent.name.startswith("mutant-"):
+                results = controls * config.n_attempts
+            else:
+                results = []
+                for t in config.tasks:
+                    n = int(t.path.name[-2:])
+                    if n == 1:  # never graded
+                        continue
+                    d = trial_dirs / t.path.name
+                    (d / "agent").mkdir(parents=True)
+                    if n == 2:  # exited non-zero
+                        (d / "agent" / "exit-code.txt").write_text("3")
+                    err = "boom" if n == 3 else None  # raised
+                    results.append(_trial(t.path, "oracle", 0.0, err, trial_dir=d))
+            return NS(
+                job_dir=tmp_path / "jobs" / "j",
+                run=AsyncMock(return_value=NS(trial_results=list(results))),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([task], "docker", tmp_path / "jobs", True)
+        reason = verdicts[task]["reason"]
+        assert reason.startswith("only 7 of 10 mutants ran to the end and scored 0")
+        assert "need 8; invalid: 01-m.sh, 02-m.sh, 03-m.sh" in reason
+
+    @pytest.mark.asyncio
+    async def test_drops_a_task_whose_test_rejects_the_alternate(self, tmp_path):
+        task = _task(tmp_path, "t", **_battery())
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        seen = []
+        create = _probe_create(tmp_path, controls, lambda name: 0.0, seen)
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([task], "docker", tmp_path / "jobs", True)
+        assert verdicts[task]["reason"].startswith(
+            "the test rejects a correct solution: alternate.sh scored 0.0 in 2 of 2 runs"
+        )
+
+    @pytest.mark.asyncio
+    async def test_drops_an_alternate_that_is_the_solution_reformatted(self, tmp_path):
+        solve = "".join(f"step {i}\n" for i in range(30))
+        alt = "# another way\n" + "".join(f"  step {i}\n\n" for i in range(30))
+        task = _task(
+            tmp_path,
+            "t",
+            **{"solution/solve.sh": solve, "solution/alternate.sh": alt},
+        )
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        seen = []
+        create = _probe_create(
+            tmp_path, controls, lambda name: None, seen
+        )
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([task], "docker", tmp_path / "jobs", True)
+        assert "alternate.sh is solve.sh reformatted" in verdicts[task]["reason"]
+
+    def test_same_script_ignores_comments_and_layout_only(self, tmp_path):
+        a, b, c = (tmp_path / n for n in ("a.sh", "b.sh", "c.sh"))
+        a.write_text("".join(f"call {i}\n" for i in range(40)))
+        b.write_text("# note\n" + "".join(f"\tcall {i}\n" for i in range(40)))
+        c.write_text("".join(f"other {i}\n" for i in range(20)) + a.read_text()[:200])
+        assert g.same_script(a, b)
+        assert not g.same_script(a, c)
+
+
+class TestStress:
+    @pytest.mark.asyncio
+    async def test_stress_runs_the_oracle_again_and_records_it(self, tmp_path):
+        task = _task(tmp_path, "t")
+        create, _ = _job(tmp_path, [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)])
+        seen = []
+
+        async def spy(config):
+            seen.append(config)
+            return await create(config)
+
+        with patch.object(g.Job, "create", spy):
+            verdicts = await g.gate([task], "docker", None, True, stress=7)
+        assert seen[-1].n_attempts == 7
+        assert [a.name for a in seen[-1].agents] == ["oracle"]
+        assert verdicts[task]["rewards"]["stress"] == {"runs": 7, "passed": 7}
+
+    @pytest.mark.asyncio
+    async def test_drops_a_task_whose_oracle_fails_one_stress_run(self, tmp_path):
+        task = _task(tmp_path, "t")
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        calls = []
+
+        async def create(config):
+            calls.append(config)
+            stress = config.n_attempts == 5
+            results = (
+                [_trial(task, "oracle", r) for r in (1.0, 1.0, 0.0, 1.0, 1.0)]
+                if stress
+                else controls * config.n_attempts
+            )
+            return NS(
+                job_dir=tmp_path / "jobs" / ("s" if stress else "j"),
+                run=AsyncMock(return_value=NS(trial_results=results)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([task], "docker", None, True, stress=5)
+        assert verdicts[task]["reason"].startswith(
+            "flaky: the reference solution scored 1 in 4 of 5 stress runs"
+        )
+        assert not task.exists()
+
+    def test_cli_gate_and_generate_pass_stress(self, tmp_path):
+        task = _task(tmp_path, "t")
+        fake = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
+        with patch("touchstone.generate.generator.gate", fake):
+            CliRunner().invoke(app, ["gate", str(task), "--no-solver"])
+            default = fake.call_args.kwargs["stress"]
+            CliRunner().invoke(app, ["gate", str(task), "--no-solver", "--stress", "100"])
+        assert (default, fake.call_args.kwargs["stress"]) == (g.STRESS, 100)
+
+
+def _alias_solver_create(tmp_path, controls, rewards):
+    """Like _solver_create, for a solver named only by import path (an alias)."""
+
+    async def create(config):
+        agent = config.agents[0]
+        if agent.name in ("oracle", "nop"):
+            trials = controls * config.n_attempts
+        else:
+            trials = [_trial(t.path, agent.name, r) for t in config.tasks for r in rewards]
+        job_dir = tmp_path / "jobs" / (agent.name or "solver")
+        return NS(job_dir=job_dir, run=AsyncMock(return_value=NS(trial_results=trials)))
+
+    return create
+
+
+class TestPublishedMeasurements:
+    @pytest.mark.asyncio
+    async def test_writes_checks_and_solve_rate_into_task_toml(self, tmp_path):
+        task = _task(tmp_path, "t")
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        solver = g.agent_config("agy-host", "gemini-4-neon-xhigh")
+        create = _alias_solver_create(tmp_path, controls, [1.0, 0.0, 0.0])
+        with patch.object(g.Job, "create", create):
+            await g.gate([task], "docker", None, True, solver=solver)
+        cfg = tomllib.loads((task / "task.toml").read_text())
+        assert cfg["artifacts"] == [{"source": "/tmp/state.json", "service": "svc"}]
+        assert cfg["metadata"]["verification"] == {"attempts": 2, "oracle": 1, "nop": 0}
+        rate = {
+            "agent": "agy-host",
+            "model": "gemini-4-neon-xhigh",
+            "passes": 1,
+            "runs": 3,
+        }
+        assert cfg["metadata"]["solve_rates"] == [rate]
+        assert json.loads((task / "generation.json").read_text())["solve_rates"] == [rate]
+
+    @pytest.mark.asyncio
+    async def test_a_second_gate_adds_a_model_and_keeps_the_record(self, tmp_path):
+        task = _task(tmp_path, "t")
+        (task / "generation.json").write_text(
+            json.dumps(
+                {
+                    "survey_job": "s",
+                    "solve_rates": [
+                        {"agent": "x", "model": "m1", "passes": 0, "runs": 3},
+                        {"agent": "agy-host", "model": "m2", "passes": 3, "runs": 5},
+                    ],
+                }
+            )
+        )
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        solver = g.agent_config("agy-host", "m2")
+        create = _alias_solver_create(tmp_path, controls, [1.0, 1.0, 0.0])
+        with patch.object(g.Job, "create", create):
+            await g.gate([task], "docker", None, True, solver=solver)
+        manifest = json.loads((task / "generation.json").read_text())
+        assert manifest["survey_job"] == "s"
+        assert manifest["solve_rates"] == [
+            {"agent": "x", "model": "m1", "passes": 0, "runs": 3},
+            {"agent": "agy-host", "model": "m2", "passes": 2, "runs": 3},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_no_solve_rates_without_a_solver(self, tmp_path):
+        task = _task(tmp_path, "t")
+        create, _ = _job(tmp_path, [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)])
+        with patch.object(g.Job, "create", create):
+            await g.gate([task], "docker", None, True)
+        cfg = tomllib.loads((task / "task.toml").read_text())
+        assert "solve_rates" not in cfg["metadata"]
+        assert "solve_rates" not in json.loads((task / "generation.json").read_text())

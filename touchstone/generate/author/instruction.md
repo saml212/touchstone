@@ -123,13 +123,32 @@ Do this:
      so such an attempt proves nothing. It must really change the system, and the test
      must score it 0. The generator runs it against a fresh build and drops the task if it
      passes or exits non-zero.
-   - task.toml: `schema_version = "1.4"` plus any [agent] or [verifier] timeouts you need.
+   - solution/mutants/: ten more wrong attempts, one script each (`01-short-name.sh` to
+     `10-short-name.sh`), each solve.sh with one decision changed, and each a different
+     mistake a competent person could make: a step skipped, a neighbouring record chosen,
+     the rule ignored, part of the job left undone, an extra change the request does not
+     allow, the result reached by a shortcut the request rules out. The rules for wrong.sh
+     hold for each: it runs to the end, exits 0, really changes the system, and the test
+     scores it 0. When a mutant passes your test, the test is too weak: fix the test,
+     never the mutant. The generator runs every mutant against a fresh build and drops
+     the task if one passes or fewer than eight are valid.
+   - solution/alternate.sh: a second correct solution that takes a different approach
+     from solve.sh: other operations, endpoints or tools, another order, or another
+     choice where the request leaves one open. The same script reworded does not count.
+     The test must score it 1; if it does not, the test checks how the job was done
+     rather than its outcome, so fix the test. The generator drops the task if the
+     alternate fails.
+   - task.toml: `schema_version = "1.4"` plus any [agent] or [verifier] timeouts you need,
+     and a `[metadata]` table with `expert_time_estimate_hours`: the hours a practising
+     expert who knows this kind of system, but not this instance, needs to do the job by
+     hand, investigation included. Give your honest estimate as a number.
 5. Run solution/solve.sh against the live system, produce the snapshot the way your
    collect command will, and run tests/test.sh on it before you finish. If you cannot run
    commands in the service's container, run the collect command here against a copy of the
    data to check what it writes, and compare what the interface reports after solve.sh
-   with what your test expects. An empty attempt and the wrong attempt must both fail the
-   test.
+   with what your test expects. An empty attempt, the wrong attempt and every mutant must
+   fail the test, and the alternate solution must pass it: run each one from a fresh
+   state before you finish.
 
 Write exactly one task. Do not copy files from /privileged/material into the task.
 If an assigned job, a shape and a list of internals follow, write the task for that job

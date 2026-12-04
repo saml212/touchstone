@@ -43,6 +43,14 @@ SolverK = Annotated[
     int,
     Option("--solver-k", min=1, help="Solver runs per task; passing all drops it."),
 ]
+Stress = Annotated[
+    int,
+    Option(
+        "--stress",
+        min=0,
+        help="Extra reference-solution runs a task must all pass (0 skips).",
+    ),
+]
 NoSolver = Annotated[
     bool,
     Option("--no-solver", help="Skip the cheap-solver filter (no model calls)."),
@@ -125,6 +133,7 @@ async def _run_generate(
     solver: AgentConfig | None = None,
     solver_k: int = gen.SOLVER_K,
     survey_file: Path | None = None,
+    stress: int = gen.STRESS,
 ) -> None:
     if survey_file is not None:
         plan, survey_job = gen.load_survey(survey_file), survey_file
@@ -162,6 +171,7 @@ async def _run_generate(
             attempts,
             solver,
             solver_k,
+            stress,
         )
     )
 
@@ -214,6 +224,7 @@ def generate(
     solver_model: SolverModel = None,
     solver_k: SolverK = gen.SOLVER_K,
     no_solver: NoSolver = False,
+    stress: Stress = gen.STRESS,
     survey_file: Annotated[
         Path | None,
         Option(
@@ -240,6 +251,7 @@ def generate(
                 _solver(no_solver, solver_agent, solver_model),
                 solver_k,
                 survey_file,
+                stress,
             )
         )
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
@@ -268,10 +280,12 @@ def gate(
     solver_model: SolverModel = None,
     solver_k: SolverK = gen.SOLVER_K,
     no_solver: NoSolver = False,
+    stress: Stress = gen.STRESS,
 ) -> None:
-    """Keep each task only if, in every run, oracle scores 1, nop scores 0 and the
-    wrong attempt exits 0 and scores 0, and the cheap solver does not pass it on
-    every run; delete the rest."""
+    """Keep each task only if, in every run, oracle scores 1, nop scores 0, the wrong
+    attempt and every mutant exit 0 and score 0, the generic cheat scores 0, the
+    alternate solution scores 1, the reference solution passes the stress runs, and the
+    cheap solver does not pass it on every run; delete the rest."""
     solver = _solver(no_solver, solver_agent, solver_model)
     try:
         _report(
@@ -284,6 +298,7 @@ def gate(
                     attempts=attempts,
                     solver=solver,
                     solver_k=solver_k,
+                    stress=stress,
                 )
             )
         )
