@@ -214,9 +214,33 @@ def _valid_jobs(jobs: Any) -> bool:
     if len(jobs) < 5 or len(set(names)) != len(names):
         return False
     return all(
-        NAME.match(name) and job["description"].strip()
+        NAME.match(name)
+        and job["description"].strip()
+        and job.get("kind", "act") in KINDS
         for name, job in zip(names, jobs, strict=True)
     )
+
+
+KINDS = ("act", "read-then-decide", "partly-forbidden")
+
+
+def _job_key(job: dict[str, Any]) -> tuple[str, ...]:
+    rule, records = job.get("rule"), job.get("records")
+    if isinstance(rule, str) and isinstance(records, str) and rule.strip():
+        return (rule.strip().lower(), records.strip().lower())
+    return (job["name"],)
+
+
+def dedupe_jobs(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the first job for each (rule, kind of record); a job without both stays."""
+    seen: set[tuple[str, ...]] = set()
+    kept = []
+    for job in jobs:
+        key = _job_key(job)
+        if key not in seen:
+            seen.add(key)
+            kept.append(job)
+    return kept
 
 
 def check_survey(plan: Any) -> dict[str, Any]:
@@ -230,7 +254,8 @@ def check_survey(plan: Any) -> dict[str, Any]:
             and _valid_jobs(jobs)
         )
         if ok:
-            return {**plan, "internals": internals if shape == "service" else []}
+            kept = internals if shape == "service" else []
+            return {**plan, "internals": kept, "jobs": dedupe_jobs(jobs)}
     except (TypeError, KeyError, AttributeError):
         pass
     raise ValueError("survey.json is not a complete survey")

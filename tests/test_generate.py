@@ -535,6 +535,7 @@ class TestSurvey:
             {"jobs": [{"name": "Bad Name", "description": "d"}] * 5},
             {"jobs": [{"name": "same", "description": "d"}] * 5},
             {"jobs": [{"name": f"j{i}", "description": " "} for i in range(5)]},
+            {"jobs": [{"name": f"j{i}", "description": "d", "kind": "vague"} for i in range(5)]},
         ],
     )
     def test_check_survey_rejects_incomplete_surveys(self, over):
@@ -550,7 +551,82 @@ class TestSurvey:
         ]
 
 
+class TestSurveyMix:
+    def _jobs(self, rows):
+        return [
+            {"name": f"j{i}", "description": "d", "kind": k, "rule": r, "records": rec}
+            for i, (k, r, rec) in enumerate(rows)
+        ]
+
+    def test_dedupes_jobs_on_rule_and_record_kind(self):
+        jobs = self._jobs(
+            [
+                ("act", "issue before receive", "purchase order"),
+                ("act", "Issue before receive ", "purchase order"),
+                ("read-then-decide", "issue before receive", "sales order"),
+                ("partly-forbidden", "no shipping to embargoed", "shipment"),
+                ("act", "expiry first", "stock item"),
+                ("act", "expiry first", "stock item"),
+            ]
+        )
+        plan = g.check_survey({"shape": "code", "internals": [], "jobs": jobs})
+        assert [j["name"] for j in plan["jobs"]] == ["j0", "j2", "j3", "j4"]
+
+    def test_keeps_jobs_without_a_rule_label(self):
+        plan = g.check_survey(json.loads(_survey_json()))
+        assert len(plan["jobs"]) == 5
+
+    def test_survey_template_asks_for_the_mix(self):
+        text = (g.SURVEY / "instruction.md").read_text()
+        for phrase in (
+            "read-then-decide, at least a third",
+            "partly-forbidden, about a quarter",
+            "fifteen or more operations",
+            "no two share both their rule and their kind of record",
+            '"kind"',
+            '"rule"',
+            '"records"',
+        ):
+            assert phrase in text
+
+    def test_author_template_keeps_rules_and_steps_out_of_the_instruction(self):
+        text = (g.TEMPLATE / "instruction.md").read_text()
+        for phrase in (
+            "two to four sentences",
+            "No numbered steps",
+            "Leave out any rule the system enforces",
+            "accept every\n       end state it allows",
+            "check that nothing outside the job changed",
+            'check every "do not"',
+            "runs to the end, exits 0",
+            "The assigned job's rule is for you",
+        ):
+            assert phrase in text, phrase
+
+
 class TestAuthorAddenda:
+    def test_addendum_labels_the_rule_as_the_teachers(self):
+        from touchstone.cli.generate import _build_addenda
+
+        plan = {
+            "shape": "service",
+            "internals": ["/opt/x"],
+            "jobs": [
+                {"name": "a", "description": "do a", "rule": "issue before receive"},
+                {"name": "b", "description": "do b"},
+            ],
+        }
+        first, second = _build_addenda(plan, None)
+        assert first.splitlines() == [
+            "Assigned job: a: do a",
+            "Rule (for your test; see when it may appear in instruction.md): "
+            "issue before receive",
+            "Shape: service",
+            "Internals: /opt/x",
+        ]
+        assert "Rule" not in second
+
+
     @pytest.mark.asyncio
     async def test_one_task_per_addendum_with_a_single_attempt_each(self, tmp_path):
         env = _env(tmp_path)

@@ -32,15 +32,21 @@ def _report(verdicts: dict[Path, dict[str, Any]]) -> None:
         raise SystemExit(1)
 
 
+RULE_LABEL = "Rule (for your test; see when it may appear in instruction.md)"
+
+
+def _addendum(job: dict[str, Any], shape: str, internals: list[str]) -> str:
+    lines = [f"Assigned job: {job['name']}: {job['description']}"]
+    if job.get("rule"):
+        lines.append(f"{RULE_LABEL}: {job['rule']}")
+    lines += [f"Shape: {shape}", f"Internals: {', '.join(internals) or 'none'}"]
+    return "\n".join(lines)
+
+
 def _build_addenda(plan: dict[str, Any], n: int | None) -> list[str]:
     jobs, internals, shape = plan["jobs"], plan["internals"], plan["shape"]
     count = n or len(jobs)
-    return [
-        f"Assigned job: {job['name']}: {job['description']}\n"
-        f"Shape: {shape}\n"
-        f"Internals: {', '.join(internals) or 'none'}"
-        for job in (jobs * count)[:count]
-    ]
+    return [_addendum(job, shape, internals) for job in (jobs * count)[:count]]
 
 
 def _collect_and_fence_one(

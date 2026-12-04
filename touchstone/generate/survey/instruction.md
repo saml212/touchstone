@@ -21,6 +21,11 @@ Terms:
   rule. Example: a traveler wants a two-person trip moved to the next day in the same cabin
   with one bag added, paying with a certificate; the rules do not accept a certificate for
   a change, so the card on file must pay, and the bag is free at this traveler's status.
+  In a system that is code and files (infrastructure, a database server, a network, a
+  simulation, a library), a job is the ticket an engineer gets: a symptom to diagnose and
+  fix, a capability to add, a target to meet. Its outcome is checked by inspecting or
+  running the system, exactly or, for numeric results, within a tolerance the problem
+  itself fixes.
 
 Explore the system, its rules included: read the source and the documents, and try
 operations through the interface with the access the student will have. Then write
@@ -29,7 +34,14 @@ operations through the interface with the access the student will have. Then wri
 {
   "shape": "service" or "code",
   "internals": ["/absolute/path", ...],
-  "jobs": [{"name": "lowercase-hyphen-name", "description": "two to four sentences"}, ...]
+  "jobs": [{
+    "name": "lowercase-hyphen-name",
+    "description": "two to four sentences",
+    "kind": "act" or "read-then-decide" or "partly-forbidden",
+    "rule": "a short name for the rule the job turns on",
+    "records": "the main kind of record or component it changes",
+    "operations": the number of operations a correct solution takes
+  }, ...]
 }
 
 - shape: where the state the jobs change lives decides it. "service" only if that state
@@ -53,9 +65,18 @@ operations through the interface with the access the student will have. Then wri
   - It can be done through the interface with the student's access, and every fact its
     outcome depends on can be read or observed there or can be told to the student.
   - It has one correct end state, the same for every correct way of doing it.
-  - In about a third of the jobs a rule forbids part of what the user asks while the rest
-    is allowed (three lines to ship, one of which may not ship), so the correct outcome is
-    a specific change and never "nothing happened".
+  Mix the jobs like this, and label each with its kind:
+  - read-then-decide, at least a third: the user states a goal and the right action depends
+    on data the student must read first (which batch expires first, which orders a change
+    affects, which counts disagree, which log line shows the cause). Ask the way a real
+    ticket does, without naming the records or the cause, as long as the system shows them.
+  - partly-forbidden, about a quarter: a rule forbids part of what the user asks while the
+    rest is allowed (three lines to ship, one of which may not ship), so the correct
+    outcome is a specific change plus a refusal the student records through the interface
+    (a note or a status the system offers), and never "nothing happened".
+  - act: the rest.
+  At least three jobs take fifteen or more operations. At most two jobs turn on the same
+  rule, and no two share both their rule and their kind of record.
   Leave out the service's own control, session, diagnostic, or configuration operations
   (starting a conversation, reporting runtime status, ending a session); those are plumbing,
   not jobs. Vary the situations: different customers, different states of the data,

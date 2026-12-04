@@ -9,9 +9,10 @@ What makes a good task. The job is one a real user of the software would ask for
 several different operations (at least three that change or decide something) and turns on
 a rule: a condition the system enforces or its users must follow, which makes the obvious
 sequence of steps wrong or incomplete. It has one correct end state. It should be hard
-enough that a capable agent sometimes fails on the first try, and the difficulty must come
-from the number of operations and from the rule, never from missing information, an
-ambiguous request, or a check on something the instruction does not say.
+enough that a capable agent often fails on the first try. The difficulty comes from the
+number of operations, from the rule, and from the investigation a real request needs (the
+student must find which records, which cause, which constraint applies), never from a fact
+the student cannot discover, or a check on something the instruction does not say.
 
 Two shapes of environment, two ways to make a task:
 - Service: the state the job changes lives in a separate compose service, and the student
@@ -57,15 +58,16 @@ Do this:
    run, and nowhere else.
 3. Compute the exact expected outcome yourself.
 4. Write the task into /app/out/<name>/ with a lowercase-hyphen name:
-   - instruction.md: the user's request and what must be true when the student is done, in
-     the student's terms. The student starts with nothing but this file, so give it
-     everything a real user would have: how to reach the interface (its address, its
-     protocol, the credentials or where they are, what it offers), the names or references
-     of the records involved, and any rule the outcome depends on that the student cannot
-     read or observe through the interface. If two readings of the request lead to
-     different end states, add the missing fact. If the interface is an MCP server, also
-     add an `[[environment.mcp_servers]]` block (name, transport, url) to task.toml.
-     State the goal or the symptom, never the steps or the diagnosis: do not name the
+   - instruction.md: the user's request as the user would write it: two to four sentences
+     that state the goal or the symptom, plus what a real user would give (how to reach the
+     interface: its address, its protocol, the credentials or where they are; the names or
+     references of the records involved). No numbered steps and no list of conditions that
+     restates your test. Leave out any rule the system enforces or shows (it rejects the
+     wrong operation, or its data or documents state the constraint): the student must find
+     it. Name a rule only when it is policy the interface cannot reveal, and then state the
+     policy, never how to satisfy it. If two readings of the request lead to different end
+     states, add the missing fact. If the interface is an MCP server, also add an
+     `[[environment.mcp_servers]]` block (name, transport, url) to task.toml. Never name the
      operations, the cause, the fix, the file, or the function. If a reader could solve it
      from the instruction alone without looking at the system, it says too much. Mention
      nothing under /privileged and no path listed as internals.
@@ -83,22 +85,31 @@ Do this:
      - check the whole outcome: the result of every operation of the job, and that the
        records the rule protects are as they should be. A check on one field passes
        partial work;
-     - check only what the instruction states or what follows from it. Find records by the
-       names or references the instruction gives, never by an id the system assigned
-       during the attempt (a student who retried a step gets different ids), and do not
-       check timestamps, ordering or formatting the instruction does not fix;
+     - check only what the instruction states or what follows from it, and accept every
+       end state it allows: if more than one sensible action leaves a different status or
+       value (closing an order after receiving it, or leaving it open), accept each, or
+       make the instruction say which. Find records by the names or references the
+       instruction gives, never by an id the system assigned during the attempt (a student
+       who retried a step gets different ids), and do not check timestamps, ordering or
+       formatting the instruction does not fix;
+     - check that nothing outside the job changed: dump every table or file the job
+       touches, not only the target rows, and require the records the job had no reason to
+       touch to be as they were (nothing deleted, nothing altered);
+     - check every "do not" the instruction contains;
      - score 0 when nothing was done, when the student ran out of time partway, when only
        part was done, and when the rule was ignored. Where the rule forbids part of the
        request, an unchanged record alone must never pass: require the changes the allowed
        part makes, or a refusal the student records through the interface (a note or a
        status the system offers) that the instruction asks for.
    - solution/solve.sh: does the job from the student's position so the test passes.
-   - solution/wrong.sh: the most tempting wrong attempt, from the student's position: what
-     an agent does that missed the rule (it performs the forbidden part) or stopped early
-     (it completes only the first operations); in the code shape, a change that removes
-     the symptom without doing the job. It must really change the system, and the test
+   - solution/wrong.sh: the most tempting wrong attempt, from the student's position. It
+     runs to the end, exits 0, and leaves a plausible but wrong end state: it performs the
+     forbidden part, picks the wrong records (wrong lot, wrong location, wrong customer),
+     or, in the code shape, removes the symptom without fixing the cause. Never an attempt
+     that stops on an error from the interface: an agent reads the error and tries again,
+     so such an attempt proves nothing. It must really change the system, and the test
      must score it 0. The generator runs it against a fresh build and drops the task if it
-     passes.
+     passes or exits non-zero.
    - task.toml: `schema_version = "1.4"` plus any [agent] or [verifier] timeouts you need.
 5. Run solution/solve.sh against the live system, produce the snapshot the way your
    collect command will, and run tests/test.sh on it before you finish. If you cannot run
@@ -109,4 +120,5 @@ Do this:
 
 Write exactly one task. Do not copy files from /privileged/material into the task.
 If an assigned job, a shape and a list of internals follow, write the task for that job
-in that shape and treat those paths as the internals.
+in that shape and treat those paths as the internals. The assigned job's rule is for you:
+it decides your test, and it goes into instruction.md only under the rule above.
