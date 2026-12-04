@@ -54,11 +54,14 @@ def _trial(
 
 
 def _job(tmp_path: Path, trials):
-    job = NS(
-        job_dir=tmp_path / "jobs" / "j",
-        run=AsyncMock(return_value=NS(trial_results=trials)),
-    )
-    return AsyncMock(return_value=job), job
+    """A fake Harbor job whose run returns `trials` once per requested attempt."""
+    job = NS(job_dir=tmp_path / "jobs" / "j", run=AsyncMock())
+
+    async def make(config):
+        job.run.return_value = NS(trial_results=list(trials) * config.n_attempts)
+        return job
+
+    return AsyncMock(side_effect=make), job
 
 
 class TestAuthor:
@@ -166,7 +169,7 @@ class TestGate:
                 _trial(path, agent.name, float(path == task and agent.name == "oracle"),
                        task_name="inventory/create-location")
                 for agent in config.agents
-            ]
+            ] * config.n_attempts
             return NS(
                 job_dir=tmp_path / "job",
                 run=AsyncMock(return_value=NS(trial_results=trials)),
@@ -200,7 +203,7 @@ class TestGate:
         manifest = json.loads((good / "generation.json").read_text())
         assert manifest["agent"] == "claude-code"
         assert manifest["rewards"] == {"oracle": 1.0, "nop": 0.0}
-        assert verdicts[bad]["reason"] == "nop scored 1.0"
+        assert verdicts[bad]["reason"].startswith("nop scored 1.0 in 2 of 2 runs")
         assert not bad.exists()
 
     @pytest.mark.asyncio
@@ -254,7 +257,7 @@ class TestGate:
                 [_trial(t.path, "oracle", float(t.path.name == "lax")) for t in config.tasks]
                 if twins
                 else first
-            )
+            ) * config.n_attempts
             return NS(
                 job_dir=tmp_path / "jobs" / ("w" if twins else "j"),
                 run=AsyncMock(return_value=NS(trial_results=results)),
@@ -286,7 +289,7 @@ class TestGate:
             trials = (
                 [_trial(path, "oracle", 1.0), _trial(path, "nop", 0.0)]
                 if path == task else [_trial(path, "oracle", reward, "build failed")]
-            )
+            ) * config.n_attempts
             return NS(
                 job_dir=tmp_path / "j",
                 run=AsyncMock(return_value=NS(trial_results=trials)),
@@ -295,6 +298,84 @@ class TestGate:
         with patch.object(g.Job, "create", create):
             verdicts = await g.gate([task], "docker", tmp_path / "jobs", True)
         assert verdicts[task]["reason"].startswith("wrong attempt raised: build failed")
+
+
+    @pytest.mark.asyncio
+    async def test_runs_every_control_twice_by_default(self, tmp_path):
+        task = _task(tmp_path, "t", **{"solution/wrong.sh": "x\n"})
+        create, _ = _job(tmp_path, [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)])
+        with patch.object(g.Job, "create", create):
+            await g.gate([task], "docker", tmp_path / "jobs", True)
+        assert [c.args[0].n_attempts for c in create.call_args_list] == [2, 2]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("agent", "runs", "reason"),
+        [
+            ("oracle", [1.0, 0.0], "oracle scored 0.0 in 1 of 2 runs"),
+            ("nop", [0.0, 1.0], "nop scored 1.0 in 1 of 2 runs"),
+        ],
+    )
+    async def test_drops_a_task_with_one_flaky_control(self, tmp_path, agent, runs, reason):
+        task = _task(tmp_path, "flaky")
+        steady = {"oracle": 1.0, "nop": 0.0}
+        trials = [_trial(task, a, r) for a, r in steady.items() if a != agent] * 2
+        trials += [_trial(task, agent, r) for r in runs]
+
+        async def create(config):
+            return NS(
+                job_dir=tmp_path / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([task], "docker", tmp_path / "jobs", True)
+        assert verdicts[task]["reason"].startswith(reason)
+        assert not task.exists()
+
+    @pytest.mark.asyncio
+    async def test_drops_a_task_whose_wrong_attempt_passes_once(self, tmp_path):
+        task = _task(tmp_path, "t", **{"solution/wrong.sh": "x\n"})
+
+        async def create(config):
+            path = config.tasks[0].path
+            trials = (
+                [_trial(path, "oracle", 1.0), _trial(path, "nop", 0.0)] * 2
+                if path == task
+                else [_trial(path, "oracle", 0.0), _trial(path, "oracle", 1.0)]
+            )
+            return NS(job_dir=tmp_path / "j", run=AsyncMock(return_value=NS(trial_results=trials)))
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([task], "docker", tmp_path / "jobs", True)
+        assert verdicts[task]["reason"].startswith("wrong attempt scored 1.0 in 1 of 2 runs")
+
+    @pytest.mark.asyncio
+    async def test_drops_a_task_with_a_missing_run(self, tmp_path):
+        task = _task(tmp_path, "t")
+
+        async def create(config):
+            trials = [_trial(task, "oracle", 1.0)] * 2 + [_trial(task, "nop", 0.0)]
+            return NS(job_dir=tmp_path / "j", run=AsyncMock(return_value=NS(trial_results=trials)))
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([task], "docker", tmp_path / "jobs", True)
+        assert verdicts[task]["reason"].startswith("nop ran 1 of 2 times")
+
+    @pytest.mark.asyncio
+    async def test_one_attempt_on_request_and_recorded(self, tmp_path):
+        task = _task(tmp_path, "t")
+        create, _ = _job(tmp_path, [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)])
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([task], "docker", tmp_path / "jobs", True, attempts=1)
+        assert verdicts[task]["kept"]
+        assert create.call_args.args[0].n_attempts == 1
+        assert json.loads((task / "generation.json").read_text())["attempts"] == 1
+
+    @pytest.mark.asyncio
+    async def test_rejects_zero_attempts(self, tmp_path):
+        with pytest.raises(ValueError, match="attempts"):
+            await g.gate([_task(tmp_path, "t")], "docker", None, True, attempts=0)
 
 
 class TestCli:
@@ -340,6 +421,15 @@ class TestCli:
             result = CliRunner().invoke(app, ["gate", str(task)])
         assert result.exit_code == 1
         assert "Dropped: t: nop scored 1.0" in result.output
+        assert fake.call_args.kwargs["attempts"] == g.ATTEMPTS
+
+    def test_gate_passes_attempts(self, tmp_path):
+        task = _task(tmp_path, "t")
+        fake = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
+        with patch("touchstone.generate.generator.gate", fake):
+            result = CliRunner().invoke(app, ["gate", str(task), "--attempts", "3"])
+        assert result.exit_code == 0, result.output
+        assert fake.call_args.kwargs["attempts"] == 3
 
 
 class TestHardening:

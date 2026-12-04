@@ -42,6 +42,8 @@ REQUIRED = (
     "solution/wrong.sh",
 )
 EMPTY = hashlib.sha256(b"").hexdigest()
+# Gate runs each control this many times; one flaky pass or fail drops the task.
+ATTEMPTS = 2
 
 
 def _mkdir(jobs_dir: Path | None) -> Path:
@@ -90,6 +92,28 @@ def _rewards(result: Any) -> dict[tuple[Path, str], float | None]:
     return rewards
 
 
+def _reward_runs(result: Any) -> dict[tuple[Path, str], list[float | None]]:
+    runs: dict[tuple[Path, str], list[float | None]] = {}
+    for trial in result.trial_results:
+        values = trial.verifier_result.rewards if trial.verifier_result else None
+        runs.setdefault(_trial_key(trial), []).append((values or {}).get("reward"))
+    return runs
+
+
+def _verdict(runs: list[float | None], want: float, attempts: int) -> tuple[Any, str]:
+    """Return the score to record for a control and why it fails (empty if it passes).
+
+    Every attempt must score want; the recorded score is the first that did not."""
+    off = [r for r in runs if r != want]
+    score = off[0] if off else (want if runs else None)
+    if len(runs) < attempts:
+        return score, f"ran {len(runs)} of {attempts} times"
+    if off:
+        tally = f" in {len(off)} of {len(runs)} runs" if len(runs) > 1 else ""
+        return score, f"scored {off[0]}{tally}"
+    return score, ""
+
+
 def _trial_errors(result: Any) -> dict[tuple[Path, str], str]:
     return {
         _trial_key(trial): trial.exception_info.exception_message
@@ -110,6 +134,7 @@ async def _run(
     jobs_dir: Path | None,
     quiet: bool,
     concurrent: int | None = None,
+    attempts: int = 1,
 ) -> tuple[Any, Any]:
     """Run agents on tasks as one Harbor job; return the job and its result."""
     config = JobConfig(
@@ -118,6 +143,7 @@ async def _run(
         agents=agents,
         environment=environment,
         tasks=[TaskConfig(path=t) for t in tasks],
+        n_attempts=attempts,
         **({"n_concurrent_trials": concurrent} if concurrent else {}),
     )
     job = await Job.create(config)
@@ -488,20 +514,27 @@ def fence(task: Path, internals: list[str], service: bool = False) -> None:
 
 def _gate_reasons(
     tasks: list[Path],
-    scores: dict[Path, dict[str, float | None]],
+    runs: dict[tuple[Path, str], list[float | None]],
     errors: dict[tuple[Path, str], str],
-) -> dict[Path, list[str]]:
+    attempts: int,
+) -> tuple[dict[Path, dict[str, Any]], dict[Path, list[str]]]:
+    scores: dict[Path, dict[str, Any]] = {}
     reasons: dict[Path, list[str]] = {}
     for t in tasks:
         path = t.resolve()
-        reasons[t] = [
-            f"{a} raised: {errors[path, a]}"
-            if (path, a) in errors
-            else f"{a} scored {scores[t][a]}"
-            for a, want in (("oracle", 1), ("nop", 0))
-            if scores[t][a] != want or (path, a) in errors
-        ]
-    return reasons
+        scores[t], reasons[t] = {}, []
+        for a, want in (("oracle", 1), ("nop", 0)):
+            scores[t][a], why = _verdict(runs.get((path, a), []), want, attempts)
+            if (path, a) in errors:
+                reasons[t].append(f"{a} raised: {errors[path, a]}")
+            elif why:
+                reasons[t].append(f"{a} {why}" + _NOP_HINT * (a == "nop"))
+    return scores, reasons
+
+
+# A run that does nothing must fail. A task whose right answer is to refuse or report
+# has to require a recorded note or state change, or it cannot be graded.
+_NOP_HINT = " (doing nothing must fail; a refusal must leave a recorded note or state)"
 
 
 async def _probe_wrong_attempts(
@@ -511,8 +544,9 @@ async def _probe_wrong_attempts(
     jobs_dir: Path | None,
     quiet: bool,
     concurrent: int | None,
-    scores: dict[Path, dict[str, float | None]],
+    scores: dict[Path, dict[str, Any]],
     reasons: dict[Path, list[str]],
+    attempts: int,
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="wrong-", dir=_mkdir(jobs_dir)) as tmp:
         twins = {task: (Path(tmp) / task.name).resolve() for task in probed}
@@ -520,17 +554,23 @@ async def _probe_wrong_attempts(
             shutil.copytree(task, twin)
             shutil.copy2(twin / "solution/wrong.sh", twin / "solution/solve.sh")
         wrong_job, result = await _run(
-            list(twins.values()), [oracle], environment, jobs_dir, quiet, concurrent
+            list(twins.values()),
+            [oracle],
+            environment,
+            jobs_dir,
+            quiet,
+            concurrent,
+            attempts,
         )
-        wrong_rewards = _rewards(result)
+        wrong_runs = _reward_runs(result)
         wrong_errors = _trial_errors(result)
     for task, twin in twins.items():
         key = (twin, "oracle")
-        score = scores[task]["wrong"] = wrong_rewards.get(key)
+        scores[task]["wrong"], why = _verdict(wrong_runs.get(key, []), 0, attempts)
         if key in wrong_errors:
             reason = f"wrong attempt raised: {wrong_errors[key]}"
-        elif score != 0:
-            reason = f"wrong attempt scored {score}"
+        elif why:
+            reason = f"wrong attempt {why}"
         else:
             continue
         reasons[task] = [f"{reason} (wrong-attempt job: {wrong_job.job_dir})"]
@@ -539,7 +579,7 @@ async def _probe_wrong_attempts(
 def _apply_gate_verdicts(
     tasks: list[Path],
     reasons: dict[Path, list[str]],
-    scores: dict[Path, dict[str, float | None]],
+    scores: dict[Path, dict[str, Any]],
     record: dict[str, Any],
 ) -> dict[Path, dict[str, Any]]:
     verdicts: dict[Path, dict[str, Any]] = {}
@@ -562,26 +602,38 @@ async def gate(
     quiet: bool,
     record: dict[str, Any] | None = None,
     concurrent: int | None = None,
+    attempts: int = ATTEMPTS,
 ) -> dict[Path, dict[str, Any]]:
-    """Keep each task only if oracle scores 1, nop scores 0, neither raises, and the task's
-    wrong attempt (solution/wrong.sh, when present) scores 0; write generation.json."""
+    """Keep each task only if, in every one of `attempts` runs, oracle scores 1, nop
+    scores 0, nothing raises, and the task's wrong attempt (solution/wrong.sh, when
+    present) scores 0; write generation.json."""
     if len({t.name for t in tasks}) != len(tasks):
         raise ValueError("task names must be unique within one gate run")
+    if attempts < 1:
+        raise ValueError("attempts must be at least 1")
     environment = EnvironmentConfig(type=env_type)
     agents = [AgentConfig(name=name) for name in ("oracle", "nop")]
-    job, result = await _run(tasks, agents, environment, jobs_dir, quiet, concurrent)
-    rewards = _rewards(result)
-    scores = {
-        t: {a: rewards.get((t.resolve(), a)) for a in ("oracle", "nop")} for t in tasks
-    }
-    reasons = _gate_reasons(tasks, scores, _trial_errors(result))
+    job, result = await _run(
+        tasks, agents, environment, jobs_dir, quiet, concurrent, attempts
+    )
+    scores, reasons = _gate_reasons(
+        tasks, _reward_runs(result), _trial_errors(result), attempts
+    )
     # A wrong attempt is the oracle run on a copy of the task whose solve.sh is wrong.sh.
     probed = [
         t for t in tasks if not reasons[t] and (t / "solution" / "wrong.sh").is_file()
     ]
     if probed:
         await _probe_wrong_attempts(
-            probed, agents[0], environment, jobs_dir, quiet, concurrent, scores, reasons
+            probed,
+            agents[0],
+            environment,
+            jobs_dir,
+            quiet,
+            concurrent,
+            scores,
+            reasons,
+            attempts,
         )
-    full_record = {**(record or {}), "gate_job": str(job.job_dir)}
+    full_record = {**(record or {}), "gate_job": str(job.job_dir), "attempts": attempts}
     return _apply_gate_verdicts(tasks, reasons, scores, full_record)

@@ -86,6 +86,7 @@ async def _run_generate(
     jobs_dir: Path | None,
     quiet: bool,
     concurrent: int | None,
+    attempts: int = gen.ATTEMPTS,
 ) -> None:
     plan, survey_job = await gen.survey(
         env, agent, model, src, env_type, jobs_dir, quiet
@@ -109,7 +110,9 @@ async def _run_generate(
         "survey_job": str(survey_job),
         "author_job": str(author_job),
     }
-    _report(await gen.gate(tasks, env_type, jobs_dir, quiet, record, concurrent))
+    _report(
+        await gen.gate(tasks, env_type, jobs_dir, quiet, record, concurrent, attempts)
+    )
 
 
 @app.command()
@@ -152,12 +155,26 @@ def generate(
         int | None,
         Option("--n-concurrent", min=1, help="Trials to run at once in each phase."),
     ] = None,
+    attempts: Annotated[
+        int,
+        Option("--attempts", min=1, help="Times the gate runs each control."),
+    ] = gen.ATTEMPTS,
 ) -> None:
     """Survey ENV, author one task per job in a privileged copy of it, fence, then gate."""
     try:
         run_async(
             _run_generate(
-                env, out, agent, model, src, n, env_type, jobs_dir, quiet, concurrent
+                env,
+                out,
+                agent,
+                model,
+                src,
+                n,
+                env_type,
+                jobs_dir,
+                quiet,
+                concurrent,
+                attempts,
             )
         )
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
@@ -178,10 +195,17 @@ def gate(
     quiet: Annotated[
         bool, Option("-q", "--quiet", help="Suppress trial progress.")
     ] = False,
+    attempts: Annotated[
+        int,
+        Option("--attempts", min=1, help="Times the gate runs each control."),
+    ] = gen.ATTEMPTS,
 ) -> None:
-    """Keep each task only if oracle scores 1 and nop scores 0; delete the rest."""
+    """Keep each task only if, in every run, oracle scores 1, nop scores 0 and the
+    wrong attempt scores 0; delete the rest."""
     try:
-        _report(run_async(gen.gate(tasks, env_type, jobs_dir, quiet)))
+        _report(
+            run_async(gen.gate(tasks, env_type, jobs_dir, quiet, attempts=attempts))
+        )
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
         console.print(f"[red]Error: {e}[/red]")
         raise SystemExit(1) from None
