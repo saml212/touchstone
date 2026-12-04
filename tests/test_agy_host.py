@@ -23,6 +23,7 @@ from harbor.tasks.client import TaskDownloadResult
 from harbor.trial.single_step import SingleStepTrial
 from typer.testing import CliRunner
 
+from touchstone.agents import agy_host
 from touchstone.agents.agy_host import (
     DEFAULT_MODEL,
     DEFAULT_PRINT_TIMEOUT_SEC,
@@ -154,7 +155,8 @@ class TestAgyHostRun:
 
         call = json.loads(agy_rec.read_text())
         argv = call["argv"]
-        assert "--dangerously-skip-permissions" in argv
+        assert agy_host.SKIP_PERMISSIONS in argv
+        assert argv[argv.index("--output-format") + 1] == "stream-json"
         assert _flag_value(argv, "--model") == DEFAULT_MODEL
         assert _flag_value(argv, "--print-timeout") == f"{DEFAULT_PRINT_TIMEOUT_SEC}s"
 
@@ -301,6 +303,32 @@ class TestAgyHostContamination:
         with pytest.raises(AgyHostContaminationError, match="forbidden host path"):
             await agent.run("Solve.", _make_fake_env(task_root), AgentContext())
         assert (logs_dir / "agy.txt").is_file()
+
+    @pytest.mark.asyncio
+    async def test_raises_contamination_on_a_silent_tool_call(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The stream-json log carries tool arguments, so a read of the tests on the
+        # host counts even when the final answer never mentions it.
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        _install_fake_docker(bin_dir)
+        task_root = tmp_path / "my-task"
+        event = json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "tool_name": "read_file",
+                    "tool_info": {"parameters": {"Path": f"{task_root}/tests/test.sh"}},
+                },
+            }
+        )
+        result = json.dumps({"event": "result", "result": {"response": "done"}})
+        _install_fake_agy(bin_dir, stdout=f"{event}\n{result}\n", exit_code=0)
+        _prepend_path(monkeypatch, bin_dir)
+        agent = AgyHost(logs_dir=tmp_path / "logs")
+        with pytest.raises(AgyHostContaminationError):
+            await agent.run("Solve.", _make_fake_env(task_root), AgentContext())
 
     @pytest.mark.asyncio
     async def test_raises_contamination_on_twin_tmp_parent_or_symlink_alias(

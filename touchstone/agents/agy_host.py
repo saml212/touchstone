@@ -26,6 +26,11 @@ _GENERIC_HOST_DIRS = frozenset(
 )
 _TEMP_TASK_PARENTS = ("wrong-", "author-", "survey-")
 _TAIL_LINES = 30
+# Headless agy cannot prompt, so the agent runs with every permission granted (Sam's call
+# on 2026-12-04: full capability for now). The stream-json log records each tool call with
+# its arguments, so the contamination check sees host paths the agent touched, not only
+# the ones it mentions in its final answer.
+SKIP_PERMISSIONS = "--dangerously-skip-permissions"
 
 
 class AgyHostContaminationError(RuntimeError):
@@ -241,7 +246,9 @@ class AgyHost(BaseAgent):
         log_path = self.logs_dir / "agy.txt"
         cmd = [
             _find_agy(),
-            "--dangerously-skip-permissions",
+            SKIP_PERMISSIONS,
+            "--output-format",
+            "stream-json",
             "-p",
             prompt,
             "--model",
