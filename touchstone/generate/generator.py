@@ -13,6 +13,7 @@ import tempfile
 import tomllib
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 import toml
 import yaml
@@ -44,6 +45,9 @@ REQUIRED = (
 EMPTY = hashlib.sha256(b"").hexdigest()
 # Gate runs each control this many times; one flaky pass or fail drops the task.
 ATTEMPTS = 2
+# The cheap solver: a task it passes on every one of SOLVER_K runs is too easy to sell.
+SOLVER = AgentConfig(name="terminus-2", model_name="deepseek/deepseek-v4-pro")
+SOLVER_K = 3
 
 
 def _mkdir(jobs_dir: Path | None) -> Path:
@@ -120,6 +124,17 @@ def _trial_errors(result: Any) -> dict[tuple[Path, str], str]:
         for trial in result.trial_results
         if trial.exception_info
     }
+
+
+def _exit_codes(result: Any) -> dict[tuple[Path, str], list[int]]:
+    """Non-zero exit codes of each trial's agent; Harbor's oracle writes
+    agent/exit-code.txt in the trial directory when solve.sh exits non-zero."""
+    codes: dict[tuple[Path, str], list[int]] = {}
+    for trial in result.trial_results:
+        path = Path(unquote(urlparse(trial.trial_uri).path)) / "agent" / "exit-code.txt"
+        if path.is_file():
+            codes.setdefault(_trial_key(trial), []).append(int(path.read_text().strip()))
+    return codes
 
 
 def _mount(source: Path, target: str) -> ServiceVolumeConfig:
@@ -587,18 +602,76 @@ async def _probe_wrong_attempts(
             concurrent,
             attempts,
         )
-        wrong_runs = _reward_runs(result)
-        wrong_errors = _trial_errors(result)
+        seen = (_reward_runs(result), _trial_errors(result), _exit_codes(result))
     for task, twin in twins.items():
-        key = (twin, "oracle")
-        scores[task]["wrong"], why = _verdict(wrong_runs.get(key, []), 0, attempts)
-        if key in wrong_errors:
-            reason = f"wrong attempt raised: {wrong_errors[key]}"
-        elif why:
-            reason = f"wrong attempt {why}"
-        else:
-            continue
-        reasons[task] = [f"{reason} (wrong-attempt job: {wrong_job.job_dir})"]
+        scores[task]["wrong"], reason = _wrong_reason((twin, "oracle"), seen, attempts)
+        if reason:
+            reasons[task] = [f"{reason} (wrong-attempt job: {wrong_job.job_dir})"]
+
+
+def _wrong_reason(
+    key: tuple[Path, str], seen: tuple[dict, dict, dict], attempts: int
+) -> tuple[Any, str]:
+    """Score a wrong attempt; it must raise nothing, exit 0 every run and score 0."""
+    runs, errors, exit_codes = seen
+    score, why = _verdict(runs.get(key, []), 0, attempts)
+    exits = exit_codes.get(key)
+    if key in errors:
+        return score, f"wrong attempt raised: {errors[key]}"
+    if exits:
+        return score, (
+            f"wrong attempt exited {exits[0]} (wrong.sh must run to the end and exit 0)"
+        )
+    return score, f"wrong attempt {why}" if why else ""
+
+
+def _solver_passes(runs: list[float | None]) -> int:
+    return sum(1 for r in runs if (r or 0) >= 1)
+
+
+def _require_graded(trials: list[Any], job_dir: Path) -> None:
+    """Raise if no solver trial reached grading (a missing key, say), so a solver
+    that never ran cannot pass every task off as hard."""
+    if not trials or any(t.verifier_result for t in trials):
+        return
+    first = next((t.exception_info for t in trials if t.exception_info), None)
+    why = f": {first.exception_message}" if first else ""
+    raise RuntimeError(f"solver never reached grading (job: {job_dir}){why}")
+
+
+async def _filter_by_solver(
+    tasks: list[Path],
+    solver: AgentConfig,
+    k: int,
+    environment: EnvironmentConfig,
+    jobs_dir: Path | None,
+    quiet: bool,
+    concurrent: int | None,
+    scores: dict[Path, dict[str, Any]],
+    reasons: dict[Path, list[str]],
+) -> dict[str, Any]:
+    """Run the solver k times on each task that passed the controls; drop any it
+    passes every time. Return what generation.json records about the run."""
+    survivors = [t for t in tasks if not reasons[t]]
+    if not survivors:
+        return {}
+    job, result = await _run(
+        survivors, [solver], environment, jobs_dir, quiet, concurrent, k
+    )
+    _require_graded(result.trial_results, job.job_dir)
+    runs = _reward_runs(result)
+    label = f"{solver.name} {solver.model_name or ''}".strip()
+    for task in survivors:
+        passes = _solver_passes(runs.get((task.resolve(), solver.name or ""), []))
+        scores[task]["solver_passes"] = passes
+        if passes >= k:
+            reasons[task].append(
+                f"too easy: {label} passed {passes} of {k} runs (solver job: {job.job_dir})"
+            )
+    return {
+        "solver": {"agent": solver.name, "model": solver.model_name, "k": k},
+        "solver_job": str(job.job_dir),
+    }
 
 
 def _apply_gate_verdicts(
@@ -628,14 +701,17 @@ async def gate(
     record: dict[str, Any] | None = None,
     concurrent: int | None = None,
     attempts: int = ATTEMPTS,
+    solver: AgentConfig | None = None,
+    solver_k: int = SOLVER_K,
 ) -> dict[Path, dict[str, Any]]:
     """Keep each task only if, in every one of `attempts` runs, oracle scores 1, nop
     scores 0, nothing raises, and the task's wrong attempt (solution/wrong.sh, when
-    present) scores 0; write generation.json."""
+    present) exits 0 and scores 0. Then, when a solver is given, drop any task it
+    passes on all solver_k runs. Write generation.json for each kept task."""
     if len({t.name for t in tasks}) != len(tasks):
         raise ValueError("task names must be unique within one gate run")
-    if attempts < 1:
-        raise ValueError("attempts must be at least 1")
+    if min(attempts, solver_k) < 1:
+        raise ValueError("attempts and solver_k must be at least 1")
     environment = EnvironmentConfig(type=env_type)
     agents = [AgentConfig(name=name) for name in ("oracle", "nop")]
     job, result = await _run(
@@ -660,5 +736,23 @@ async def gate(
             reasons,
             attempts,
         )
-    full_record = {**(record or {}), "gate_job": str(job.job_dir), "attempts": attempts}
+    solved = {}
+    if solver:
+        solved = await _filter_by_solver(
+            tasks,
+            solver,
+            solver_k,
+            environment,
+            jobs_dir,
+            quiet,
+            concurrent,
+            scores,
+            reasons,
+        )
+    full_record = {
+        **(record or {}),
+        "gate_job": str(job.job_dir),
+        "attempts": attempts,
+        **solved,
+    }
     return _apply_gate_verdicts(tasks, reasons, scores, full_record)

@@ -10,6 +10,7 @@ from typing import Annotated, Any
 
 from harbor.cli.utils import run_async
 from harbor.models.environment_type import EnvironmentType
+from harbor.models.trial.config import AgentConfig
 from pydantic import ValidationError
 from rich.console import Console
 from typer import Argument, Option
@@ -30,6 +31,26 @@ def _report(verdicts: dict[Path, dict[str, Any]]) -> None:
             )
     if not any(v["kept"] for v in verdicts.values()):
         raise SystemExit(1)
+
+
+SolverAgent = Annotated[
+    str, Option("--solver-agent", help="Agent for the cheap-solver filter.")
+]
+SolverModel = Annotated[
+    str, Option("--solver-model", help="Model for the cheap-solver filter.")
+]
+SolverK = Annotated[
+    int,
+    Option("--solver-k", min=1, help="Solver runs per task; passing all drops it."),
+]
+NoSolver = Annotated[
+    bool,
+    Option("--no-solver", help="Skip the cheap-solver filter (no model calls)."),
+]
+
+
+def _solver(skip: bool, agent: str, model: str) -> AgentConfig | None:
+    return None if skip else AgentConfig(name=agent, model_name=model or None)
 
 
 RULE_LABEL = "Rule (for your test; see when it may appear in instruction.md)"
@@ -93,6 +114,8 @@ async def _run_generate(
     quiet: bool,
     concurrent: int | None,
     attempts: int = gen.ATTEMPTS,
+    solver: AgentConfig | None = None,
+    solver_k: int = gen.SOLVER_K,
 ) -> None:
     plan, survey_job = await gen.survey(
         env, agent, model, src, env_type, jobs_dir, quiet
@@ -117,7 +140,17 @@ async def _run_generate(
         "author_job": str(author_job),
     }
     _report(
-        await gen.gate(tasks, env_type, jobs_dir, quiet, record, concurrent, attempts)
+        await gen.gate(
+            tasks,
+            env_type,
+            jobs_dir,
+            quiet,
+            record,
+            concurrent,
+            attempts,
+            solver,
+            solver_k,
+        )
     )
 
 
@@ -165,6 +198,10 @@ def generate(
         int,
         Option("--attempts", min=1, help="Times the gate runs each control."),
     ] = gen.ATTEMPTS,
+    solver_agent: SolverAgent = gen.SOLVER.name or "",
+    solver_model: SolverModel = gen.SOLVER.model_name or "",
+    solver_k: SolverK = gen.SOLVER_K,
+    no_solver: NoSolver = False,
 ) -> None:
     """Survey ENV, author one task per job in a privileged copy of it, fence, then gate."""
     try:
@@ -181,6 +218,8 @@ def generate(
                 quiet,
                 concurrent,
                 attempts,
+                _solver(no_solver, solver_agent, solver_model),
+                solver_k,
             )
         )
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
@@ -205,12 +244,28 @@ def gate(
         int,
         Option("--attempts", min=1, help="Times the gate runs each control."),
     ] = gen.ATTEMPTS,
+    solver_agent: SolverAgent = gen.SOLVER.name or "",
+    solver_model: SolverModel = gen.SOLVER.model_name or "",
+    solver_k: SolverK = gen.SOLVER_K,
+    no_solver: NoSolver = False,
 ) -> None:
     """Keep each task only if, in every run, oracle scores 1, nop scores 0 and the
-    wrong attempt scores 0; delete the rest."""
+    wrong attempt exits 0 and scores 0, and the cheap solver does not pass it on
+    every run; delete the rest."""
+    solver = _solver(no_solver, solver_agent, solver_model)
     try:
         _report(
-            run_async(gen.gate(tasks, env_type, jobs_dir, quiet, attempts=attempts))
+            run_async(
+                gen.gate(
+                    tasks,
+                    env_type,
+                    jobs_dir,
+                    quiet,
+                    attempts=attempts,
+                    solver=solver,
+                    solver_k=solver_k,
+                )
+            )
         )
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
         console.print(f"[red]Error: {e}[/red]")

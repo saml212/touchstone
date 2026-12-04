@@ -41,12 +41,14 @@ def _task(root: Path, name: str, **files: str) -> Path:
 
 def _trial(
     task: str | Path, agent: str, reward: float | None, error: str | None = None,
-    *, task_name: str | None = None,
+    *, task_name: str | None = None, trial_dir: Path | None = None,
 ):
     path = Path(task)
+    trial_name = f"{path.name}__{agent}"
     return NS(
         task_name=task_name or path.name,
-        trial_name=f"{path.name}__{agent}",
+        trial_name=trial_name,
+        trial_uri=(trial_dir or Path("/nonexistent-trials") / trial_name).as_uri(),
         config=NS(task=NS(path=path), agent=NS(name=agent)),
         verifier_result=None if reward is None else NS(rewards={"reward": reward}),
         exception_info=None if error is None else NS(exception_message=error),
@@ -301,6 +303,29 @@ class TestGate:
 
 
     @pytest.mark.asyncio
+    async def test_drops_a_task_whose_wrong_attempt_exits_nonzero(self, tmp_path):
+        task = _task(tmp_path, "t", **{"solution/wrong.sh": "curl -f bad\n"})
+        trial_dir = tmp_path / "jobs" / "w" / "t__oracle"
+        (trial_dir / "agent").mkdir(parents=True)
+        (trial_dir / "agent" / "exit-code.txt").write_text("22\n")
+
+        async def create(config):
+            path = config.tasks[0].path
+            trials = (
+                [_trial(path, "oracle", 1.0), _trial(path, "nop", 0.0)]
+                if path == task
+                else [_trial(path, "oracle", 0.0, trial_dir=trial_dir)]
+            ) * config.n_attempts
+            return NS(job_dir=tmp_path / "j", run=AsyncMock(return_value=NS(trial_results=trials)))
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([task], "docker", tmp_path / "jobs", True)
+        assert verdicts[task]["reason"].startswith(
+            "wrong attempt exited 22 (wrong.sh must run to the end and exit 0)"
+        )
+        assert not task.exists()
+
+    @pytest.mark.asyncio
     async def test_runs_every_control_twice_by_default(self, tmp_path):
         task = _task(tmp_path, "t", **{"solution/wrong.sh": "x\n"})
         create, _ = _job(tmp_path, [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)])
@@ -378,6 +403,113 @@ class TestGate:
             await g.gate([_task(tmp_path, "t")], "docker", None, True, attempts=0)
 
 
+def _solver_create(tmp_path, controls, solver_runs, seen):
+    """A fake Job.create: the oracle/nop job returns `controls`; the solver job
+    returns one trial per reward in solver_runs[task name]."""
+
+    async def create(config):
+        seen.append(config)
+        agent = config.agents[0]
+        if agent.name in ("oracle", "nop"):
+            trials = controls * config.n_attempts
+        else:
+            trials = [
+                _trial(t.path, agent.name, r)
+                for t in config.tasks
+                for r in solver_runs[t.path.name]
+            ]
+        job_dir = tmp_path / "jobs" / agent.name
+        return NS(job_dir=job_dir, run=AsyncMock(return_value=NS(trial_results=trials)))
+
+    return create
+
+
+class TestSolverFilter:
+    @pytest.mark.asyncio
+    async def test_drops_a_task_the_solver_passes_every_run(self, tmp_path):
+        easy, hard, broken = (_task(tmp_path, n) for n in ("easy", "hard", "broken"))
+        controls = [
+            _trial(t, a, r)
+            for t in (easy, hard)
+            for a, r in (("oracle", 1.0), ("nop", 0.0))
+        ] + [_trial(broken, "oracle", 0.0), _trial(broken, "nop", 0.0)]
+        seen = []
+        create = _solver_create(
+            tmp_path, controls, {"easy": [1.0] * 3, "hard": [1.0, 0.0, None]}, seen
+        )
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate(
+                [easy, hard, broken], "docker", tmp_path / "jobs", True, solver=g.SOLVER
+            )
+        solver_job = seen[-1]
+        assert solver_job.n_attempts == g.SOLVER_K == 3
+        assert solver_job.agents[0].model_name == "deepseek/deepseek-v4-pro"
+        assert [t.path.name for t in solver_job.tasks] == ["easy", "hard"]
+        assert verdicts[easy]["reason"].startswith(
+            "too easy: terminus-2 deepseek/deepseek-v4-pro passed 3 of 3 runs"
+        )
+        assert not easy.exists()
+        assert verdicts[hard]["rewards"]["solver_passes"] == 1
+        record = json.loads((hard / "generation.json").read_text())
+        assert record["rewards"]["solver_passes"] == 1
+        assert record["solver"] == {
+            "agent": "terminus-2",
+            "model": "deepseek/deepseek-v4-pro",
+            "k": 3,
+        }
+        assert record["solver_job"] == str(tmp_path / "jobs" / "terminus-2")
+
+    @pytest.mark.asyncio
+    async def test_solver_k_sets_the_runs_and_the_bar(self, tmp_path):
+        task = _task(tmp_path, "t")
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        seen = []
+        create = _solver_create(tmp_path, controls, {"t": [1.0] * 4 + [0.0]}, seen)
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate(
+                [task], "docker", None, True, solver=g.SOLVER, solver_k=5
+            )
+        assert seen[-1].n_attempts == 5
+        assert verdicts[task]["kept"] and verdicts[task]["rewards"]["solver_passes"] == 4
+
+    @pytest.mark.asyncio
+    async def test_no_solver_job_without_a_solver_or_survivors(self, tmp_path):
+        task = _task(tmp_path, "t")
+        seen = []
+        bad = [_trial(task, "oracle", 0.0), _trial(task, "nop", 0.0)]
+        with patch.object(g.Job, "create", _solver_create(tmp_path, bad, {}, seen)):
+            await g.gate([task], "docker", None, True, solver=g.SOLVER)
+        good = [_trial(task2 := _task(tmp_path, "u"), "oracle", 1.0), _trial(task2, "nop", 0.0)]
+        with patch.object(g.Job, "create", _solver_create(tmp_path, good, {}, seen)):
+            verdicts = await g.gate([task2], "docker", None, True)
+        assert [c.agents[0].name for c in seen] == ["oracle", "oracle"]
+        assert "solver" not in json.loads((task2 / "generation.json").read_text())
+        assert "solver_passes" not in verdicts[task2]["rewards"]
+
+    @pytest.mark.asyncio
+    async def test_raises_when_the_solver_never_reaches_grading(self, tmp_path):
+        task = _task(tmp_path, "t")
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+
+        async def create(config):
+            if config.agents[0].name == "oracle":
+                trials = controls * config.n_attempts
+            else:
+                trials = [_trial(task, "terminus-2", None, "no API key")] * 3
+            return NS(job_dir=tmp_path / "j", run=AsyncMock(return_value=NS(trial_results=trials)))
+
+        with (
+            patch.object(g.Job, "create", create),
+            pytest.raises(RuntimeError, match="never reached grading.*no API key"),
+        ):
+            await g.gate([task], "docker", None, True, solver=g.SOLVER)
+
+    @pytest.mark.asyncio
+    async def test_rejects_zero_solver_runs(self, tmp_path):
+        with pytest.raises(ValueError, match="solver_k"):
+            await g.gate([_task(tmp_path, "t")], "docker", None, True, solver_k=0)
+
+
 class TestCli:
     def test_generate_exits_nonzero_when_nothing_is_kept(self, tmp_path):
         env = _env(tmp_path)
@@ -430,6 +562,23 @@ class TestCli:
             result = CliRunner().invoke(app, ["gate", str(task), "--attempts", "3"])
         assert result.exit_code == 0, result.output
         assert fake.call_args.kwargs["attempts"] == 3
+
+    def test_gate_runs_the_default_solver_unless_told_not_to(self, tmp_path):
+        task = _task(tmp_path, "t")
+        fake = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
+        with patch("touchstone.generate.generator.gate", fake):
+            CliRunner().invoke(app, ["gate", str(task)])
+            default = fake.call_args.kwargs
+            CliRunner().invoke(
+                app, ["gate", str(task), "--solver-model", "m", "--solver-k", "5"]
+            )
+            custom = fake.call_args.kwargs
+            CliRunner().invoke(app, ["gate", str(task), "--no-solver"])
+            skipped = fake.call_args.kwargs
+        assert default["solver"] == g.SOLVER and default["solver_k"] == g.SOLVER_K
+        assert custom["solver"].name == "terminus-2"
+        assert custom["solver"].model_name == "m" and custom["solver_k"] == 5
+        assert skipped["solver"] is None
 
 
 class TestHardening:
@@ -1021,3 +1170,4 @@ class TestGenerateWiring:
         assert fenced.call_args.args[1:] == (want_internals, shape == "service")
         assert all(a.split("\n")[1] == f"Shape: {shape}" for a in addenda)
         assert gate.call_args.args[4]["survey"] == plan
+        assert gate.call_args.args[7:] == (g.SOLVER, g.SOLVER_K)
