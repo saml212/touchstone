@@ -248,7 +248,12 @@ KINDS = ("act", "read-then-decide", "partly-forbidden")
 
 def _job_key(job: dict[str, Any]) -> tuple[str, ...]:
     rule, records = job.get("rule"), job.get("records")
-    if isinstance(rule, str) and isinstance(records, str) and rule.strip():
+    if (
+        isinstance(rule, str)
+        and isinstance(records, str)
+        and rule.strip()
+        and records.strip()
+    ):
         return (rule.strip().lower(), records.strip().lower())
     return (job["name"],)
 

@@ -1005,6 +1005,19 @@ class TestSurveyMix:
         plan = g.check_survey(json.loads(_survey_json()))
         assert len(plan["jobs"]) == 5
 
+    def test_keeps_jobs_with_blank_records(self):
+        jobs = self._jobs(
+            [
+                ("act", "cutoff", ""),
+                ("read-then-decide", "cutoff", "   "),
+                ("act", "other", "order"),
+                ("act", "third", "item"),
+                ("act", "fourth", "user"),
+            ]
+        )
+        plan = g.check_survey({"shape": "code", "internals": [], "jobs": jobs})
+        assert [j["name"] for j in plan["jobs"]] == ["j0", "j1", "j2", "j3", "j4"]
+
     def test_survey_template_asks_for_the_mix(self):
         text = (g.SURVEY / "instruction.md").read_text()
         for phrase in (
