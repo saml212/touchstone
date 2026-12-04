@@ -11,6 +11,8 @@ import re
 import shutil
 import tempfile
 import tomllib
+import uuid
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -142,6 +144,10 @@ def _mount(source: Path, target: str) -> ServiceVolumeConfig:
     return {"type": "bind", "source": src, "target": target, "read_only": True}
 
 
+def _job_name() -> str:
+    return f"{datetime.now():%Y-%m-%d__%H-%M-%S}-{uuid.uuid4().hex[:6]}"
+
+
 async def _run(
     tasks: list[Path],
     agents: list[AgentConfig],
@@ -153,6 +159,7 @@ async def _run(
 ) -> tuple[Any, Any]:
     """Run agents on tasks as one Harbor job; return the job and its result."""
     config = JobConfig(
+        job_name=_job_name(),
         quiet=quiet,
         jobs_dir=_mkdir(jobs_dir),
         agents=agents,

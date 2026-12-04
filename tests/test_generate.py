@@ -849,6 +849,39 @@ class TestHardening:
         with pytest.raises(ValueError, match="unique"):
             await g.gate([a, b], "docker", None, True)
 
+    @pytest.mark.asyncio
+    async def test_sequential_gate_jobs_do_not_collide_within_one_second(
+        self, tmp_path
+    ):
+        task = _task(
+            tmp_path,
+            "t",
+            **{
+                "task.toml": 'schema_version = "1.4"\n',
+                "solution/wrong.sh": "true\n",
+            },
+        )
+        jobs_dir = tmp_path / "jobs"
+        real_create = g.Job.create
+
+        async def create_with_stub_run(config):
+            job = await real_create(config)
+            job._job_config_path.write_text(
+                job.config.model_dump_json(indent=4, exclude_defaults=True)
+            )
+            job._close_logger_handlers()
+            path = config.tasks[0].path
+            trials = [
+                _trial(path, a.name, float(path == task and a.name == "oracle"))
+                for a in config.agents
+            ] * config.n_attempts
+            job.run = AsyncMock(return_value=NS(trial_results=trials))
+            return job
+
+        with patch.object(g.Job, "create", create_with_stub_run):
+            verdicts = await g.gate([task], "docker", jobs_dir, True)
+        assert verdicts[task]["kept"]
+
     def test_material_hashes_skip_symlinks_and_key_by_relative_path(self, tmp_path):
         material = tmp_path / "m"
         (material / "sub").mkdir(parents=True)
