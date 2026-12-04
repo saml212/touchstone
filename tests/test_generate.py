@@ -509,6 +509,188 @@ class TestSolverFilter:
         with pytest.raises(ValueError, match="solver_k"):
             await g.gate([_task(tmp_path, "t")], "docker", None, True, solver_k=0)
 
+    @pytest.mark.asyncio
+    async def test_raises_when_installed_solver_errors_but_harbor_still_verifies(
+        self, tmp_path
+    ):
+        from harbor.agents.installed.base import (
+            AgentAuthenticationError,
+            BaseInstalledAgent,
+        )
+        from harbor.environments.base import BaseEnvironment, ExecResult
+        from harbor.environments.capabilities import EnvironmentCapabilities
+        from harbor.models.task.task import Task
+        from harbor.models.trial.config import AgentConfig, TaskConfig, TrialConfig
+        from harbor.tasks.client import TaskDownloadResult
+        from harbor.trial.single_step import SingleStepTrial
+
+        task = _task(
+            tmp_path,
+            "easy",
+            **{
+                "task.toml": 'schema_version = "1.4"\n',
+                "tests/test.sh": "echo 0 > /logs/verifier/reward.txt\n",
+            },
+        )
+
+        class FakeEnv(BaseEnvironment):
+            @staticmethod
+            def type():
+                return "docker"
+
+            @property
+            def capabilities(self):
+                return EnvironmentCapabilities(mounted=True)
+
+            def _validate_definition(self):
+                pass
+
+            async def start(self, force_build):
+                pass
+
+            async def stop(self, delete):
+                pass
+
+            async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+                if "/tests/test.sh" in command and "chmod" not in command:
+                    self.trial_paths.reward_text_path.write_text("0\n")
+                return ExecResult(return_code=0, stdout="", stderr="")
+
+            async def upload_file(self, source_path, target_path):
+                pass
+
+            async def upload_dir(self, source_dir, target_dir):
+                pass
+
+            async def download_file(self, source_path, target_path):
+                pass
+
+            async def download_dir(self, source_dir, target_dir):
+                pass
+
+            async def is_dir(self, path):
+                return False
+
+            async def is_file(self, path):
+                return False
+
+        class FailingInstalledAgent(BaseInstalledAgent):
+            @staticmethod
+            def name():
+                return "claude-code"
+
+            async def install(self, environment):
+                pass
+
+            async def run(self, instruction, environment, context):
+                raise AgentAuthenticationError("Invalid API key")
+
+            def populate_context_post_run(self, context):
+                pass
+
+        tc = TrialConfig(
+            task=TaskConfig(path=task),
+            trials_dir=tmp_path / "trials",
+            agent=AgentConfig(name="claude-code", model_name="claude-haiku"),
+        )
+        dl = TaskDownloadResult(
+            id=tc.task.get_task_id(), path=task, download_time_sec=0.0, cached=True
+        )
+        with (
+            patch(
+                "harbor.trial.trial.EnvironmentFactory.create_environment_from_config",
+                side_effect=lambda **kw: FakeEnv(
+                    environment_dir=kw["environment_dir"],
+                    environment_name=kw["environment_name"],
+                    session_id=kw["session_id"],
+                    trial_paths=kw["trial_paths"],
+                    task_env_config=kw["task_env_config"],
+                ),
+            ),
+            patch(
+                "harbor.trial.trial.AgentFactory.create_agent_from_config",
+                side_effect=lambda cfg, logs_dir, **kw: FailingInstalledAgent(
+                    logs_dir=logs_dir, model_name=cfg.model_name
+                ),
+            ),
+        ):
+            failed_trial = await SingleStepTrial(
+                tc, _task=Task(task), _task_download_result=dl
+            ).run()
+        assert failed_trial.exception_info is not None
+        assert failed_trial.verifier_result is not None
+
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+
+        async def create(config):
+            trials = (
+                controls * config.n_attempts
+                if config.agents[0].name == "oracle"
+                else [failed_trial] * config.n_attempts
+            )
+            return NS(
+                job_dir=tmp_path / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        solver = AgentConfig(name="claude-code", model_name="claude-haiku")
+        with (
+            patch.object(g.Job, "create", create),
+            pytest.raises(RuntimeError, match="never reached grading.*Invalid API key"),
+        ):
+            await g.gate([task], "docker", None, True, solver=solver)
+
+    @pytest.mark.asyncio
+    async def test_raises_when_solver_verifier_result_has_no_reward_key(self, tmp_path):
+        from harbor.models.verifier.result import VerifierResult
+
+        task = _task(tmp_path, "t")
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        empty_reward = _trial(task, "terminus-2", 0.0)
+        empty_reward.verifier_result = VerifierResult(rewards={})
+
+        async def create(config):
+            trials = (
+                controls * config.n_attempts
+                if config.agents[0].name == "oracle"
+                else [empty_reward] * config.n_attempts
+            )
+            return NS(
+                job_dir=tmp_path / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with (
+            patch.object(g.Job, "create", create),
+            pytest.raises(RuntimeError, match="never reached grading"),
+        ):
+            await g.gate([task], "docker", None, True, solver=g.SOLVER)
+
+    @pytest.mark.asyncio
+    async def test_treats_solver_timeout_as_a_valid_graded_failure(self, tmp_path):
+        task = _task(tmp_path, "hard")
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        timed_out = _trial(task, "terminus-2", 0.0)
+        timed_out.exception_info = NS(
+            exception_type="AgentTimeoutError", exception_message="timed out"
+        )
+
+        async def create(config):
+            trials = (
+                controls * config.n_attempts
+                if config.agents[0].name == "oracle"
+                else [timed_out] * config.n_attempts
+            )
+            return NS(
+                job_dir=tmp_path / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([task], "docker", None, True, solver=g.SOLVER)
+        assert verdicts[task]["kept"]
+        assert verdicts[task]["rewards"]["solver_passes"] == 0
+
 
 class TestCli:
     def test_generate_exits_nonzero_when_nothing_is_kept(self, tmp_path):

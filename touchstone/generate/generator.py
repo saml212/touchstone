@@ -625,17 +625,42 @@ def _wrong_reason(
     return score, f"wrong attempt {why}" if why else ""
 
 
+# Harbor's SingleStepTrial still runs the verifier after AgentTimeoutError and
+# NonZeroAgentExitCodeError; only timeout and safety refusal are valid solver failures.
+_VALID_SOLVER_EXCEPTIONS = frozenset({"AgentTimeoutError", "AgentSafetyRefusalError"})
+
+
+def _trial_reward(trial: Any) -> float | None:
+    values = trial.verifier_result.rewards if trial.verifier_result else None
+    return (values or {}).get("reward")
+
+
+def _solver_trial_error(trial: Any) -> str | None:
+    info = trial.exception_info
+    if (
+        info is None
+        or getattr(info, "exception_type", None) in _VALID_SOLVER_EXCEPTIONS
+    ):
+        return None
+    return info.exception_message or getattr(info, "exception_type", "error")
+
+
+def _solver_graded_reward(trial: Any) -> float | None:
+    """Return a solver trial's reward only if it ran without an agent/infra crash."""
+    return None if _solver_trial_error(trial) is not None else _trial_reward(trial)
+
+
 def _solver_passes(runs: list[float | None]) -> int:
     return sum(1 for r in runs if (r or 0) >= 1)
 
 
 def _require_graded(trials: list[Any], job_dir: Path) -> None:
-    """Raise if no solver trial reached grading (a missing key, say), so a solver
-    that never ran cannot pass every task off as hard."""
-    if not trials or any(t.verifier_result for t in trials):
+    """Raise if no solver trial reached grading cleanly (a missing key, say), so a
+    solver that never ran cannot pass every task off as hard."""
+    if not trials or any(_solver_graded_reward(t) is not None for t in trials):
         return
-    first = next((t.exception_info for t in trials if t.exception_info), None)
-    why = f": {first.exception_message}" if first else ""
+    first = next((err for t in trials if (err := _solver_trial_error(t))), None)
+    why = f": {first}" if first else ""
     raise RuntimeError(f"solver never reached grading (job: {job_dir}){why}")
 
 
