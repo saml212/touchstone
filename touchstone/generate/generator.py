@@ -657,11 +657,46 @@ def _solver_passes(runs: list[float | None]) -> int:
 def _require_graded(trials: list[Any], job_dir: Path) -> None:
     """Raise if no solver trial reached grading cleanly (a missing key, say), so a
     solver that never ran cannot pass every task off as hard."""
-    if not trials or any(_solver_graded_reward(t) is not None for t in trials):
+    if any(_solver_graded_reward(t) is not None for t in trials):
         return
     first = next((err for t in trials if (err := _solver_trial_error(t))), None)
     why = f": {first}" if first else ""
     raise RuntimeError(f"solver never reached grading (job: {job_dir}){why}")
+
+
+def _solver_task_runs(
+    trials: list[Any],
+) -> tuple[dict[tuple[Path, str], list[float | None]], dict[tuple[Path, str], str]]:
+    runs: dict[tuple[Path, str], list[float | None]] = {}
+    errors: dict[tuple[Path, str], str] = {}
+    for trial in trials:
+        key = _trial_key(trial)
+        runs.setdefault(key, []).append(_solver_graded_reward(trial))
+        err = _solver_trial_error(trial)
+        if err is not None:
+            errors.setdefault(key, err)
+    return runs, errors
+
+
+def _solver_drop_reason(
+    task_runs: list[float | None],
+    error: str | None,
+    k: int,
+    label: str,
+    job_dir: Path,
+) -> tuple[int, str]:
+    passes = _solver_passes(task_runs)
+    if passes >= k:
+        return (
+            passes,
+            f"too easy: {label} passed {passes} of {k} runs (solver job: {job_dir})",
+        )
+    if any(r is not None and r < 1 for r in task_runs):
+        return passes, ""
+    if error is not None:
+        return passes, f"solver raised: {error} (solver job: {job_dir})"
+    graded = sum(1 for r in task_runs if r is not None)
+    return passes, f"solver graded only {graded} of {k} runs (solver job: {job_dir})"
 
 
 async def _filter_by_solver(
@@ -684,15 +719,16 @@ async def _filter_by_solver(
         survivors, [solver], environment, jobs_dir, quiet, concurrent, k
     )
     _require_graded(result.trial_results, job.job_dir)
-    runs = _reward_runs(result)
+    runs, errors = _solver_task_runs(result.trial_results)
     label = f"{solver.name} {solver.model_name or ''}".strip()
     for task in survivors:
-        passes = _solver_passes(runs.get((task.resolve(), solver.name or ""), []))
+        key = (task.resolve(), solver.name or "")
+        passes, why = _solver_drop_reason(
+            runs.get(key, []), errors.get(key), k, label, job.job_dir
+        )
         scores[task]["solver_passes"] = passes
-        if passes >= k:
-            reasons[task].append(
-                f"too easy: {label} passed {passes} of {k} runs (solver job: {job.job_dir})"
-            )
+        if why:
+            reasons[task].append(why)
     return {
         "solver": {"agent": solver.name, "model": solver.model_name, "k": k},
         "solver_job": str(job.job_dir),

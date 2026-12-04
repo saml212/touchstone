@@ -691,6 +691,71 @@ class TestSolverFilter:
         assert verdicts[task]["kept"]
         assert verdicts[task]["rewards"]["solver_passes"] == 0
 
+    @pytest.mark.asyncio
+    async def test_raises_when_solver_returns_no_trials(self, tmp_path):
+        task = _task(tmp_path, "t")
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+
+        async def create(config):
+            trials = (
+                controls * config.n_attempts
+                if config.agents[0].name == "oracle"
+                else []
+            )
+            return NS(
+                job_dir=tmp_path / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with (
+            patch.object(g.Job, "create", create),
+            pytest.raises(RuntimeError, match="never reached grading"),
+        ):
+            await g.gate([task], "docker", None, True, solver=g.SOLVER)
+
+    @pytest.mark.asyncio
+    async def test_drops_tasks_without_a_clean_solver_failure_on_errors_or_missing_runs(
+        self, tmp_path
+    ):
+        partial, errored, short = (
+            _task(tmp_path, n) for n in ("partial", "errored", "short")
+        )
+        controls = [
+            _trial(t, a, r)
+            for t in (partial, errored, short)
+            for a, r in (("oracle", 1.0), ("nop", 0.0))
+        ]
+        solver_trials = [
+            _trial(partial, "terminus-2", 1.0),
+            _trial(partial, "terminus-2", 1.0),
+            _trial(partial, "terminus-2", None, "429 rate limited"),
+            _trial(errored, "terminus-2", None, "tmux failed"),
+            _trial(errored, "terminus-2", None, "tmux failed"),
+            _trial(errored, "terminus-2", None, "tmux failed"),
+            _trial(short, "terminus-2", 1.0),
+            _trial(short, "terminus-2", 1.0),
+        ]
+
+        async def create(config):
+            trials = (
+                controls * config.n_attempts
+                if config.agents[0].name == "oracle"
+                else solver_trials
+            )
+            return NS(
+                job_dir=tmp_path / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate(
+                [partial, errored, short], "docker", None, True, solver=g.SOLVER
+            )
+        assert verdicts[partial]["reason"].startswith("solver raised: 429 rate limited")
+        assert verdicts[errored]["reason"].startswith("solver raised: tmux failed")
+        assert verdicts[short]["reason"].startswith("solver graded only 2 of 3 runs")
+        assert not partial.exists() and not errored.exists() and not short.exists()
+
 
 class TestCli:
     def test_generate_exits_nonzero_when_nothing_is_kept(self, tmp_path):
