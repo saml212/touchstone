@@ -58,8 +58,9 @@ RULE_LABEL = "Rule (for your test; see when it may appear in instruction.md)"
 
 def _addendum(job: dict[str, Any], shape: str, internals: list[str]) -> str:
     lines = [f"Assigned job: {job['name']}: {job['description']}"]
-    if job.get("rule"):
-        lines.append(f"{RULE_LABEL}: {job['rule']}")
+    rule = job.get("rule")
+    if isinstance(rule, str) and rule.strip():
+        lines.append(f"{RULE_LABEL}: {rule.strip()}")
     lines += [f"Shape: {shape}", f"Internals: {', '.join(internals) or 'none'}"]
     return "\n".join(lines)
 

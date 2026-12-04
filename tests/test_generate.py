@@ -422,6 +422,7 @@ class TestGate:
         with patch.object(g.Job, "create", create):
             verdicts = await g.gate([task], "docker", tmp_path / "jobs", True)
         assert verdicts[task]["reason"].startswith("nop ran 1 of 2 times")
+        assert "refusal" not in verdicts[task]["reason"]
 
     @pytest.mark.asyncio
     async def test_one_attempt_on_request_and_recorded(self, tmp_path):
@@ -792,6 +793,50 @@ class TestSolverFilter:
         assert verdicts[short]["reason"].startswith("solver graded only 2 of 3 runs")
         assert not partial.exists() and not errored.exists() and not short.exists()
 
+    @pytest.mark.asyncio
+    async def test_uses_import_path_when_solver_name_is_unset(self, tmp_path):
+        from harbor.models.trial.config import AgentConfig
+
+        easy, hard = _task(tmp_path, "easy"), _task(tmp_path, "hard")
+        controls = [
+            _trial(t, a, r)
+            for t in (easy, hard)
+            for a, r in (("oracle", 1.0), ("nop", 0.0))
+        ]
+        solver = AgentConfig(import_path="pkg.mod:CustomSolver", model_name="m")
+
+        async def create(config):
+            if config.agents[0].name == "oracle":
+                trials = controls * config.n_attempts
+            else:
+                trials = [
+                    NS(
+                        task_name=t.path.name,
+                        trial_name=f"{t.path.name}__custom",
+                        trial_uri="file:///nonexistent",
+                        config=NS(task=NS(path=t.path), agent=NS(name=None)),
+                        verifier_result=NS(rewards={"reward": r}),
+                        exception_info=None,
+                    )
+                    for t, rewards in (
+                        (config.tasks[0], [1.0] * 3),
+                        (config.tasks[1], [0.0] * 3),
+                    )
+                    for r in rewards
+                ]
+            return NS(
+                job_dir=tmp_path / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate([easy, hard], "docker", None, True, solver=solver)
+        assert verdicts[easy]["reason"].startswith(
+            "too easy: pkg.mod:CustomSolver m passed 3 of 3 runs"
+        )
+        record = json.loads((hard / "generation.json").read_text())
+        assert record["solver"]["agent"] == "pkg.mod:CustomSolver"
+
 
 class TestCli:
     def test_generate_exits_nonzero_when_nothing_is_kept(self, tmp_path):
@@ -1122,9 +1167,10 @@ class TestAuthorAddenda:
             "jobs": [
                 {"name": "a", "description": "do a", "rule": "issue before receive"},
                 {"name": "b", "description": "do b"},
+                {"name": "c", "description": "do c", "rule": "   "},
             ],
         }
-        first, second = _build_addenda(plan, None)
+        first, second, third = _build_addenda(plan, None)
         assert first.splitlines() == [
             "Assigned job: a: do a",
             "Rule (for your test; see when it may appear in instruction.md): "
@@ -1133,6 +1179,7 @@ class TestAuthorAddenda:
             "Internals: /opt/x",
         ]
         assert "Rule" not in second
+        assert "Rule" not in third
 
 
     @pytest.mark.asyncio

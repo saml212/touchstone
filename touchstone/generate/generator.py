@@ -573,6 +573,15 @@ def fence(task: Path, internals: list[str], service: bool = False) -> None:
         toml_path.write_text(text)
 
 
+def _control_reason(agent: str, why: str, error: str | None) -> str:
+    if error is not None:
+        return f"{agent} raised: {error}"
+    if not why:
+        return ""
+    hint = _NOP_HINT if agent == "nop" and why.startswith("scored ") else ""
+    return f"{agent} {why}{hint}"
+
+
 def _gate_reasons(
     tasks: list[Path],
     runs: dict[tuple[Path, str], list[float | None]],
@@ -586,10 +595,9 @@ def _gate_reasons(
         scores[t], reasons[t] = {}, []
         for a, want in (("oracle", 1), ("nop", 0)):
             scores[t][a], why = _verdict(runs.get((path, a), []), want, attempts)
-            if (path, a) in errors:
-                reasons[t].append(f"{a} raised: {errors[path, a]}")
-            elif why:
-                reasons[t].append(f"{a} {why}" + _NOP_HINT * (a == "nop"))
+            reason = _control_reason(a, why, errors.get((path, a)))
+            if reason:
+                reasons[t].append(reason)
     return scores, reasons
 
 
@@ -741,7 +749,8 @@ async def _filter_by_solver(
     )
     _require_graded(result.trial_results, job.job_dir)
     runs, errors = _solver_task_runs(result.trial_results)
-    label = f"{solver.name} {solver.model_name or ''}".strip()
+    agent_id = solver.name or solver.import_path or ""
+    label = f"{agent_id} {solver.model_name or ''}".strip()
     for task in survivors:
         key = (task.resolve(), solver.name or "")
         passes, why = _solver_drop_reason(
@@ -751,7 +760,7 @@ async def _filter_by_solver(
         if why:
             reasons[task].append(why)
     return {
-        "solver": {"agent": solver.name, "model": solver.model_name, "k": k},
+        "solver": {"agent": agent_id or None, "model": solver.model_name, "k": k},
         "solver_job": str(job.job_dir),
     }
 
