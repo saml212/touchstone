@@ -308,6 +308,15 @@ def check_survey(plan: Any) -> dict[str, Any]:
     raise ValueError("survey.json is not a complete survey")
 
 
+def load_survey(path: Path) -> dict[str, Any]:
+    """Read and validate a survey.json kept from an earlier run, so a new batch can be
+    authored from the same jobs without paying for the survey again."""
+    try:
+        return check_survey(json.loads(path.read_text()))
+    except (OSError, ValueError) as e:
+        raise ValueError(f"cannot reuse survey {path}: {e}") from None
+
+
 async def survey(
     env: Path,
     agent: str,

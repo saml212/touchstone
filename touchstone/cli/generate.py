@@ -124,10 +124,14 @@ async def _run_generate(
     attempts: int = gen.ATTEMPTS,
     solver: AgentConfig | None = None,
     solver_k: int = gen.SOLVER_K,
+    survey_file: Path | None = None,
 ) -> None:
-    plan, survey_job = await gen.survey(
-        env, agent, model, src, env_type, jobs_dir, quiet
-    )
+    if survey_file is not None:
+        plan, survey_job = gen.load_survey(survey_file), survey_file
+    else:
+        plan, survey_job = await gen.survey(
+            env, agent, model, src, env_type, jobs_dir, quiet
+        )
     addenda = _build_addenda(plan, n)
     produced, author_job = await gen.author(
         env, agent, model, src, addenda, env_type, jobs_dir, quiet, concurrent
@@ -210,6 +214,13 @@ def generate(
     solver_model: SolverModel = None,
     solver_k: SolverK = gen.SOLVER_K,
     no_solver: NoSolver = False,
+    survey_file: Annotated[
+        Path | None,
+        Option(
+            "--survey",
+            help="A survey.json from an earlier run to reuse instead of surveying again.",
+        ),
+    ] = None,
 ) -> None:
     """Survey ENV, author one task per job in a privileged copy of it, fence, then gate."""
     try:
@@ -228,6 +239,7 @@ def generate(
                 attempts,
                 _solver(no_solver, solver_agent, solver_model),
                 solver_k,
+                survey_file,
             )
         )
     except (OSError, ValueError, RuntimeError, ValidationError) as e:

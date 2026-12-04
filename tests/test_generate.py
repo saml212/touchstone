@@ -1577,3 +1577,77 @@ class TestGenerateWiring:
         assert all(a.split("\n")[1] == f"Shape: {shape}" for a in addenda)
         assert gate.call_args.args[4]["survey"] == plan
         assert gate.call_args.args[7:] == (g.SOLVER, g.SOLVER_K)
+
+
+class TestSurveyReuse:
+    PLAN = {
+        "shape": "code",
+        "internals": [],
+        "jobs": [{"name": f"job-{i}", "description": f"d {i}"} for i in range(5)],
+    }
+
+    def test_generate_reuses_a_survey_file_without_surveying(self, tmp_path):
+        env = _env(tmp_path)
+        saved = tmp_path / "survey.json"
+        saved.write_text(json.dumps(self.PLAN))
+        survey = AsyncMock()
+        author = AsyncMock(return_value=([], tmp_path / "j"))
+        with (
+            patch("touchstone.generate.generator.survey", survey),
+            patch("touchstone.generate.generator.author", author),
+        ):
+            result = CliRunner().invoke(
+                app,
+                [
+                    "generate",
+                    "-e",
+                    str(env),
+                    "-o",
+                    str(tmp_path / "out"),
+                    "-a",
+                    "claude-code",
+                    "-n",
+                    "2",
+                    "--survey",
+                    str(saved),
+                ],
+            )
+        assert result.exit_code == 1, result.output
+        survey.assert_not_called()
+        addenda = author.call_args.args[4]
+        assert [a.splitlines()[0] for a in addenda] == [
+            "Assigned job: job-0: d 0",
+            "Assigned job: job-1: d 1",
+        ]
+
+    def test_generate_rejects_an_incomplete_survey_file(self, tmp_path):
+        env = _env(tmp_path)
+        saved = tmp_path / "survey.json"
+        saved.write_text(json.dumps({**self.PLAN, "jobs": []}))
+        author = AsyncMock()
+        with patch("touchstone.generate.generator.author", author):
+            result = CliRunner().invoke(
+                app,
+                [
+                    "generate",
+                    "-e",
+                    str(env),
+                    "-o",
+                    str(tmp_path / "out"),
+                    "-a",
+                    "claude-code",
+                    "--survey",
+                    str(saved),
+                ],
+            )
+        assert result.exit_code == 1
+        assert "cannot reuse survey" in result.output
+        author.assert_not_called()
+
+    def test_load_survey_reports_a_missing_or_unparsable_file(self, tmp_path):
+        with pytest.raises(ValueError, match="cannot reuse survey"):
+            g.load_survey(tmp_path / "absent.json")
+        bad = tmp_path / "bad.json"
+        bad.write_text("{not json")
+        with pytest.raises(ValueError, match="cannot reuse survey"):
+            g.load_survey(bad)
