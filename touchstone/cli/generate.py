@@ -37,7 +37,7 @@ SolverAgent = Annotated[
     str, Option("--solver-agent", help="Agent for the cheap-solver filter.")
 ]
 SolverModel = Annotated[
-    str, Option("--solver-model", help="Model for the cheap-solver filter.")
+    str | None, Option("--solver-model", help="Model for the cheap-solver filter.")
 ]
 SolverK = Annotated[
     int,
@@ -49,8 +49,15 @@ NoSolver = Annotated[
 ]
 
 
-def _solver(skip: bool, agent: str, model: str) -> AgentConfig | None:
-    return None if skip else AgentConfig(name=agent, model_name=model or None)
+def _solver(skip: bool, agent: str, model: str | None) -> AgentConfig | None:
+    if skip:
+        return None
+    resolved_model = (
+        gen.SOLVER.model_name
+        if model is None and agent == gen.SOLVER.name
+        else (model or None)
+    )
+    return gen.agent_config(agent, resolved_model)
 
 
 RULE_LABEL = "Rule (for your test; see when it may appear in instruction.md)"
@@ -200,7 +207,7 @@ def generate(
         Option("--attempts", min=1, help="Times the gate runs each control."),
     ] = gen.ATTEMPTS,
     solver_agent: SolverAgent = gen.SOLVER.name or "",
-    solver_model: SolverModel = gen.SOLVER.model_name or "",
+    solver_model: SolverModel = None,
     solver_k: SolverK = gen.SOLVER_K,
     no_solver: NoSolver = False,
 ) -> None:
@@ -246,7 +253,7 @@ def gate(
         Option("--attempts", min=1, help="Times the gate runs each control."),
     ] = gen.ATTEMPTS,
     solver_agent: SolverAgent = gen.SOLVER.name or "",
-    solver_model: SolverModel = gen.SOLVER.model_name or "",
+    solver_model: SolverModel = None,
     solver_k: SolverK = gen.SOLVER_K,
     no_solver: NoSolver = False,
 ) -> None:

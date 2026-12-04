@@ -50,6 +50,17 @@ ATTEMPTS = 2
 # The cheap solver: a task it passes on every one of SOLVER_K runs is too easy to sell.
 SOLVER = AgentConfig(name="terminus-2", model_name="deepseek/deepseek-v4-pro")
 SOLVER_K = 3
+# Named Touchstone-hosted Harbor agents mapped to AgentConfig(import_path=...).
+AGENT_ALIASES: dict[str, str] = {
+    "agy-host": "touchstone.agents.agy_host:AgyHost",
+}
+
+
+def agent_config(agent: str, model: str | None = None) -> AgentConfig:
+    """Build a Harbor AgentConfig, resolving Touchstone aliases to import_path."""
+    if (import_path := AGENT_ALIASES.get(agent)) is not None:
+        return AgentConfig(import_path=import_path, model_name=model)
+    return AgentConfig(name=agent, model_name=model)
 
 
 def _mkdir(jobs_dir: Path | None) -> Path:
@@ -219,7 +230,7 @@ async def _run_template(
         mounts.append(_mount(material, "/privileged/material"))
     job, result = await _run(
         task_dirs,
-        [AgentConfig(name=agent, model_name=model)],
+        [agent_config(agent, model)],
         EnvironmentConfig(type=env_type, mounts=mounts),
         jobs_dir,
         quiet,
