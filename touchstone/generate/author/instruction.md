@@ -158,6 +158,10 @@ Do this:
        time a setting was changed or a timestamp the student writes: a late harmless
        change then moves the line. Take it from the system's own record of the first
        occurrence, or state the rule without it;
+     - where the test builds or runs code the student wrote, do it as an unprivileged
+       user that cannot read the tests, the reference, expected outputs or the grader,
+       and before or apart from any reference build: student code can embed a file at
+       build time, or find and run the reference at run time, and hand back its answers;
      - set every bound on time, size or count from the measured value of your reference
        solution, with a margin you can justify in a comment. A bound many times looser
        than correct work needs passes careless work; where correct work reaches one
