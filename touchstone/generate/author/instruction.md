@@ -66,7 +66,13 @@ Two shapes of environment, two ways to make a task:
 
 Do this:
 1. Explore the system, its rules included, and settle the job: the situation, the several
-   operations, the rule, and the one correct end state.
+   operations, the rule, and the one correct end state. List every way in from the
+   student's position: the credentials the task gives and any others the system ships
+   with (default or demo accounts, an admin user, an open admin endpoint, a token in a
+   document). The student will find them. If one gives more power than the role the job
+   intends (it can switch the rule off, change settings, or edit records the role
+   cannot), disable it in the build of the container that holds the state, and check
+   from the student's position that it is gone.
 2. If you arrange anything, record every change in a script the environment build will
    run, and nowhere else.
 3. Compute the exact expected outcome yourself.
@@ -78,8 +84,9 @@ Do this:
      restates your test. Leave out any rule the system enforces or shows (it rejects the
      wrong operation, or its data or documents state the constraint): the student must find
      it. Name a rule only when it is policy the interface cannot reveal, and then state the
-     policy, never how to satisfy it. If two readings of the request lead to different end
-     states, add the missing fact. If the interface is an MCP server, also add an
+     policy as the outcome it requires, never how to satisfy it and never as a list of
+     the shortcuts or records to avoid: a list of traps is a list of hints. If two
+     readings of the request lead to different end states, add the missing fact. If the interface is an MCP server, also add an
      `[[environment.mcp_servers]]` block (name, transport, url) to task.toml. Never name the
      operations, the cause, the fix, the file, or the function. If a reader could solve it
      from the instruction alone without looking at the system, it says too much. Mention
@@ -106,9 +113,18 @@ Do this:
        instruction gives, never by an id the system assigned during the attempt (a student
        who retried a step gets different ids), and do not check timestamps, ordering or
        formatting the instruction does not fix;
-     - check that nothing outside the job changed: dump every table or file the job
-       touches, not only the target rows, and require the records the job had no reason to
-       touch to be as they were (nothing deleted, nothing altered);
+     - check that nothing outside the job changed: snapshot the whole state the student
+       can reach (every table with every column, settings and accounts included; every
+       file under the paths the job could touch), not only the target rows and never a
+       chosen subset of columns, and require every record the job had no reason to touch
+       to be exactly as it was (nothing deleted, altered or added). Leave out only the
+       columns the system rewrites by itself (timestamps, caches, counters), and find
+       those by comparing two snapshots of the reference solution, never by guessing;
+     - not be satisfied by editing the record of the work: if the interface lets a user
+       write a result field directly (a status, a quantity consumed, a completion flag),
+       the end state can be forged without doing the operations. Where the system keeps
+       its own history of them (a tracking or audit log, stock movements, events),
+       require the entries the real operations leave;
      - check every "do not" the instruction contains;
      - for a numeric outcome (a simulation, a solver, a fit), copy
        /privileged/helpers/scigrade.py into tests/ and grade with it. Grade what the
@@ -140,7 +156,9 @@ Do this:
      `10-short-name.sh`), each solve.sh with one decision changed, and each a different
      mistake a competent person could make: a step skipped, a neighbouring record chosen,
      the rule ignored, part of the job left undone, an extra change the request does not
-     allow, the result reached by a shortcut the request rules out. The rules for wrong.sh
+     allow, the result reached by a shortcut the request rules out, the end state forged
+     by writing fields directly instead of doing the operation, a more powerful account
+     or a changed setting used to switch the rule off. The rules for wrong.sh
      hold for each: it runs to the end, exits 0, really changes the system, and the test
      scores it 0. When a mutant passes your test, the test is too weak: fix the test,
      never the mutant. The generator runs every mutant against a fresh build and drops
@@ -151,7 +169,8 @@ Do this:
      The test must score it 1; if it does not, the test checks how the job was done
      rather than its outcome, so fix the test. The generator drops the task if the
      alternate fails.
-   - task.toml: `schema_version = "1.4"` plus any [agent] or [verifier] timeouts you need,
+   - task.toml: `schema_version = "1.4"` plus any [agent] or [verifier] timeouts you need
+     (the student gets at least 30 minutes; set [agent] timeout_sec only to give more),
      and a `[metadata]` table with `expert_time_estimate_hours`: the hours a practising
      expert who knows this kind of system, but not this instance, needs to do the job by
      hand, investigation included. Give your honest estimate as a number.

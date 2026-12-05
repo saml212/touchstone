@@ -125,6 +125,18 @@ class TestAuthor:
             assert asked in brief
         assert "observed convergence order" in (g.SURVEY / "instruction.md").read_text()
 
+    def test_author_template_carries_the_rules_learned_from_red_teaming(self):
+        brief = " ".join((g.TEMPLATE / "instruction.md").read_text().split())
+        for rule in (
+            "every table with every column, settings and accounts included",
+            "never a chosen subset of columns",
+            "not be satisfied by editing the record of the work",
+            "default or demo accounts, an admin user",
+            "a list of traps is a list of hints",
+            "the student gets at least 30 minutes",
+        ):
+            assert rule in brief
+
     @pytest.mark.asyncio
     async def test_sets_concurrency_when_asked(self, tmp_path):
         env = _env(tmp_path)
@@ -1596,9 +1608,14 @@ class TestFence:
         [
             ('schema_version = "1.4"\n' + ART, 1800.0),
             ('schema_version = "1.4"\n' + ART + "[agent]\nmax_steps = 5\n", 1800.0),
+            # A teacher may lengthen the student's time but not cut it below the floor.
             (
                 'schema_version = "1.4"\n' + ART + "[agent]\ntimeout_sec = 300.0\n",
-                300.0,
+                1800.0,
+            ),
+            (
+                'schema_version = "1.4"\n' + ART + "[agent]\ntimeout_sec = 5400.0\n",
+                5400.0,
             ),
         ],
     )

@@ -56,6 +56,8 @@ ATTEMPTS = 2
 # The cheap solver: a task it passes on every one of SOLVER_K runs is too easy to sell.
 SOLVER = AgentConfig(name="terminus-2", model_name="deepseek/deepseek-v4-pro")
 SOLVER_K = 3
+# The least time a student gets, whatever the teacher wrote in task.toml.
+MIN_AGENT_SEC = 1800.0
 # Stress: extra oracle runs a kept task must all pass, so a flaky verifier is not sold.
 STRESS = 10
 # A task that ships mutants needs this many that ran to the end and scored 0.
@@ -573,7 +575,10 @@ def _prepare_separate_verifier(
             f"instruction.md names a path the student will not have: {named[0]}"
         )
     cfg["verifier"] = {**verifier, "environment_mode": "separate"}
-    cfg.setdefault("agent", {}).setdefault("timeout_sec", 1800.0)
+    agent = cfg.setdefault("agent", {})
+    # A short clock fails a student on time, not on the job: measured hardness must come
+    # from the task, so the teacher can lengthen the student's time but not cut it.
+    agent["timeout_sec"] = max(float(agent.get("timeout_sec") or 0), MIN_AGENT_SEC)
     return _verifier_copies(task / "environment", task / "tests")
 
 
