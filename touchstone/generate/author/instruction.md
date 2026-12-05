@@ -47,7 +47,11 @@ Two shapes of environment, two ways to make a task:
   above any table:
   `artifacts = [{ source = "/tmp/state.json", service = "<compose service>" }]`.
   It is re-created at that same absolute path in the test's container, where the test
-  reads it.
+  reads it. When several services hold state the job changes or evidence of how it went
+  (two databases, an application's own record of what it was told succeeded), write one
+  collect block and one artifact for each. Prefer evidence the student has no write
+  access to over state the student administers: a superuser can make a database say
+  anything, but not the journal another service kept.
 - Code: the system, or the state the job changes, lives in this container, so the student
   can reach its files. The student is root there and can change anything in it, a grader's
   tools and its reward file included, so your test does not run in the student's

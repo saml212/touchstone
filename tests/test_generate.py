@@ -138,6 +138,7 @@ class TestAuthor:
             "never pull values out of prose",
             "At most 120 words in all",
             "An incident job is always arranged",
+            "one collect block and one artifact for each",
             "instruction.md is that request plus how to reach the interface",
             "when two clauses claim the same record",
             "at least one record must end differently when that branch is ignored",
