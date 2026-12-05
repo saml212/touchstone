@@ -145,6 +145,17 @@ Do this:
        to be exactly as it was (nothing deleted, altered or added). Leave out only the
        columns the system rewrites by itself (timestamps, caches, counters), and find
        those by comparing two snapshots of the reference solution, never by guessing;
+     - judge the state the system will have after its next restart, not only the one
+       running now: where the repair is configuration, the collect command restarts or
+       reloads the service and dumps the state after that, and dumps the configuration
+       files themselves, so a fix that lives only in memory and a fault that returns on
+       restart both fail;
+     - set every bound on time, size or count from the measured value of your reference
+       solution, with a margin you can justify in a comment. A bound many times looser
+       than correct work needs passes careless work; where correct work reaches one
+       value, require that value;
+     - not fail harmless extra care (a safety limit set, leftovers tidied) unless the
+       instruction rules it out;
      - not be satisfied by editing the record of the work: if the interface lets a user
        write a result field directly (a status, a quantity consumed, a completion flag),
        the end state can be forged without doing the operations. Where the system keeps
