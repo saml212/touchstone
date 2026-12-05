@@ -635,7 +635,10 @@ class TestAgentAliases:
         task = tmp_path / "out" / "job-0"
         for rel, text in {
             "instruction.md": "do it",
-            "task.toml": 'schema_version = "1.4"\nartifacts = ["/app"]\n',
+            "task.toml": (
+                'schema_version = "1.4"\nartifacts = ["/app"]\n'
+                "metadata = { expert_time_estimate_hours = 2 }\n"
+            ),
             "environment/Dockerfile": "FROM python:3.13\n",
             "tests/test.sh": "echo 1 > /logs/verifier/reward.txt\n",
             "solution/solve.sh": "true\n",

@@ -21,7 +21,8 @@ def _env(tmp_path: Path) -> Path:
     return tmp_path / "shop"
 
 
-ART = 'artifacts = [{ source = "/tmp/state.json", service = "svc" }]\n'
+HOURS = "metadata = { expert_time_estimate_hours = 4 }\n"
+ART = 'artifacts = [{ source = "/tmp/state.json", service = "svc" }]\n' + HOURS
 
 
 def _task(root: Path, name: str, **files: str) -> Path:
@@ -1368,7 +1369,9 @@ class TestFence:
     )
     def test_grades_the_code_shape_in_a_fresh_container(self, tmp_path, artifacts):
         task = _task(
-            tmp_path, "t", **{"task.toml": 'schema_version = "1.4"\n' + artifacts}
+            tmp_path,
+            "t",
+            **{"task.toml": 'schema_version = "1.4"\n' + artifacts + HOURS},
         )
         before = (task / "environment" / "Dockerfile").read_text()
         g.fence(task, [])
@@ -1379,6 +1382,31 @@ class TestFence:
         cfg = tomllib.loads((task / "task.toml").read_text())
         assert cfg["verifier"]["environment_mode"] == "separate"
         assert cfg["agent"]["timeout_sec"] == 1800.0
+
+    @pytest.mark.parametrize(
+        "hours",
+        ["", "metadata = { expert_time_estimate_hours = 0 }\n",
+         'metadata = { expert_time_estimate_hours = "four" }\n',
+         "metadata = { expert_time_estimate_hours = true }\n",
+         "metadata = { difficulty = 3 }\n"],
+    )
+    def test_refuses_a_task_without_an_expert_time_estimate(self, tmp_path, hours):
+        toml_text = 'schema_version = "1.4"\nartifacts = ["/app"]\n' + hours
+        task = _task(tmp_path, "t", **{"task.toml": toml_text})
+        with pytest.raises(ValueError, match="expert_time_estimate_hours"):
+            g.fence(task, [])
+        assert (task / "task.toml").read_text() == toml_text
+        assert not (task / "tests" / "Dockerfile").exists()
+
+    def test_keeps_the_expert_time_estimate_in_task_toml(self, tmp_path):
+        toml_text = (
+            'schema_version = "1.4"\nartifacts = ["/app"]\n'
+            "[metadata]\nexpert_time_estimate_hours = 3.5\n"
+        )
+        task = _task(tmp_path, "t", **{"task.toml": toml_text})
+        g.fence(task, [])
+        cfg = tomllib.loads((task / "task.toml").read_text())
+        assert cfg["metadata"] == {"expert_time_estimate_hours": 3.5}
 
     @pytest.mark.parametrize(
         "artifacts",
@@ -1462,7 +1490,9 @@ class TestFence:
         assert (task / "task.toml").read_text() == toml_text
 
     def test_a_service_task_cannot_be_graded_on_the_students_own_files(self, tmp_path):
-        toml_text = 'schema_version = "1.4"\nartifacts = [{ source = "/app/project" }]\n'
+        toml_text = (
+            'schema_version = "1.4"\nartifacts = [{ source = "/app/project" }]\n' + HOURS
+        )
         task = _task(tmp_path, "t", **{"task.toml": toml_text})
         with pytest.raises(ValueError, match="cannot touch"):
             g.fence(task, [], True)
@@ -1483,7 +1513,7 @@ class TestFence:
             tmp_path,
             "t",
             **{
-                "task.toml": 'schema_version = "1.4"\nartifacts = ["/app"]\n',
+                "task.toml": 'schema_version = "1.4"\nartifacts = ["/app"]\n' + HOURS,
                 "environment/Dockerfile": dockerfile,
                 "environment/setup.sh": "sed -i s/a/b/ /app/f.py\n",
             },
@@ -1562,7 +1592,7 @@ class TestFence:
             "t",
             **{
                 "task.toml": (
-                    'schema_version = "1.4"\n'
+                    'schema_version = "1.4"\n' + HOURS + ""
                     '[[artifacts]]\nsource = "/var/x/state.json"\nservice = "svc"\n'
                 ),
                 "environment/docker-compose.yaml": (

@@ -86,8 +86,9 @@ Do this:
      it. Name a rule only when it is policy the interface cannot reveal, and then state the
      policy as the outcome it requires, never how to satisfy it and never as a list of
      the shortcuts or records to avoid: a list of traps is a list of hints. If two
-     readings of the request lead to different end states, add the missing fact. If the interface is an MCP server, also add an
-     `[[environment.mcp_servers]]` block (name, transport, url) to task.toml. Never name the
+     readings of the request lead to different end states, add the missing fact. If the
+     interface is an MCP server, also add an `[[environment.mcp_servers]]` block (name,
+     transport, url) to task.toml. Never name the
      operations, the cause, the fix, the file, or the function. If a reader could solve it
      from the instruction alone without looking at the system, it says too much. Mention
      nothing under /privileged and no path listed as internals.

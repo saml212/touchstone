@@ -522,6 +522,16 @@ def _check_workspace(task: Path, artifacts: list[Any]) -> None:
         )
 
 
+def _check_expert_time(task: Path, cfg: dict[str, Any]) -> None:
+    """A buyer sizes a task by the expert hours it stands for; the teacher must say."""
+    hours = (cfg.get("metadata") or {}).get("expert_time_estimate_hours")
+    if isinstance(hours, bool) or not isinstance(hours, (int, float)) or hours <= 0:
+        raise ValueError(
+            "task.toml needs [metadata] expert_time_estimate_hours: the hours an expert "
+            f"needs to do the job by hand, as a number above 0 ({task.name})"
+        )
+
+
 def _load_task_toml(toml_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     try:
         before = tomllib.loads(toml_path.read_text())
@@ -568,6 +578,7 @@ def _prepare_separate_verifier(
         )
     check = _check_snapshot if snapshot else _check_workspace
     check(task, cfg.get("artifacts") or [])
+    _check_expert_time(task, cfg)
     instruction = (task / "instruction.md").read_text(errors="replace")
     named = [p for p in [*internals, "/privileged"] if p in instruction]
     if named:
