@@ -69,13 +69,17 @@ def _solver(skip: bool, agent: str, model: str | None) -> AgentConfig | None:
 
 
 RULE_LABEL = "Rule (for your test; see when it may appear in instruction.md)"
+REQUEST_LABEL = "Assigned request (all that instruction.md says about the job)"
+EVIDENCE_LABEL = "Evidence (where the student finds the rest; check it is there)"
+LABELS = {"request": REQUEST_LABEL, "rule": RULE_LABEL, "evidence": EVIDENCE_LABEL}
 
 
 def _addendum(job: dict[str, Any], shape: str, internals: list[str]) -> str:
     lines = [f"Assigned job: {job['name']}: {job['description']}"]
-    rule = job.get("rule")
-    if isinstance(rule, str) and rule.strip():
-        lines.append(f"{RULE_LABEL}: {rule.strip()}")
+    for key, label in LABELS.items():
+        value = job.get(key)
+        if isinstance(value, str) and value.strip():
+            lines.append(f"{label}: {value.strip()}")
     lines += [f"Shape: {shape}", f"Internals: {', '.join(internals) or 'none'}"]
     return "\n".join(lines)
 

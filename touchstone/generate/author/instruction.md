@@ -21,11 +21,13 @@ Two shapes of environment, two ways to make a task:
   situation the data already holds; arrange one only when none fits (a customer with two
   charges, an order stuck in the wrong state), and then in the build of the container that
   holds the state: that service's own Dockerfile under environment/ runs your script after
-  the data is loaded. Do not break the software, and use only records the system could
-  really hold: no new places, products or capabilities. The expected outcome must be the
-  one the system's own rules require; check the rule in the source before you fix the
-  answer, and compute the outcome from the internals. The task starts from a fresh build,
-  not from the state your own trials leave behind.
+  the data is loaded. An incident job is always arranged: plant each cause as a state the
+  system could really reach, leave the symptom the user reports, and make sure the
+  interface shows enough to diagnose every cause. Do not break the software, and use
+  only records the system could really hold: no new places, products or capabilities.
+  The expected outcome must be the one the system's own rules require; check the rule in
+  the source before you fix the answer, and compute the outcome from the internals. The
+  task starts from a fresh build, not from the state your own trials leave behind.
   The student's container will have the internals listed at the end of this instruction
   deleted, so the student can only use the interface. Your test runs in a separate
   container that keeps the internals but is not connected to the running system, so it
@@ -75,18 +77,30 @@ Do this:
    from the student's position that it is gone.
 2. If you arrange anything, record every change in a script the environment build will
    run, and nowhere else.
-3. Compute the exact expected outcome yourself.
+3. Compute the exact expected outcome yourself. Then check that the situation makes
+   every part of the rule matter: for each branch of the rule the reference solution
+   handles, at least one record must end differently when that branch is ignored. A
+   branch no record exercises is not part of the task; arrange a record for it or drop
+   it. Values the test compares side by side (counts, quantities) must differ from each
+   other, so that swapping two of them fails.
 4. Write the task into /app/out/<name>/ with a lowercase-hyphen name:
    - instruction.md: the user's request as the user would write it: two to four sentences
      that state the goal or the symptom, plus what a real user would give (how to reach the
      interface: its address, its protocol, the credentials or where they are; the names or
-     references of the records involved). No numbered steps and no list of conditions that
-     restates your test. Leave out any rule the system enforces or shows (it rejects the
-     wrong operation, or its data or documents state the constraint): the student must find
-     it. Name a rule only when it is policy the interface cannot reveal, and then state the
+     references of the records involved). At most 120 words in all; the generator drops
+     a longer one. No numbered steps and no list of conditions that restates your test:
+     a request that spells out every condition is a checklist, and a capable agent
+     completes it every time. If an assigned request follows, the instruction says no
+     more about the job than it does. Leave out any rule the system enforces or shows
+     (it rejects the wrong operation, or its data or documents state the constraint):
+     the student must find it. Name a rule only when it is policy the interface cannot
+     reveal, and then state the
      policy as the outcome it requires, never how to satisfy it and never as a list of
      the shortcuts or records to avoid: a list of traps is a list of hints. If two
-     readings of the request lead to different end states, add the missing fact. If the
+     readings of the request lead to different end states, add the missing fact. Hold
+     every record the job covers against every clause of the request: when two clauses
+     claim the same record and ask for different actions (it failed one check and has
+     not had another), say which one wins. If the
      interface is an MCP server, also add an `[[environment.mcp_servers]]` block (name,
      transport, url) to task.toml. Never name the
      operations, the cause, the fix, the file, or the function. If a reader could solve it
@@ -114,6 +128,12 @@ Do this:
        instruction gives, never by an id the system assigned during the attempt (a student
        who retried a step gets different ids), and do not check timestamps, ordering or
        formatting the instruction does not fix;
+     - never pull values out of prose. If the job asks for a written record (a note, a
+       comment, a report), either the instruction gives the exact line to write, with
+       its field names (`completed=2 scrapped=3 pending=9`), and the test reads only
+       that line, or the test checks only that the record exists where it belongs. A
+       pattern that hunts for a number near a keyword rejects correct work that is
+       worded differently;
      - check that nothing outside the job changed: snapshot the whole state the student
        can reach (every table with every column, settings and accounts included; every
        file under the paths the job could touch), not only the target rows and never a
@@ -166,7 +186,10 @@ Do this:
      the task if one passes or fewer than eight are valid.
    - solution/alternate.sh: a second correct solution that takes a different approach
      from solve.sh: other operations, endpoints or tools, another order, or another
-     choice where the request leaves one open. The same script reworded does not count.
+     choice where the request leaves one open. Wherever the request leaves the student
+     free (the wording of a note, which of several equal lots, an optional step the
+     software offers along the way), it makes a different free choice from solve.sh.
+     The same script reworded does not count.
      The test must score it 1; if it does not, the test checks how the job was done
      rather than its outcome, so fix the test. The generator drops the task if the
      alternate fails.
@@ -185,5 +208,8 @@ Do this:
 
 Write exactly one task. Do not copy files from /privileged/material into the task.
 If an assigned job, a shape and a list of internals follow, write the task for that job
-in that shape and treat those paths as the internals. The assigned job's rule is for you:
-it decides your test, and it goes into instruction.md only under the rule above.
+in that shape and treat those paths as the internals. The assigned job's description,
+rule and evidence are for you: they decide your test, and go into instruction.md only
+under the rule above. An assigned request is the user's ticket: instruction.md is that
+request plus how to reach the interface, and nothing your test checks may depend on a
+fact that neither the request nor the system gives the student.

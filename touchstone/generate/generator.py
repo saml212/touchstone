@@ -58,6 +58,7 @@ SOLVER = AgentConfig(name="terminus-2", model_name="deepseek/deepseek-v4-pro")
 SOLVER_K = 3
 # The least time a student gets, whatever the teacher wrote in task.toml.
 MIN_AGENT_SEC = 1800.0
+MAX_WORDS = 120
 # Stress: extra oracle runs a kept task must all pass, so a flaky verifier is not sold.
 STRESS = 10
 # A task that ships mutants needs this many that ran to the end and scored 0.
@@ -281,7 +282,7 @@ def _valid_jobs(jobs: Any) -> bool:
     )
 
 
-KINDS = ("act", "read-then-decide", "partly-forbidden")
+KINDS = ("incident", "act", "read-then-decide", "partly-forbidden")
 
 
 def _job_key(job: dict[str, Any]) -> tuple[str, ...]:
@@ -568,6 +569,22 @@ def _verifier_copies(env_dir: Path, tests_dir: Path) -> dict[Path, Path]:
     return copies
 
 
+def _check_instruction(task: Path, internals: list[str]) -> None:
+    instruction = (task / "instruction.md").read_text(errors="replace")
+    named = [p for p in [*internals, "/privileged"] if p in instruction]
+    if named:
+        raise ValueError(
+            f"instruction.md names a path the student will not have: {named[0]}"
+        )
+    words = len(instruction.split())
+    if words > MAX_WORDS:
+        # A request that spells out every condition is a checklist a capable agent
+        # completes every time; a real ticket states the goal or the symptom.
+        raise ValueError(
+            f"instruction.md is {words} words; a request is at most {MAX_WORDS}"
+        )
+
+
 def _prepare_separate_verifier(
     task: Path, cfg: dict[str, Any], internals: list[str], snapshot: bool
 ) -> dict[Path, Path]:
@@ -579,12 +596,7 @@ def _prepare_separate_verifier(
     check = _check_snapshot if snapshot else _check_workspace
     check(task, cfg.get("artifacts") or [])
     _check_expert_time(task, cfg)
-    instruction = (task / "instruction.md").read_text(errors="replace")
-    named = [p for p in [*internals, "/privileged"] if p in instruction]
-    if named:
-        raise ValueError(
-            f"instruction.md names a path the student will not have: {named[0]}"
-        )
+    _check_instruction(task, internals)
     cfg["verifier"] = {**verifier, "environment_mode": "separate"}
     agent = cfg.setdefault("agent", {})
     # A short clock fails a student on time, not on the job: measured hardness must come

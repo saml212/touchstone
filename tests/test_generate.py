@@ -135,6 +135,13 @@ class TestAuthor:
             "default or demo accounts, an admin user",
             "a list of traps is a list of hints",
             "the student gets at least 30 minutes",
+            "never pull values out of prose",
+            "At most 120 words in all",
+            "An incident job is always arranged",
+            "instruction.md is that request plus how to reach the interface",
+            "when two clauses claim the same record",
+            "at least one record must end differently when that branch is ignored",
+            "it makes a different free choice from solve.sh",
         ):
             assert rule in brief
 
@@ -1187,6 +1194,28 @@ class TestSurvey:
 
 
 class TestSurveyMix:
+    def test_accepts_incident_jobs_with_a_request_and_evidence(self):
+        jobs = [
+            {
+                "name": f"job-{i}",
+                "description": "two imports ran twice",
+                "request": "Stock totals look wrong.",
+                "evidence": "the tracking endpoint",
+                "kind": "incident",
+            }
+            for i in range(5)
+        ]
+        plan = g.check_survey({"shape": "code", "internals": [], "jobs": jobs})
+        assert [j["kind"] for j in plan["jobs"]] == ["incident"] * 5
+        text = " ".join((g.SURVEY / "instruction.md").read_text().split())
+        for asked in (
+            '"request": "one or two sentences',
+            "incident, at least a third",
+            "The request is all the student will be told about the job",
+            "At most a quarter of the jobs may turn on a rule the student can only be told",
+        ):
+            assert asked in text
+
     def _jobs(self, rows):
         return [
             {"name": f"j{i}", "description": "d", "kind": k, "rule": r, "records": rec}
@@ -1227,7 +1256,7 @@ class TestSurveyMix:
     def test_survey_template_asks_for_the_mix(self):
         text = (g.SURVEY / "instruction.md").read_text()
         for phrase in (
-            "read-then-decide, at least a third",
+            "read-then-decide, about a third",
             "partly-forbidden, about a quarter",
             "fifteen or more operations",
             "no two share both their rule and their kind of record",
@@ -1247,7 +1276,7 @@ class TestSurveyMix:
             "check that nothing outside the job changed",
             'check every "do not"',
             "runs to the end, exits 0",
-            "The assigned job's rule is for you",
+            "The assigned job's description,\nrule and evidence are for you",
         ):
             assert phrase in text, phrase
 
@@ -1275,6 +1304,27 @@ class TestAuthorAddenda:
         ]
         assert "Rule" not in second
         assert "Rule" not in third
+
+    def test_addendum_gives_the_request_as_all_the_student_is_told(self):
+        from touchstone.cli.generate import _build_addenda
+
+        job = {
+            "name": "a",
+            "description": "two imports ran twice",
+            "request": "Stock totals look wrong since Monday.",
+            "rule": "tracking history is the truth",
+            "evidence": "the stock tracking endpoint",
+        }
+        plan = {"shape": "service", "internals": [], "jobs": [job]}
+        (only,) = _build_addenda(plan, None)
+        assert only.splitlines()[1:4] == [
+            "Assigned request (all that instruction.md says about the job): "
+            "Stock totals look wrong since Monday.",
+            "Rule (for your test; see when it may appear in instruction.md): "
+            "tracking history is the truth",
+            "Evidence (where the student finds the rest; check it is there): "
+            "the stock tracking endpoint",
+        ]
 
 
     @pytest.mark.asyncio
@@ -1397,6 +1447,18 @@ class TestFence:
             g.fence(task, [])
         assert (task / "task.toml").read_text() == toml_text
         assert not (task / "tests" / "Dockerfile").exists()
+
+    def test_refuses_an_instruction_that_spells_out_a_checklist(self, tmp_path):
+        long = " ".join(["word"] * (g.MAX_WORDS + 1))
+        task = _task(tmp_path, "t", **{"instruction.md": long})
+        with pytest.raises(ValueError, match=f"121 words; a request is at most {g.MAX_WORDS}"):
+            g.fence(task, [], True)
+        assert not (task / "tests" / "Dockerfile").exists()
+
+    def test_keeps_an_instruction_at_the_word_limit(self, tmp_path):
+        task = _task(tmp_path, "t", **{"instruction.md": "word " * g.MAX_WORDS})
+        g.fence(task, [], True)
+        assert (task / "tests" / "Dockerfile").exists()
 
     def test_keeps_the_expert_time_estimate_in_task_toml(self, tmp_path):
         toml_text = (

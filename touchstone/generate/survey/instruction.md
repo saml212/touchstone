@@ -43,8 +43,10 @@ operations through the interface with the access the student will have. Then wri
   "jobs": [{
     "name": "lowercase-hyphen-name",
     "description": "two to four sentences",
-    "kind": "act" or "read-then-decide" or "partly-forbidden",
+    "request": "one or two sentences, the user's own words",
+    "kind": "incident" or "read-then-decide" or "partly-forbidden" or "act",
     "rule": "a short name for the rule the job turns on",
+    "evidence": "where the interface shows the rule or the cause",
     "records": "the main kind of record or component it changes",
     "operations": the number of operations a correct solution takes
   }, ...]
@@ -67,12 +69,28 @@ operations through the interface with the access the student will have. Then wri
   the code shape, an empty list: the code is the system.
 - jobs: between ten and thirty distinct jobs, each a different kind of work touching a
   different part of the system. Each description gives the situation, what the user wants,
-  and the rule that decides the outcome, from the user's side. Requirements for every job:
+  and the rule that decides the outcome; it is for the task's author and may say what the
+  student has to find out. The request is all the student will be told about the job:
+  the goal or the symptom as the user would write it in a ticket, without the rule, the
+  cause, or anything else the student can find in the system. Evidence says where the
+  student finds the rest (the error the system returns, a field, a status, a document).
+  A capable agent completes a checklist every time, so a job whose rule has to be spelled
+  out for the student is the weakest kind: prefer rules the system enforces or shows,
+  and causes the student must diagnose. At most a quarter of the jobs may turn on a rule
+  the student can only be told, and those come last. Requirements for every job:
   - It can be done through the interface with the student's access, and every fact its
     outcome depends on can be read or observed there or can be told to the student.
   - It has one correct end state, the same for every correct way of doing it.
   Mix the jobs like this, and label each with its kind:
-  - read-then-decide, at least a third: the user states a goal and the right action depends
+  - incident, at least a third wherever the system's state can go wrong: the user reports
+    what they see (totals that do not add up, an operation the system refuses, a process
+    that stopped, a report that disagrees with the records) and wants it put right. The
+    cause is in the records or the configuration and is not stated: a half-finished
+    import, a job that ran twice, a manual edit, a setting changed, each a state the
+    system could really reach. The strongest have two or three independent causes behind
+    one symptom, spread over enough records that the student must query and reason, not
+    read one record. The outcome is the repaired state, with everything sound left alone.
+  - read-then-decide, about a third: the user states a goal and the right action depends
     on data the student must read first (which batch expires first, which orders a change
     affects, which counts disagree, which log line shows the cause). Ask the way a real
     ticket does, without naming the records or the cause, as long as the system shows them.
@@ -86,7 +104,8 @@ operations through the interface with the access the student will have. Then wri
   Leave out the service's own control, session, diagnostic, or configuration operations
   (starting a conversation, reporting runtime status, ending a session); those are plumbing,
   not jobs. Vary the situations: different customers, different states of the data,
-  different rules. Order the jobs from most to least demanding: when fewer tasks are
-  written than jobs listed, the first ones are used.
+  different rules. Order the jobs from most to least demanding, where demanding means
+  how much the student must find out and decide before acting, then how many operations:
+  when fewer tasks are written than jobs listed, the first ones are used.
 
 Write nothing else into /app/out.
