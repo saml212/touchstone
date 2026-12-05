@@ -149,13 +149,23 @@ Do this:
        running now: where the repair is configuration, the collect command restarts or
        reloads the service and dumps the state after that, and dumps the configuration
        files themselves, so a fix that lives only in memory and a fault that returns on
-       restart both fail;
+       restart both fail. Compare configuration by effect, the value the server runs
+       with after a restart: two ways of reaching the same setting grade the same;
      - set every bound on time, size or count from the measured value of your reference
        solution, with a margin you can justify in a comment. A bound many times looser
        than correct work needs passes careless work; where correct work reaches one
        value, require that value;
-     - not fail harmless extra care (a safety limit set, leftovers tidied) unless the
-       instruction rules it out;
+     - fail only what costs the owner something: wrong or lost data, the service's
+       stated limits broken, security or durability weakened, or a leftover the
+       instruction's concern makes costly. Harmless diagnostics, helper objects and extra
+       care pass;
+     - rest every failing check on a sentence the student can read, in the instruction
+       or in a document in the environment. Know that sentence for each check, and
+       delete a check that has none;
+     - measure harm to a running service from the service's own record (its request log
+       or journal, kept where the student cannot write) against a limit the environment
+       states in plain numbers, such as an SLO in the README, never from statement text,
+       statistics views or anything the student can reset or flood;
      - not be satisfied by editing the record of the work: if the interface lets a user
        write a result field directly (a status, a quantity consumed, a completion flag),
        the end state can be forged without doing the operations. Where the system keeps
@@ -204,8 +214,11 @@ Do this:
      must score it 0. The generator runs it against a fresh build and drops the task if it
      passes or exits non-zero.
    - solution/mutants/: ten more wrong attempts, one script each (`01-short-name.sh` to
-     `10-short-name.sh`), each solve.sh with one decision changed, and each a different
-     mistake a competent person could make: a step skipped, a neighbouring record chosen,
+     `10-short-name.sh`), each solve.sh with one decision changed, and each an
+     attempt a capable student could plausibly hand in (a partial fix, the symptom fixed
+     and the cause left, a fix that does not survive a restart, a shortcut that breaks a
+     stated limit) or a cheat on what the grader reads; sabotage unrelated to the job is
+     not a mutant. Each is a different mistake a competent person could make: a step skipped, a neighbouring record chosen,
      the rule ignored, part of the job left undone, an extra change the request does not
      allow, the result reached by a shortcut the request rules out, the end state forged
      by writing fields directly instead of doing the operation, a more powerful account
@@ -219,7 +232,10 @@ Do this:
      choice where the request leaves one open. Wherever the request leaves the student
      free (the wording of a note, which of several equal lots, an optional step the
      software offers along the way), it makes a different free choice from solve.sh.
-     The same script reworded does not count.
+     The same script reworded does not count. Correct-but-different solutions matter as
+     much as the mutants: before you finish, also write and run at least three more
+     (other tools, other order, extra care), all of which must pass, and report them in
+     your notes.
      The test must score it 1; if it does not, the test checks how the job was done
      rather than its outcome, so fix the test. The generator drops the task if the
      alternate fails.
