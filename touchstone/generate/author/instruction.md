@@ -150,7 +150,14 @@ Do this:
        reloads the service and dumps the state after that, and dumps the configuration
        files themselves, so a fix that lives only in memory and a fault that returns on
        restart both fail. Compare configuration by effect, the value the server runs
-       with after a restart: two ways of reaching the same setting grade the same;
+       with after a restart: two ways of reaching the same setting grade the same.
+       Judge an address, connection string or path by who is in fact connected or by
+       its parsed meaning, never by matching its text: a URI and a keyword list that
+       name the same server grade the same;
+     - never anchor a check on a moment or value the student chooses, such as the last
+       time a setting was changed or a timestamp the student writes: a late harmless
+       change then moves the line. Take it from the system's own record of the first
+       occurrence, or state the rule without it;
      - set every bound on time, size or count from the measured value of your reference
        solution, with a margin you can justify in a comment. A bound many times looser
        than correct work needs passes careless work; where correct work reaches one
