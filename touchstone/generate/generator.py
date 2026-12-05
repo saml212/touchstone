@@ -201,7 +201,7 @@ async def _run(
         agents=agents,
         environment=environment,
         tasks=[TaskConfig(path=t) for t in tasks],
-        n_attempts=attempts,
+        n_samples=attempts,
         **({"n_concurrent_trials": concurrent} if concurrent else {}),
     )
     job = await Job.create(config)

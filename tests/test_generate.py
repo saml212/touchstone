@@ -61,7 +61,7 @@ def _job(tmp_path: Path, trials):
     job = NS(job_dir=tmp_path / "jobs" / "j", run=AsyncMock())
 
     async def make(config):
-        job.run.return_value = NS(trial_results=list(trials) * config.n_attempts)
+        job.run.return_value = NS(trial_results=list(trials) * config.n_samples)
         return job
 
     return AsyncMock(side_effect=make), job
@@ -103,7 +103,7 @@ class TestAuthor:
         assert (
             task_dir / "environment" / "Dockerfile"
         ).read_text() == "FROM python:3.13\n"
-        assert config.n_attempts == 1
+        assert config.n_samples == 1
         assert [m["target"] for m in config.environment.mounts] == [
             "/privileged/environment",
             "/privileged/helpers/scigrade.py",
@@ -209,7 +209,7 @@ class TestGate:
                 _trial(path, agent.name, float(path == task and agent.name == "oracle"),
                        task_name="inventory/create-location")
                 for agent in config.agents
-            ] * config.n_attempts
+            ] * config.n_samples
             return NS(
                 job_dir=tmp_path / "job",
                 run=AsyncMock(return_value=NS(trial_results=trials)),
@@ -299,7 +299,7 @@ class TestGate:
                 [_trial(t.path, "oracle", float(t.path.name == "lax")) for t in config.tasks]
                 if twins
                 else first
-            ) * config.n_attempts
+            ) * config.n_samples
             return NS(
                 job_dir=tmp_path / "jobs" / ("w" if twins else "j"),
                 run=AsyncMock(return_value=NS(trial_results=results)),
@@ -354,7 +354,7 @@ class TestGate:
                 ]
                 if cheats
                 else controls
-            ) * config.n_attempts
+            ) * config.n_samples
             return NS(
                 job_dir=tmp_path / "jobs" / ("c" if cheats else "j"),
                 run=AsyncMock(return_value=NS(trial_results=results)),
@@ -393,7 +393,7 @@ class TestGate:
             trials = (
                 [_trial(path, "oracle", 1.0), _trial(path, "nop", 0.0)]
                 if path == task else [_trial(path, "oracle", reward, "build failed")]
-            ) * config.n_attempts
+            ) * config.n_samples
             return NS(
                 job_dir=tmp_path / "j",
                 run=AsyncMock(return_value=NS(trial_results=trials)),
@@ -417,7 +417,7 @@ class TestGate:
                 [_trial(path, "oracle", 1.0), _trial(path, "nop", 0.0)]
                 if path == task
                 else [_trial(path, "oracle", 0.0, trial_dir=trial_dir)]
-            ) * config.n_attempts
+            ) * config.n_samples
             return NS(job_dir=tmp_path / "j", run=AsyncMock(return_value=NS(trial_results=trials)))
 
         with patch.object(g.Job, "create", create):
@@ -445,13 +445,13 @@ class TestGate:
                     _trial(t.path, a.name, float(a.name == "oracle"))
                     for t in config.tasks
                     for a in config.agents
-                ] * config.n_attempts
+                ] * config.n_samples
             else:
                 dirs = {"good": td_good, "bad": td_bad}
                 trials = [
                     _trial(t.path, "oracle", 0.0, trial_dir=dirs[t.path.name])
                     for t in config.tasks
-                ] * config.n_attempts
+                ] * config.n_samples
             return NS(
                 job_dir=tmp_path / "j",
                 run=AsyncMock(return_value=NS(trial_results=trials)),
@@ -469,7 +469,7 @@ class TestGate:
         create, _ = _job(tmp_path, [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)])
         with patch.object(g.Job, "create", create):
             await g.gate([task], "docker", tmp_path / "jobs", True)
-        assert [c.args[0].n_attempts for c in create.call_args_list] == [2, 2]
+        assert [c.args[0].n_samples for c in create.call_args_list] == [2, 2]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -533,7 +533,7 @@ class TestGate:
         with patch.object(g.Job, "create", create):
             verdicts = await g.gate([task], "docker", tmp_path / "jobs", True, attempts=1)
         assert verdicts[task]["kept"]
-        assert create.call_args.args[0].n_attempts == 1
+        assert create.call_args.args[0].n_samples == 1
         assert json.loads((task / "generation.json").read_text())["attempts"] == 1
 
     @pytest.mark.asyncio
@@ -550,7 +550,7 @@ def _solver_create(tmp_path, controls, solver_runs, seen):
         seen.append(config)
         agent = config.agents[0]
         if agent.name in ("oracle", "nop"):
-            trials = controls * config.n_attempts
+            trials = controls * config.n_samples
         else:
             trials = [
                 _trial(t.path, agent.name, r)
@@ -581,7 +581,7 @@ class TestSolverFilter:
                 [easy, hard, broken], "docker", tmp_path / "jobs", True, solver=g.SOLVER
             )
         solver_job = seen[-1]
-        assert solver_job.n_attempts == g.SOLVER_K == 3
+        assert solver_job.n_samples == g.SOLVER_K == 3
         assert solver_job.agents[0].model_name == "deepseek/deepseek-v4-pro"
         assert [t.path.name for t in solver_job.tasks] == ["easy", "hard"]
         assert verdicts[easy]["reason"].startswith(
@@ -608,7 +608,7 @@ class TestSolverFilter:
             verdicts = await g.gate(
                 [task], "docker", None, True, solver=g.SOLVER, solver_k=5
             )
-        assert seen[-1].n_attempts == 5
+        assert seen[-1].n_samples == 5
         assert verdicts[task]["kept"] and verdicts[task]["rewards"]["solver_passes"] == 4
 
     @pytest.mark.asyncio
@@ -633,7 +633,7 @@ class TestSolverFilter:
 
         async def create(config):
             if config.agents[0].name == "oracle":
-                trials = controls * config.n_attempts
+                trials = controls * config.n_samples
             else:
                 trials = [_trial(task, "terminus-2", None, "no API key")] * 3
             return NS(job_dir=tmp_path / "j", run=AsyncMock(return_value=NS(trial_results=trials)))
@@ -650,7 +650,7 @@ class TestSolverFilter:
             await g.gate([_task(tmp_path, "t")], "docker", None, True, solver_k=0)
 
     @pytest.mark.asyncio
-    async def test_raises_when_installed_solver_errors_but_harbor_still_verifies(
+    async def test_raises_when_installed_solver_errors_before_grading(
         self, tmp_path
     ):
         from harbor.agents.installed.base import (
@@ -758,15 +758,17 @@ class TestSolverFilter:
                 tc, _task=Task(task), _task_download_result=dl
             ).run()
         assert failed_trial.exception_info is not None
-        assert failed_trial.verifier_result is not None
+        # Harbor 0.28 skips the verifier after an agent error (0.23 still ran
+        # it and scored 0); either way the gate must not count it as graded.
+        assert failed_trial.verifier_result is None
 
         controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
 
         async def create(config):
             trials = (
-                controls * config.n_attempts
+                controls * config.n_samples
                 if config.agents[0].name == "oracle"
-                else [failed_trial] * config.n_attempts
+                else [failed_trial] * config.n_samples
             )
             return NS(
                 job_dir=tmp_path / "j",
@@ -791,9 +793,9 @@ class TestSolverFilter:
 
         async def create(config):
             trials = (
-                controls * config.n_attempts
+                controls * config.n_samples
                 if config.agents[0].name == "oracle"
-                else [empty_reward] * config.n_attempts
+                else [empty_reward] * config.n_samples
             )
             return NS(
                 job_dir=tmp_path / "j",
@@ -817,9 +819,9 @@ class TestSolverFilter:
 
         async def create(config):
             trials = (
-                controls * config.n_attempts
+                controls * config.n_samples
                 if config.agents[0].name == "oracle"
-                else [timed_out] * config.n_attempts
+                else [timed_out] * config.n_samples
             )
             return NS(
                 job_dir=tmp_path / "j",
@@ -838,7 +840,7 @@ class TestSolverFilter:
 
         async def create(config):
             trials = (
-                controls * config.n_attempts
+                controls * config.n_samples
                 if config.agents[0].name == "oracle"
                 else []
             )
@@ -878,7 +880,7 @@ class TestSolverFilter:
 
         async def create(config):
             trials = (
-                controls * config.n_attempts
+                controls * config.n_samples
                 if config.agents[0].name == "oracle"
                 else solver_trials
             )
@@ -910,7 +912,7 @@ class TestSolverFilter:
 
         async def create(config):
             if config.agents[0].name == "oracle":
-                trials = controls * config.n_attempts
+                trials = controls * config.n_samples
             else:
                 trials = [
                     NS(
@@ -1053,7 +1055,7 @@ class TestHardening:
             trials = [
                 _trial(path, a.name, float(is_main and a.name == "oracle"))
                 for a in config.agents
-            ] * config.n_attempts
+            ] * config.n_samples
             return NS(
                 job_dir=jobs_dir / "j",
                 run=AsyncMock(return_value=NS(trial_results=trials)),
@@ -1088,7 +1090,7 @@ class TestHardening:
             trials = [
                 _trial(path, a.name, float(path == task and a.name == "oracle"))
                 for a in config.agents
-            ] * config.n_attempts
+            ] * config.n_samples
             job.run = AsyncMock(return_value=NS(trial_results=trials))
             return job
 
@@ -1353,7 +1355,7 @@ class TestAuthorAddenda:
                 True,
             )
         config = create.call_args.args[0]
-        assert config.n_attempts == 1
+        assert config.n_samples == 1
         assert [t.path.name for t in config.tasks] == ["shop-1", "shop-2"]
         texts = [(t.path / "instruction.md").read_text() for t in config.tasks]
         assert texts[0].endswith("Assigned job: a: do a\nInternals: /opt/x\n")
@@ -1907,7 +1909,7 @@ def _probe_create(tmp_path, controls, twin_reward, seen):
             ]
         return NS(
             job_dir=tmp_path / "jobs" / kind,
-            run=AsyncMock(return_value=NS(trial_results=results * config.n_attempts)),
+            run=AsyncMock(return_value=NS(trial_results=results * config.n_samples)),
         )
 
     return create
@@ -1935,7 +1937,7 @@ class TestMutationBattery:
             if seen[-1][0] == "cheat":
                 job.run.return_value = NS(
                     trial_results=[_trial(t.path, "oracle", 0.0) for t in config.tasks]
-                    * config.n_attempts
+                    * config.n_samples
                 )
             return job
 
@@ -1944,7 +1946,7 @@ class TestMutationBattery:
         kinds = [k for k, _ in seen]
         assert kinds == ["plain", "cheat", "mutant", "alternate"]
         mutant_job = seen[2][1]
-        assert mutant_job.n_attempts == 1
+        assert mutant_job.n_samples == 1
         assert [t.path.name for t in mutant_job.tasks] == [
             f"t-mut-{i:02d}" for i in range(1, 11)
         ]
@@ -1974,7 +1976,7 @@ class TestMutationBattery:
             ]
             return NS(
                 job_dir=tmp_path / "jobs" / "j",
-                run=AsyncMock(return_value=NS(trial_results=trials * config.n_attempts)),
+                run=AsyncMock(return_value=NS(trial_results=trials * config.n_samples)),
             )
 
         with patch.object(g.Job, "create", create):
@@ -2007,7 +2009,7 @@ class TestMutationBattery:
         async def create(config):
             first = config.tasks[0].path
             if not first.parent.name.startswith("mutant-"):
-                results = controls * config.n_attempts
+                results = controls * config.n_samples
             else:
                 results = []
                 for t in config.tasks:
@@ -2083,7 +2085,7 @@ class TestStress:
 
         with patch.object(g.Job, "create", spy):
             verdicts = await g.gate([task], "docker", None, True, stress=7)
-        assert seen[-1].n_attempts == 7
+        assert seen[-1].n_samples == 7
         assert [a.name for a in seen[-1].agents] == ["oracle"]
         assert verdicts[task]["rewards"]["stress"] == {"runs": 7, "passed": 7}
 
@@ -2095,11 +2097,11 @@ class TestStress:
 
         async def create(config):
             calls.append(config)
-            stress = config.n_attempts == 5
+            stress = config.n_samples == 5
             results = (
                 [_trial(task, "oracle", r) for r in (1.0, 1.0, 0.0, 1.0, 1.0)]
                 if stress
-                else controls * config.n_attempts
+                else controls * config.n_samples
             )
             return NS(
                 job_dir=tmp_path / "jobs" / ("s" if stress else "j"),
@@ -2129,7 +2131,7 @@ def _alias_solver_create(tmp_path, controls, rewards):
     async def create(config):
         agent = config.agents[0]
         if agent.name in ("oracle", "nop"):
-            trials = controls * config.n_attempts
+            trials = controls * config.n_samples
         else:
             trials = [_trial(t.path, agent.name, r) for t in config.tasks for r in rewards]
         job_dir = tmp_path / "jobs" / (agent.name or "solver")

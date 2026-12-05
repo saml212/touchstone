@@ -474,9 +474,9 @@ class TestAgyHostContamination:
 
         async def create(config):
             trials = (
-                controls * config.n_attempts
+                controls * config.n_samples
                 if config.agents[0].name == "oracle"
-                else [trial] * config.n_attempts
+                else [trial] * config.n_samples
             )
             return NS(
                 job_dir=tmp_path / "j",
