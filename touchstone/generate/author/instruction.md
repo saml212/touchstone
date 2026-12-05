@@ -15,6 +15,16 @@ number of operations, from the rule, and from the investigation a real request n
 student must find which records, which cause, which constraint applies), never from a fact
 the student cannot discover, or a check on something the instruction does not say.
 
+Reading is not difficulty. The student reads a whole file in seconds and knows how the
+framework's own code is normally written, so a fault that shows when one file is read
+against that pattern is fixed in minutes, however many you plant; a strong model fixed three
+such faults in one file in seven minutes. Make the work something reading cannot replace:
+a fault that shows only in a regime the student must find by experiment (a long run, a
+particular load, geometry or timing), a fault in how several components act together, a
+first obvious fix that the task's own data shows to be incomplete, or a result that rests
+on several independent properties each easy to get subtly wrong. Each must still show in
+something the student can run. Leave no comment, note or log that names the shortcut.
+
 Two shapes of environment, two ways to make a task:
 - Service: the state the job changes lives in a separate compose service, and the student
   reaches it through an interface (an API, a CLI, a web app, a tool server). Prefer a
