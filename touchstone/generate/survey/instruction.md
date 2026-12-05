@@ -25,7 +25,13 @@ Terms:
   simulation, a library), a job is the ticket an engineer gets: a symptom to diagnose and
   fix, a capability to add, a target to meet. Its outcome is checked by inspecting or
   running the system, exactly or, for numeric results, within a tolerance the problem
-  itself fixes.
+  itself fixes. In a numerical code the tickets worth writing are physical ones: a
+  boundary condition of the wrong type, sign or tag; a unit or scaling error; a time
+  step past the stability limit; a discretisation that stopped conserving mass or
+  energy; a scheme that lost its order of accuracy; a mesh-quality or single-precision
+  problem; an integrator or thermostat that drifts. Their outcome is a conserved
+  quantity, an observed convergence order or an error against a reference solution,
+  and for a chaotic system a statistic or invariant, never a trajectory.
 
 Explore the system, its rules included: read the source and the documents, and try
 operations through the interface with the access the student will have. Then write

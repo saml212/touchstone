@@ -2,8 +2,9 @@ You are the teacher. Write one Harbor task about the system you are running in, 
 student agent that will get this same environment but none of your access.
 
 Your access: this container as root, the system's source and data wherever they are,
-the environment definition at /privileged/environment, and any extra material at
-/privileged/material. The student gets only what the environment exposes at runtime.
+the environment definition at /privileged/environment, a numeric grading helper at
+/privileged/helpers/scigrade.py, and any extra material at /privileged/material. The
+student gets only what the environment exposes at runtime.
 
 What makes a good task. The job is one a real user of the software would ask for. It takes
 several different operations (at least three that change or decide something) and turns on
@@ -109,6 +110,18 @@ Do this:
        touches, not only the target rows, and require the records the job had no reason to
        touch to be as they were (nothing deleted, nothing altered);
      - check every "do not" the instruction contains;
+     - for a numeric outcome (a simulation, a solver, a fit), copy
+       /privileged/helpers/scigrade.py into tests/ and grade with it. Grade what the
+       problem itself fixes, never one stored number: a conserved quantity's drift, the
+       observed order of convergence over at least three resolutions, the error against
+       a reference table you computed with the correct code. Set every tolerance from
+       measurement: run the reference solution at least three times, pass the values to
+       band(), and record the measured numbers in a comment beside the tolerance. The
+       wrong attempt and every mutant must miss a band by at least ten times its
+       half-width; one that lands closer means a loose check or a mild mutant. Run the
+       student's code on at least two inputs the instruction does not list and require
+       the results to differ as they should, so stored output cannot pass. For a chaotic
+       system grade statistics and invariants, never a trajectory;
      - score 0 when nothing was done, when the student ran out of time partway, when only
        part was done, and when the rule was ignored. Where the rule forbids part of the
        request, an unchanged record alone must never pass: require the changes the allowed

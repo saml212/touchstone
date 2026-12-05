@@ -34,6 +34,8 @@ from harbor.models.trial.result import TrialResult
 TEMPLATE = Path(__file__).parent / "author"
 CHEAT = Path(__file__).parent / "cheat.sh"
 ALTERNATE = "solution/alternate.sh"
+# Numeric grading helper the teacher copies into tests/ for a task with a numeric outcome.
+SCIGRADE = Path(__file__).parent / "helpers" / "scigrade.py"
 SURVEY = Path(__file__).parent / "survey"
 COMPOSE = re.compile(r"^docker-compose.*\.ya?ml$")
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv"}
@@ -236,7 +238,10 @@ async def _run_template(
     if not (env_dir / "Dockerfile").is_file():
         raise ValueError(f"no Dockerfile under {env}")
     task_dirs = _build_template_tasks(template, env, env_dir, jobs_dir, addenda)
-    mounts = [_mount(env_dir, "/privileged/environment")]
+    mounts = [
+        _mount(env_dir, "/privileged/environment"),
+        _mount(SCIGRADE, "/privileged/helpers/scigrade.py"),
+    ]
     if material is not None:
         mounts.append(_mount(material, "/privileged/material"))
     job, result = await _run(

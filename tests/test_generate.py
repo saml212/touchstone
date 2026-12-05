@@ -105,8 +105,10 @@ class TestAuthor:
         assert config.n_attempts == 1
         assert [m["target"] for m in config.environment.mounts] == [
             "/privileged/environment",
+            "/privileged/helpers/scigrade.py",
             "/privileged/material",
         ]
+        assert config.environment.mounts[1]["source"] == str(g.SCIGRADE.resolve())
         assert all(m["read_only"] for m in config.environment.mounts)
         assert produced == [produced_root / "refund-twice"]
         assert job_dir == job.job_dir
@@ -114,8 +116,14 @@ class TestAuthor:
         assert all(f in check for f in g.REQUIRED)
         assert "solution/mutants/*.sh" in check and f"-lt {g.MIN_MUTANTS}" in check
         brief = (g.TEMPLATE / "instruction.md").read_text()
-        for asked in ("solution/mutants/", g.ALTERNATE, "expert_time_estimate_hours"):
+        for asked in (
+            "solution/mutants/",
+            g.ALTERNATE,
+            "expert_time_estimate_hours",
+            "/privileged/helpers/scigrade.py",
+        ):
             assert asked in brief
+        assert "observed convergence order" in (g.SURVEY / "instruction.md").read_text()
 
     @pytest.mark.asyncio
     async def test_sets_concurrency_when_asked(self, tmp_path):
