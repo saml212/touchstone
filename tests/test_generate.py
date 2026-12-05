@@ -133,6 +133,11 @@ class TestAuthor:
             "never a chosen subset of columns",
             "not be satisfied by editing the record of the work",
             "default or demo accounts, an admin user",
+            "accept every end state a professional could defend",
+            "internal bookkeeping (counters, names of slots",
+            "it does not list the steps of the solution",
+            "copy it into tests/ unchanged",
+            "allow extra objects by exact name only, never by kind",
             "a list of traps is a list of hints",
             "the student gets at least 30 minutes",
             "never pull values out of prose",
@@ -2199,3 +2204,50 @@ class TestPublishedMeasurements:
         cfg = tomllib.loads((task / "task.toml").read_text())
         assert "solve_rates" not in cfg["metadata"]
         assert "solve_rates" not in json.loads((task / "generation.json").read_text())
+
+
+class TestPackLibrary:
+    LIB = "def grade():\n    return 1\n"
+
+    def _pack(self, tmp_path):
+        import hashlib
+
+        tools = tmp_path / "pack" / "tools"
+        tools.mkdir(parents=True)
+        digest = hashlib.sha256(self.LIB.encode()).hexdigest()
+        (tools / "pgops_grade.py.sha256").write_text(f"{digest}  pgops_grade.py\n")
+        return tmp_path / "pack"
+
+    async def _gate(self, tmp_path, task, **kw):
+        create, _ = _job(
+            tmp_path, [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        )
+        with patch.object(g.Job, "create", create):
+            return await g.gate([task], "docker", tmp_path / "jobs", True, **kw)
+
+    @pytest.mark.asyncio
+    async def test_matching_copy_passes(self, tmp_path):
+        task = _task(tmp_path, "t", **{"tests/pgops_grade.py": self.LIB})
+        verdicts = await self._gate(tmp_path, task, pack=self._pack(tmp_path))
+        assert verdicts[task]["kept"]
+
+    @pytest.mark.asyncio
+    async def test_modified_copy_is_dropped_with_the_reason(self, tmp_path):
+        task = _task(tmp_path, "t", **{"tests/pgops_grade.py": self.LIB + "TOL = 9\n"})
+        verdicts = await self._gate(tmp_path, task, pack=self._pack(tmp_path))
+        assert not verdicts[task]["kept"]
+        assert "tests/pgops_grade.py differs from the pack's library" in (
+            verdicts[task]["reason"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_no_pack_is_a_no_op(self, tmp_path):
+        task = _task(tmp_path, "t", **{"tests/pgops_grade.py": self.LIB + "TOL = 9\n"})
+        verdicts = await self._gate(tmp_path, task)
+        assert verdicts[task]["kept"]
+
+    @pytest.mark.asyncio
+    async def test_task_without_the_file_is_unaffected(self, tmp_path):
+        task = _task(tmp_path, "t")
+        verdicts = await self._gate(tmp_path, task, pack=self._pack(tmp_path))
+        assert verdicts[task]["kept"]

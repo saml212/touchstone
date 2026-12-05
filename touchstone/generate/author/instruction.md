@@ -174,6 +174,21 @@ Do this:
        student's code on at least two inputs the instruction does not list and require
        the results to differ as they should, so stored output cannot pass. For a chaotic
        system grade statistics and invariants, never a trajectory;
+     - accept every end state a professional could defend from the instruction and the
+       documents the student can read. Where the job forces an arbitrary choice (which of
+       two colliding ids changes, what a helper object is called, which tool or order of
+       steps), accept every choice, or pick a job without one. Never add a rule to a
+       document only so that grading has one answer;
+     - internal bookkeeping (counters, names of slots or helper objects, which account
+       does the work) is the student's choice unless a document the student can read
+       fixes it;
+     - a document in the environment states policy the way such a document really would;
+       it does not list the steps of the solution;
+     - when the pack ships a grading library, copy it into tests/ unchanged and put
+       everything task-specific in your own test file through the library's parameters.
+       If the reference fails a library check, fix the reference or the environment, or
+       report it; the library stays as shipped;
+     - allow extra objects by exact name only, never by kind;
      - score 0 when nothing was done, when the student ran out of time partway, when only
        part was done, and when the rule was ignored. Where the rule forbids part of the
        request, an unchanged record alone must never pass: require the changes the allowed

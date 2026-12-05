@@ -285,6 +285,10 @@ def gate(
     solver_k: SolverK = gen.SOLVER_K,
     no_solver: NoSolver = False,
     stress: Stress = gen.STRESS,
+    pack: Annotated[
+        Path | None,
+        Option("--pack", help="Pack directory; tests/ copies of its tools/ libraries must match."),
+    ] = None,
 ) -> None:
     """Keep each task only if, in every run, oracle scores 1, nop scores 0, the wrong
     attempt and every mutant exit 0 and score 0, the generic cheat scores 0, the
@@ -303,6 +307,7 @@ def gate(
                     solver=solver,
                     solver_k=solver_k,
                     stress=stress,
+                    pack=pack,
                 )
             )
         )

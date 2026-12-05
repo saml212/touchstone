@@ -689,6 +689,22 @@ def _gate_reasons(
     return scores, reasons
 
 
+def _pinned(sha_file: Path) -> tuple[str, str]:
+    digest, _, name = sha_file.read_text().strip().partition(" ")
+    return digest, name.strip().lstrip("*") or sha_file.stem
+
+
+def _vendored_reasons(task: Path, pack: Path) -> list[str]:
+    """Reasons for each pack library the task vendored but changed."""
+    reasons = []
+    for sha_file in sorted((pack / "tools").glob("*.sha256")):
+        digest, name = _pinned(sha_file)
+        copy = task / "tests" / name
+        if copy.is_file() and hashlib.sha256(copy.read_bytes()).hexdigest() != digest:
+            reasons.append(f"tests/{name} differs from the pack's library")
+    return reasons
+
+
 # A run that does nothing must fail. A task whose right answer is to refuse or report
 # has to require a recorded note or state change, or it cannot be graded.
 _NOP_HINT = " (doing nothing must fail; a refusal must leave a recorded note or state)"
@@ -1188,15 +1204,18 @@ async def gate(
     solver: AgentConfig | None = None,
     solver_k: int = SOLVER_K,
     stress: int = 0,
+    pack: Path | None = None,
 ) -> dict[Path, dict[str, Any]]:
-    """Keep each task only if, in every one of `attempts` runs, oracle scores 1, nop
-    scores 0 and nothing raises; the task's wrong attempt (solution/wrong.sh, when
-    present) exits 0 and scores 0; the generic cheat attempt (cheat.sh) scores 0; no
-    mutant (solution/mutants/*.sh, when present) scores above 0 and at least MIN_MUTANTS
-    run to the end; the alternate solution (solution/alternate.sh, when present) scores
-    1; and the reference solution scores 1 on `stress` further runs. Then, when a solver
-    is given, drop any task it passes on all solver_k runs. Write generation.json for
-    each kept task."""
+    """Keep each task only if any pack library it vendors under tests/ is unchanged (given
+    a pack directory; see tools/<name>.sha256); in every one of `attempts` runs, oracle
+    scores 1, nop scores 0 and nothing raises; the task's wrong attempt
+    (solution/wrong.sh, when present) exits 0 and scores 0; the generic cheat attempt
+    (cheat.sh) scores 0; no mutant (solution/mutants/*.sh, when present) scores above 0
+    and at least MIN_MUTANTS run to the end; the alternate solution
+    (solution/alternate.sh, when present) scores 1; and the reference solution scores 1
+    on `stress` further runs. Then, when a solver is given, drop any task it passes on
+    all solver_k runs. Write generation.json for each kept task.
+    """
     names = [t.resolve().name for t in tasks]
     if any(not name for name in names) or len(set(names)) != len(tasks):
         raise ValueError("task names must be unique within one gate run")
@@ -1210,6 +1229,8 @@ async def gate(
     scores, reasons = _gate_reasons(
         tasks, _reward_runs(result), _trial_errors(result), attempts
     )
+    for t in tasks if pack else []:
+        reasons[t] += _vendored_reasons(t, pack)
     await _run_probes(
         tasks,
         agents[0],
