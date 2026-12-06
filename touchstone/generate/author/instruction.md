@@ -171,7 +171,14 @@ Do this:
      - where the test builds or runs code the student wrote, do it as an unprivileged
        user that cannot read the tests, the reference, expected outputs or the grader,
        and before or apart from any reference build: student code can embed a file at
-       build time, or find and run the reference at run time, and hand back its answers;
+       build time, or find and run the reference at run time, and hand back its answers.
+       Lock the folder the reward is written to as well: Harbor reads reward.json before
+       reward.txt, and that folder is world-writable by default;
+     - make every snapshot query immune to names the student can redefine: fix the
+       search path to the system catalog and qualify system views and functions, because
+       a student who owns the database can shadow a catalog view with one of their own
+       and feed the collector forged rows. The same holds for PATH, aliases and shell
+       functions in any command the collector runs where the student has been;
      - set every bound on time, size or count from the measured value of your reference
        solution, with a margin you can justify in a comment. A bound many times looser
        than correct work needs passes careless work; where correct work reaches one
