@@ -14,7 +14,7 @@ from typing import Any
 import toml
 
 from ..agents import AGENT_ALIASES
-from ..harness import _unique_dest
+from ..harness import unique_dest
 
 
 @dataclass
@@ -29,10 +29,13 @@ class Scorecard:
         return [t for t in tasks if not self.reasons[t]]
 
 
-def _solver_label(solver: dict[str, Any]) -> str:
+def solver_label(solver: dict[str, Any]) -> str:
     """The name the solver harness is known by: the alias when it has one."""
     agent = solver.get("agent") or ""
     return next((alias for alias, path in AGENT_ALIASES.items() if path == agent), agent)
+
+
+_solver_label = solver_label
 
 
 def _solve_rates(
@@ -44,7 +47,7 @@ def _solve_rates(
     if not solver or "solver_passes" not in rewards:
         return earlier
     rate = {
-        "agent": _solver_label(solver),
+        "agent": solver_label(solver),
         "model": solver.get("model") or "",
         "passes": rewards["solver_passes"],
         "runs": solver["k"],
@@ -53,7 +56,7 @@ def _solve_rates(
     return [r for r in earlier if (r.get("agent"), r.get("model")) != same] + [rate]
 
 
-def _publish(task: Path, attempts: int, rewards: dict[str, Any], rates: list) -> None:
+def publish_metadata(task: Path, attempts: int, rewards: dict[str, Any], rates: list) -> None:
     """Write what the gate measured into task.toml [metadata], where whoever runs the
     task reads it: the checks the task passed and its solve rate per solver model."""
     toml_path = task / "task.toml"
@@ -69,12 +72,19 @@ def _publish(task: Path, attempts: int, rewards: dict[str, Any], rates: list) ->
     toml_path.write_text(text)
 
 
-def _earlier_manifest(task: Path) -> dict[str, Any]:
+_publish = publish_metadata
+
+
+def read_manifest(task: Path) -> dict[str, Any]:
+    """Read ``generation.json`` from ``task`` if present and valid, else return ``{}``."""
     try:
         earlier = json.loads((task / "generation.json").read_text())
     except (OSError, ValueError):
         return {}
     return earlier if isinstance(earlier, dict) else {}
+
+
+_earlier_manifest = read_manifest
 
 
 def move_failed(task: Path, failed_dir: Path) -> Path:
@@ -84,18 +94,19 @@ def move_failed(task: Path, failed_dir: Path) -> Path:
     if resolved == target_root or resolved in target_root.parents:
         raise ValueError(f"failed_dir {failed_dir} cannot be inside task {task}")
     target_root.mkdir(parents=True, exist_ok=True)
-    dest = _unique_dest(target_root, resolved.name)
+    dest = unique_dest(target_root, resolved.name)
     shutil.move(str(resolved), str(dest))
     return dest
 
 
-def _dispose_failed(
+def dispose_failed(
     task: Path,
     why: str,
     job: str | None,
     failed_dir: Path | None,
     keep_on_drop: bool = False,
 ) -> dict[str, Any]:
+    """Delete or move a dropped task directory and return its failure verdict."""
     verdict: dict[str, Any] = {"kept": False, "reason": why, "job": job}
     if keep_on_drop:
         return verdict
@@ -104,6 +115,9 @@ def _dispose_failed(
     else:
         verdict["moved_to"] = str(move_failed(task, failed_dir))
     return verdict
+
+
+_dispose_failed = dispose_failed
 
 
 def _merge_policy(
@@ -132,7 +146,7 @@ def _merge_manifest(
     gate_policy: dict[str, int],
     task_extras: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    earlier = _earlier_manifest(task)
+    earlier = read_manifest(task)
     rates = _solve_rates(earlier.get("solve_rates") or [], record, scores)
     manifest = {**earlier, **record, **(task_extras or {}), "rewards": scores}
     merged_policy = _merge_policy(earlier, record, gate_policy)
@@ -169,13 +183,13 @@ def _apply_gate_verdicts(
         why, scores = "; ".join(card.reasons[task]), card.scores[task]
         task_extras = _public_extras(card, task)
         if why:
-            verdict = _dispose_failed(
+            verdict = dispose_failed(
                 task, why, record["gate_job"], failed_dir, keep_on_drop=keep_on_drop
             )
             verdicts[task] = _attach_extras(verdict, task_extras)
             continue
         manifest, rates = _merge_manifest(task, record, scores, gate_policy or {}, task_extras)
         (task / "generation.json").write_text(json.dumps(manifest, indent=2))
-        _publish(task, record["attempts"], scores, rates)
+        publish_metadata(task, record["attempts"], scores, rates)
         verdicts[task] = _attach_extras({"kept": True, "rewards": scores}, task_extras)
     return verdicts

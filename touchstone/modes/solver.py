@@ -13,11 +13,11 @@ from typing import Any
 import toml
 
 from ..conditions import ModelStats, TargetSpec
-from ..gate.record import _earlier_manifest, _publish, _solver_label
+from ..gate.record import publish_metadata, read_manifest, solver_label
 from ..gate.solver import (
-    _require_graded,
-    _solver_graded_reward,
-    _solver_trial_error,
+    require_graded,
+    solver_graded_reward,
+    solver_trial_error,
 )
 from ..harness import Harness, trial_key
 from ..ledger import (
@@ -113,11 +113,11 @@ def _summarize_trials(
 ) -> tuple[ModelStats, str]:
     target_path = task.resolve()
     matching = [t for t in trials if trial_key(t)[0] == target_path]
-    rewards = [_solver_graded_reward(t) for t in matching]
+    rewards = [solver_graded_reward(t) for t in matching]
     clean = [float(r) for r in rewards if r is not None][:k]
     passes = sum(1 for r in clean if r >= 1)
     failures = sum(1 for r in clean if r < 1)
-    first_err = next((e for t in matching if (e := _solver_trial_error(t))), None)
+    first_err = next((e for t in matching if (e := solver_trial_error(t))), None)
     stats = ModelStats(
         alias=spec.alias,
         agent=_agent_id(spec),
@@ -189,7 +189,7 @@ async def _eval_one_target(
         return early
     try:
         job_dir, result = await _run_harbor_target(task, spec, k, harness, pool)
-        _require_graded(result.trial_results, job_dir)
+        require_graded(result.trial_results, job_dir)
         stats, err = _summarize_trials(task, spec, k, result.trial_results, job_dir)
         if err:
             return TargetEvalOutcome(alias=spec.alias, stats=stats, error=err)
@@ -241,7 +241,7 @@ def _merge_solve_rates(
 def _model_results_dict(stats_map: Mapping[str, ModelStats]) -> dict[str, dict[str, Any]]:
     return {
         alias: {
-            "agent": _solver_label({"agent": st.agent}),
+            "agent": solver_label({"agent": st.agent}),
             "model": st.model or "",
             "passes": st.passes,
             "failures": st.failures,
@@ -259,7 +259,7 @@ def record_model_rates(
     extra_manifest: Mapping[str, Any] | None = None,
 ) -> None:
     """Publish multi-model solve rates into ``task.toml`` and ``generation.json``."""
-    earlier = _earlier_manifest(task)
+    earlier = read_manifest(task)
     rates = _merge_solve_rates(earlier.get("solve_rates") or [], stats_map)
     manifest = {
         **earlier,
@@ -275,7 +275,7 @@ def record_model_rates(
     if isinstance(verification, dict) and "attempts" in verification:
         attempts = int(verification["attempts"])
         rewards = {k: v for k, v in verification.items() if k != "attempts"}
-        _publish(task, attempts, rewards, rates)
+        publish_metadata(task, attempts, rewards, rates)
         return
     cfg.setdefault("metadata", {})["solve_rates"] = rates
     toml_path.write_text(toml.dumps(cfg), encoding="utf-8")

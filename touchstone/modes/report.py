@@ -11,7 +11,7 @@ from typing import Any
 from rich.table import Table
 
 from ..conditions import Condition, TargetSpec
-from ..gate.record import _earlier_manifest, _solver_label
+from ..gate.record import read_manifest, solver_label
 from ..ledger import task_content_hash
 from ..profiles import DEFAULT_PROFILE
 
@@ -71,7 +71,7 @@ def _benchmark_task_mismatch(
     runs_by_alias: Mapping[str, int],
     profile: str,
 ) -> str | None:
-    manifest = _earlier_manifest(task)
+    manifest = read_manifest(task)
     if not manifest:
         return "missing generation.json"
     got_profile = str(manifest.get("profile") or DEFAULT_PROFILE)
@@ -116,7 +116,7 @@ def _read_task_rates(task: Path) -> list[dict[str, Any]]:
 def _target_match_key(spec: TargetSpec) -> tuple[str, str]:
     cfg = spec.agent_config()
     raw_agent = cfg.name or cfg.import_path or spec.agent
-    return _solver_label({"agent": raw_agent}), spec.model or ""
+    return solver_label({"agent": raw_agent}), spec.model or ""
 
 
 def _rate_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
@@ -147,7 +147,7 @@ def _rate_for_target(
 
 def _task_row(task: Path, targets: tuple[TargetSpec, ...]) -> dict[str, Any]:
     rates = _read_task_rates(task)
-    manifest = _earlier_manifest(task)
+    manifest = read_manifest(task)
     models: dict[str, dict[str, Any] | None] = {
         spec.alias: _rate_for_target(spec, rates, manifest) for spec in targets
     }
@@ -281,7 +281,7 @@ def write_bank_index(
     bank.mkdir(parents=True, exist_ok=True)
     entries = []
     for task in discover_dataset_tasks(bank):
-        manifest = _earlier_manifest(task)
+        manifest = read_manifest(task)
         entries.append(
             {
                 "task": task.name,

@@ -16,16 +16,19 @@ from typing import Any, Literal
 
 from harbor.models.environment_type import EnvironmentType
 
-from .. import author as _author
-from .. import fence as _fence
-from .. import gate as _gate
-from .. import policy
-from .. import survey as _survey
+from .. import author, fence, gate, policy, survey
 from ..author import TEMPLATE, AuthorUnit, job_addendum
 from ..backends import Backend, HarborBackend
 from ..conditions import Condition, ModelStats, TargetSpec
-from ..gate.record import _dispose_failed, move_failed
-from ..harness import SCIGRADE, STAGE_PREFIX, Harness, _mkdir, _unique_dest, material_hashes
+from ..gate.record import dispose_failed, move_failed
+from ..harness import (
+    SCIGRADE,
+    STAGE_PREFIX,
+    Harness,
+    ensure_jobs_dir,
+    material_hashes,
+    unique_dest,
+)
 from ..ledger import (
     DEFAULT_LEASE_TTL_SEC,
     LeaseHeartbeat,
@@ -251,10 +254,10 @@ async def _run_survey(
     owner: str,
 ) -> tuple[dict[str, Any], Path, str]:
     if opts.survey_file is not None:
-        plan = _survey.load_survey(opts.survey_file)
+        plan = survey.load_survey(opts.survey_file)
         return plan, opts.survey_file, _plan_digest(plan)
     if opts.ledger is None:
-        plan, job_dir = await _survey.survey(
+        plan, job_dir = await survey.survey(
             resolved_env, opts.agent, opts.model, opts.src,
             eff_env_type, opts.jobs_dir, opts.quiet,
             pack=opts.pack, backend=backend, profile=opts.profile,
@@ -280,7 +283,7 @@ async def _run_ledger_survey(
     )
     if claim.outcome == "already_done":
         if claim.record.status == "done" and "plan" in claim.record.payload:
-            plan = _survey.check_survey(claim.record.payload["plan"])
+            plan = survey.check_survey(claim.record.payload["plan"])
             _emit(opts, f"Ledger hit (survey): {len(plan['jobs'])} jobs, shape: {plan['shape']}")
             return plan, Path(str(claim.record.payload.get("survey_job") or "ledger")), s_key
         reason = claim.record.payload.get("reason") or "earlier survey failed"
@@ -289,7 +292,7 @@ async def _run_ledger_survey(
         raise RuntimeError(f"survey is currently claimed by {claim.record.owner}")
     hb = LeaseHeartbeat(opts.ledger, claim).start()
     try:
-        plan, survey_job = await _survey.survey(
+        plan, survey_job = await survey.survey(
             resolved_env, opts.agent, opts.model, opts.src,
             eff_env_type, opts.jobs_dir, opts.quiet,
             pack=opts.pack, backend=backend, profile=opts.profile,
@@ -376,8 +379,8 @@ def _stage_and_fence(
     for one in produced:
         task = None
         try:
-            (task,) = _author.collect([one], stage_dir, rt.opts.src)
-            _fence.fence(
+            (task,) = author.collect([one], stage_dir, rt.opts.src)
+            fence.fence(
                 task, rt.plan["internals"], is_service,
                 max_words=rt.opts.max_words, profile=rt.opts.profile,
             )
@@ -439,7 +442,7 @@ async def _publish_evaluated(
             shutil.rmtree(task, ignore_errors=True)
             return False
         if not kept:
-            _dispose_failed(
+            dispose_failed(
                 task, drop_reason, str(author_job), rt.opts.failed_dir, rt.opts.keep_on_drop
             )
             state.dropped_condition += 1
@@ -475,7 +478,7 @@ def _commit_kept_task(
     }
     record_model_rates(task, stats_map, extra)
     rt.opts.out.mkdir(parents=True, exist_ok=True)
-    dest = _unique_dest(rt.opts.out, task.name)
+    dest = unique_dest(rt.opts.out, task.name)
     shutil.move(str(task), str(dest))
     state.seen_hashes.add(content_hash)
     state.kept_tasks.append(dest)
@@ -564,7 +567,7 @@ async def _process_unit(
 ) -> None:
     opts = rt.opts
     async with rt.slot_pool.acquire(1):
-        produced, author_job = await _author.author(
+        produced, author_job = await author.author(
             rt.resolved_env, opts.agent, opts.model, opts.src,
             [unit.addendum], rt.eff_env_type, opts.jobs_dir, opts.quiet, 1,
             pack=opts.pack, min_mutants=opts.min_mutants, backend=rt.backend, profile=opts.profile,
@@ -581,7 +584,7 @@ async def _process_unit(
     gate_conc = max(1, opts.concurrent // max(1, worker_count))
     record = _build_record(rt, author_job)
     async with rt.slot_pool.acquire(gate_conc) as granted_gate:
-        verdicts = await _gate.gate(
+        verdicts = await gate.gate(
             fenced, rt.eff_env_type, opts.jobs_dir, opts.quiet, record,
             granted_gate, opts.attempts, None, opts.solver_k, opts.stress,
             pack=opts.pack, failed_dir=opts.failed_dir, min_mutants=opts.min_mutants,
@@ -750,7 +753,7 @@ async def run_engine(opts: EngineOptions) -> EngineSummary:
     plan, survey_job, survey_id = await _run_survey(
         opts, resolved_env, env_dir, eff_env_type, backend, owner
     )
-    stage_root = Path(tempfile.mkdtemp(prefix=STAGE_PREFIX, dir=_mkdir(opts.jobs_dir)))
+    stage_root = Path(tempfile.mkdtemp(prefix=STAGE_PREFIX, dir=ensure_jobs_dir(opts.jobs_dir)))
     deadline = (
         time.monotonic() + opts.max_minutes * 60.0 if opts.max_minutes is not None else None
     )

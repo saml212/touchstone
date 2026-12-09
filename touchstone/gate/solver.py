@@ -16,8 +16,8 @@ from harbor.models.trial.config import AgentConfig
 
 from ..harness import (
     Harness,
-    _trial_key,
     _trial_reward,
+    trial_key,
 )
 from ..policy import FAST_KILL_SEC, MAX_PASS_RATE
 from .record import Scorecard
@@ -45,20 +45,31 @@ _ATIF_TOKEN_KEYS = (
 )
 
 
-def _solver_trial_error(trial: Any) -> str | None:
+def solver_trial_error(trial: Any) -> str | None:
+    """Return a solver trial's non-valid exception message, or None if clean/valid failure."""
     info = trial.exception_info
     if info is None or getattr(info, "exception_type", None) in _VALID_SOLVER_EXCEPTIONS:
         return None
     return info.exception_message or getattr(info, "exception_type", "error")
 
 
-def _solver_graded_reward(trial: Any) -> float | None:
+_solver_trial_error = solver_trial_error
+
+
+def solver_graded_reward(trial: Any) -> float | None:
     """Return a solver trial's reward only if it ran without an agent/infra crash."""
-    return None if _solver_trial_error(trial) is not None else _trial_reward(trial)
+    return None if solver_trial_error(trial) is not None else _trial_reward(trial)
 
 
-def _solver_passes(runs: list[float | None]) -> int:
+_solver_graded_reward = solver_graded_reward
+
+
+def solver_passes(runs: list[float | None]) -> int:
+    """Count clean passes (reward >= 1) in a list of graded solver rewards."""
     return sum(1 for r in runs if (r or 0) >= 1)
+
+
+_solver_passes = solver_passes
 
 
 def _max_solver_passes(k: int, max_pass_rate: float) -> int:
@@ -78,14 +89,17 @@ def _trial_duration_sec(trial: Any) -> float | None:
     return _timing_sec(trial) if sec is None else sec
 
 
-def _require_graded(trials: list[Any], job_dir: Path) -> None:
+def require_graded(trials: list[Any], job_dir: Path) -> None:
     """Raise if no solver trial reached grading cleanly (a missing key, say), so a
     solver that never ran cannot pass every task off as hard."""
-    if any(_solver_graded_reward(t) is not None for t in trials):
+    if any(solver_graded_reward(t) is not None for t in trials):
         return
-    first = next((err for t in trials if (err := _solver_trial_error(t))), None)
+    first = next((err for t in trials if (err := solver_trial_error(t))), None)
     why = f": {first}" if first else ""
     raise RuntimeError(f"solver never reached grading (job: {job_dir}){why}")
+
+
+_require_graded = require_graded
 
 
 def _pos_int(value: Any) -> int | None:
@@ -293,7 +307,7 @@ def _trial_record(
         "round": round_num,
         "trial_id": str(getattr(trial, "trial_name", "") or f"round-{round_num}"),
         "job": str(job_dir),
-        "reward": _solver_graded_reward(trial),
+        "reward": solver_graded_reward(trial),
         "agent_wall_sec": round(wall_sec, 2) if wall_sec is not None else None,
     }
     if exc_type:
@@ -317,16 +331,16 @@ def _record_solver_round(
     card: Scorecard,
 ) -> None:
     for trial in trials:
-        task = by_path.get(_trial_key(trial)[0])
+        task = by_path.get(trial_key(trial)[0])
         if task is None:
             continue
-        runs[task].append(_solver_graded_reward(trial))
+        runs[task].append(solver_graded_reward(trial))
         durations[task].append(_trial_duration_sec(trial))
         record, ref = _trial_record(trial, round_num, job_dir)
         extras = card.extras.setdefault(task, {})
         extras.setdefault("solver_trials", []).append(record)
         extras.setdefault("_solver_trial_refs", []).append(ref)
-        err = _solver_trial_error(trial)
+        err = solver_trial_error(trial)
         if err is not None:
             errors.setdefault(task, err)
 
@@ -340,7 +354,7 @@ def _is_fast_kill(
     if not fast_kill_sec or round_num != 2 or len(task_runs) != 2:
         return False
     fast = all(d is not None and d < fast_kill_sec for d in task_durations)
-    return _solver_passes(task_runs) == 2 and fast
+    return solver_passes(task_runs) == 2 and fast
 
 
 def _early_stop_reason(
@@ -358,7 +372,7 @@ def _early_stop_reason(
             f"too easy: {label} passed 2 of 2 runs under {fast_kill_sec:g}s "
             f"(fast-kill; solver job: {job_dir})"
         )
-    passes = _solver_passes(task_runs)
+    passes = solver_passes(task_runs)
     if passes > max_passes:
         return (
             f"too easy: {label} passed {passes} of {round_num} runs "
@@ -392,7 +406,7 @@ def _prune_early_stops(
             job_dir,
         )
         if why:
-            card.scores[task]["solver_passes"] = _solver_passes(runs[task])
+            card.scores[task]["solver_passes"] = solver_passes(runs[task])
             card.reasons[task].append(why)
         else:
             still_active.append(task)
@@ -426,7 +440,7 @@ def _finalize_solver_scores(
     card: Scorecard,
 ) -> None:
     for task in active:
-        card.scores[task]["solver_passes"] = _solver_passes(runs[task])
+        card.scores[task]["solver_passes"] = solver_passes(runs[task])
         why = _final_solver_reason(runs[task], errors.get(task), k, max_passes, job_dir)
         if why:
             card.reasons[task].append(why)
@@ -461,7 +475,7 @@ async def _filter_by_solver(
         job_dir, result = await harness.run(active, [solver], 1)
         job_dirs.append(job_dir)
         if round_num == 1:
-            _require_graded(result.trial_results, job_dir)
+            require_graded(result.trial_results, job_dir)
         _record_solver_round(
             result.trial_results,
             {t.resolve(): t for t in active},
