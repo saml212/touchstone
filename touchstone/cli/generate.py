@@ -44,7 +44,28 @@ SolverModel = Annotated[
 ]
 SolverK = Annotated[
     int,
-    Option("--solver-k", min=1, help="Solver runs per task; passing all drops it."),
+    Option(
+        "--solver-k",
+        min=1,
+        help="Maximum sequential solver runs per task (early-stops once pass bar is exceeded).",
+    ),
+]
+MaxPassRate = Annotated[
+    float,
+    Option(
+        "--max-pass-rate",
+        min=0.0,
+        max=1.0,
+        help="Drop a task when solver passes exceed floor(solver_k * rate).",
+    ),
+]
+FastKillSec = Annotated[
+    float,
+    Option(
+        "--fast-kill-sec",
+        min=0.0,
+        help="Drop on 2/2 clean passes each faster than this many seconds (0 disables).",
+    ),
 ]
 Stress = Annotated[
     int,
@@ -154,6 +175,8 @@ async def _run_generate(
     survey_file: Path | None = None,
     stress: int = gen.STRESS,
     pack: Path | None = None,
+    max_pass_rate: float = gen.MAX_PASS_RATE,
+    fast_kill_sec: float | None = gen.FAST_KILL_SEC,
 ) -> None:
     if survey_file is not None:
         plan, survey_job = gen.load_survey(survey_file), survey_file
@@ -193,6 +216,8 @@ async def _run_generate(
             solver_k,
             stress,
             pack=pack,
+            max_pass_rate=max_pass_rate,
+            fast_kill_sec=fast_kill_sec,
         )
     )
 
@@ -244,6 +269,8 @@ def generate(
     solver_agent: SolverAgent = None,
     solver_model: SolverModel = None,
     solver_k: SolverK = gen.SOLVER_K,
+    max_pass_rate: MaxPassRate = gen.MAX_PASS_RATE,
+    fast_kill_sec: FastKillSec = gen.FAST_KILL_SEC,
     no_solver: NoSolver = False,
     stress: Stress = gen.STRESS,
     survey_file: Annotated[
@@ -275,6 +302,8 @@ def generate(
                 survey_file,
                 stress,
                 pack,
+                max_pass_rate,
+                fast_kill_sec,
             )
         )
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
@@ -302,6 +331,8 @@ def gate(
     solver_agent: SolverAgent = None,
     solver_model: SolverModel = None,
     solver_k: SolverK = gen.SOLVER_K,
+    max_pass_rate: MaxPassRate = gen.MAX_PASS_RATE,
+    fast_kill_sec: FastKillSec = gen.FAST_KILL_SEC,
     no_solver: NoSolver = False,
     stress: Stress = gen.STRESS,
     pack: Pack = None,
@@ -324,6 +355,8 @@ def gate(
                     solver_k=solver_k,
                     stress=stress,
                     pack=pack,
+                    max_pass_rate=max_pass_rate,
+                    fast_kill_sec=fast_kill_sec,
                 )
             )
         )

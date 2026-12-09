@@ -8,6 +8,7 @@ import copy
 import difflib
 import hashlib
 import json
+import math
 import re
 import shutil
 import tempfile
@@ -55,6 +56,10 @@ EMPTY = hashlib.sha256(b"").hexdigest()
 ATTEMPTS = 2
 # Default number of solver runs per task when a solver is configured.
 SOLVER_K = 3
+# Drop a task when solver passes exceed floor(solver_k * MAX_PASS_RATE).
+MAX_PASS_RATE = 0.34
+# Drop immediately on 2/2 clean passes each faster than this many seconds (0 disables).
+FAST_KILL_SEC = 1500.0
 # The least time a student gets, whatever the teacher wrote in task.toml.
 MIN_AGENT_SEC = 1800.0
 MAX_WORDS = 450
@@ -1047,6 +1052,23 @@ def _solver_passes(runs: list[float | None]) -> int:
     return sum(1 for r in runs if (r or 0) >= 1)
 
 
+def _max_solver_passes(k: int, max_pass_rate: float) -> int:
+    return math.floor(k * max_pass_rate + 1e-12)
+
+
+def _timing_sec(timing: Any) -> float | None:
+    start = getattr(timing, "started_at", None)
+    end = getattr(timing, "finished_at", None)
+    if isinstance(start, datetime) and isinstance(end, datetime):
+        return max(0.0, (end - start).total_seconds())
+    return None
+
+
+def _trial_duration_sec(trial: Any) -> float | None:
+    sec = _timing_sec(getattr(trial, "agent_execution", None))
+    return _timing_sec(trial) if sec is None else sec
+
+
 def _require_graded(trials: list[Any], job_dir: Path) -> None:
     """Raise if no solver trial reached grading cleanly (a missing key, say), so a
     solver that never ran cannot pass every task off as hard."""
@@ -1057,39 +1079,125 @@ def _require_graded(trials: list[Any], job_dir: Path) -> None:
     raise RuntimeError(f"solver never reached grading (job: {job_dir}){why}")
 
 
-def _solver_task_runs(
+def _record_solver_round(
     trials: list[Any],
-) -> tuple[dict[tuple[Path, str], list[float | None]], dict[tuple[Path, str], str]]:
-    runs: dict[tuple[Path, str], list[float | None]] = {}
-    errors: dict[tuple[Path, str], str] = {}
+    by_path: dict[Path, Path],
+    runs: dict[Path, list[float | None]],
+    durations: dict[Path, list[float | None]],
+    errors: dict[Path, str],
+) -> None:
     for trial in trials:
-        key = _trial_key(trial)
-        runs.setdefault(key, []).append(_solver_graded_reward(trial))
+        task = by_path.get(_trial_key(trial)[0])
+        if task is None:
+            continue
+        runs[task].append(_solver_graded_reward(trial))
+        durations[task].append(_trial_duration_sec(trial))
         err = _solver_trial_error(trial)
         if err is not None:
-            errors.setdefault(key, err)
-    return runs, errors
+            errors.setdefault(task, err)
 
 
-def _solver_drop_reason(
+def _is_fast_kill(
+    round_num: int,
+    task_runs: list[float | None],
+    task_durations: list[float | None],
+    fast_kill_sec: float | None,
+) -> bool:
+    if not fast_kill_sec or round_num != 2 or len(task_runs) != 2:
+        return False
+    fast = all(d is not None and d < fast_kill_sec for d in task_durations)
+    return _solver_passes(task_runs) == 2 and fast
+
+
+def _early_stop_reason(
+    round_num: int,
+    task_runs: list[float | None],
+    task_durations: list[float | None],
+    k: int,
+    max_passes: int,
+    fast_kill_sec: float | None,
+    label: str,
+    job_dir: Path,
+) -> str:
+    if _is_fast_kill(round_num, task_runs, task_durations, fast_kill_sec):
+        return (
+            f"too easy: {label} passed 2 of 2 runs under {fast_kill_sec:g}s "
+            f"(fast-kill; solver job: {job_dir})"
+        )
+    passes = _solver_passes(task_runs)
+    if passes > max_passes:
+        return (
+            f"too easy: {label} passed {passes} of {round_num} runs "
+            f"(max {max_passes} of {k}; solver job: {job_dir})"
+        )
+    return ""
+
+
+def _prune_early_stops(
+    active: list[Path],
+    round_num: int,
+    runs: dict[Path, list[float | None]],
+    durations: dict[Path, list[float | None]],
+    k: int,
+    max_passes: int,
+    fast_kill_sec: float | None,
+    label: str,
+    job_dir: Path,
+    scores: dict[Path, dict[str, Any]],
+    reasons: dict[Path, list[str]],
+) -> list[Path]:
+    still_active: list[Path] = []
+    for task in active:
+        why = _early_stop_reason(
+            round_num,
+            runs[task],
+            durations[task],
+            k,
+            max_passes,
+            fast_kill_sec,
+            label,
+            job_dir,
+        )
+        if why:
+            scores[task]["solver_passes"] = _solver_passes(runs[task])
+            reasons[task].append(why)
+        else:
+            still_active.append(task)
+    return still_active
+
+
+def _final_solver_reason(
     task_runs: list[float | None],
     error: str | None,
     k: int,
-    label: str,
+    max_passes: int,
     job_dir: Path,
-) -> tuple[int, str]:
-    passes = _solver_passes(task_runs)
-    if passes >= k:
-        return (
-            passes,
-            f"too easy: {label} passed {passes} of {k} runs (solver job: {job_dir})",
-        )
-    if any(r is not None and r < 1 for r in task_runs):
-        return passes, ""
-    if error is not None:
-        return passes, f"solver raised: {error} (solver job: {job_dir})"
+) -> str:
     graded = sum(1 for r in task_runs if r is not None)
-    return passes, f"solver graded only {graded} of {k} runs (solver job: {job_dir})"
+    failures = sum(1 for r in task_runs if r is not None and r < 1)
+    need_failures = k - max_passes
+    if (graded >= k) if need_failures == 0 else (failures >= need_failures):
+        return ""
+    if error is not None:
+        return f"solver raised: {error} (solver job: {job_dir})"
+    return f"solver graded only {graded} of {k} runs (solver job: {job_dir})"
+
+
+def _finalize_solver_scores(
+    active: list[Path],
+    runs: dict[Path, list[float | None]],
+    errors: dict[Path, str],
+    k: int,
+    max_passes: int,
+    job_dir: Path,
+    scores: dict[Path, dict[str, Any]],
+    reasons: dict[Path, list[str]],
+) -> None:
+    for task in active:
+        scores[task]["solver_passes"] = _solver_passes(runs[task])
+        why = _final_solver_reason(runs[task], errors.get(task), k, max_passes, job_dir)
+        if why:
+            reasons[task].append(why)
 
 
 async def _filter_by_solver(
@@ -1102,30 +1210,63 @@ async def _filter_by_solver(
     concurrent: int | None,
     scores: dict[Path, dict[str, Any]],
     reasons: dict[Path, list[str]],
+    max_pass_rate: float = MAX_PASS_RATE,
+    fast_kill_sec: float | None = FAST_KILL_SEC,
 ) -> dict[str, Any]:
-    """Run the solver k times on each task that passed the controls; drop any it
-    passes every time. Return what generation.json records about the run."""
-    survivors = [t for t in tasks if not reasons[t]]
-    if not survivors:
+    """Run the solver sequentially up to k times on each survivor, early-stopping any
+    task that triggers fast-kill (2/2 clean passes under fast_kill_sec) or exceeds
+    floor(k * max_pass_rate) passes. Return what generation.json records."""
+    active = [t for t in tasks if not reasons[t]]
+    if not active:
         return {}
-    job, result = await _run(
-        survivors, [solver], environment, jobs_dir, quiet, concurrent, k
-    )
-    _require_graded(result.trial_results, job.job_dir)
-    runs, errors = _solver_task_runs(result.trial_results)
+    runs: dict[Path, list[float | None]] = {t: [] for t in active}
+    durations: dict[Path, list[float | None]] = {t: [] for t in active}
+    errors: dict[Path, str] = {}
+    job_dirs: list[Path] = []
+    max_passes = _max_solver_passes(k, max_pass_rate)
     agent_id = solver.name or solver.import_path or ""
     label = f"{agent_id} {solver.model_name or ''}".strip()
-    for task in survivors:
-        key = (task.resolve(), solver.name or "")
-        passes, why = _solver_drop_reason(
-            runs.get(key, []), errors.get(key), k, label, job.job_dir
+    round_num = 0
+    while active and round_num < k:
+        round_num += 1
+        job, result = await _run(
+            active, [solver], environment, jobs_dir, quiet, concurrent, 1
         )
-        scores[task]["solver_passes"] = passes
-        if why:
-            reasons[task].append(why)
+        job_dirs.append(job.job_dir)
+        if round_num == 1:
+            _require_graded(result.trial_results, job.job_dir)
+        _record_solver_round(
+            result.trial_results,
+            {t.resolve(): t for t in active},
+            runs,
+            durations,
+            errors,
+        )
+        active = _prune_early_stops(
+            active,
+            round_num,
+            runs,
+            durations,
+            k,
+            max_passes,
+            fast_kill_sec,
+            label,
+            job.job_dir,
+            scores,
+            reasons,
+        )
+    _finalize_solver_scores(
+        active, runs, errors, k, max_passes, job_dirs[-1], scores, reasons
+    )
     return {
-        "solver": {"agent": agent_id or None, "model": solver.model_name, "k": k},
-        "solver_job": str(job.job_dir),
+        "solver": {
+            "agent": agent_id or None,
+            "model": solver.model_name,
+            "k": k,
+            "max_pass_rate": max_pass_rate,
+        },
+        "solver_job": str(job_dirs[-1]),
+        "solver_jobs": [str(d) for d in job_dirs],
     }
 
 
@@ -1277,6 +1418,24 @@ async def _run_controls(
     return str(job.job_dir)
 
 
+def _validate_gate_args(
+    tasks: list[Path],
+    attempts: int,
+    solver_k: int,
+    max_pass_rate: float,
+    fast_kill_sec: float | None,
+) -> None:
+    names = [t.resolve().name for t in tasks]
+    if any(not name for name in names) or len(set(names)) != len(tasks):
+        raise ValueError("task names must be unique within one gate run")
+    if min(attempts, solver_k) < 1:
+        raise ValueError("attempts and solver_k must be at least 1")
+    if not 0.0 <= max_pass_rate <= 1.0:
+        raise ValueError("max_pass_rate must be between 0 and 1")
+    if fast_kill_sec is not None and fast_kill_sec < 0:
+        raise ValueError("fast_kill_sec must be non-negative")
+
+
 async def gate(
     tasks: list[Path],
     env_type: Any,
@@ -1289,6 +1448,8 @@ async def gate(
     solver_k: int = SOLVER_K,
     stress: int = 0,
     pack: Path | None = None,
+    max_pass_rate: float = MAX_PASS_RATE,
+    fast_kill_sec: float | None = FAST_KILL_SEC,
 ) -> dict[Path, dict[str, Any]]:
     """Keep each task only if any pack library it vendors under tests/ is unchanged (given
     a pack directory; see tools/<name>.sha256); in every one of `attempts` runs, oracle
@@ -1297,14 +1458,12 @@ async def gate(
     (cheat.sh) scores 0; no mutant (solution/mutants/*.sh, when present) scores above 0
     and at least MIN_MUTANTS run to the end; the alternate solution
     (solution/alternate.sh, when present) scores 1; and the reference solution scores 1
-    on `stress` further runs. Then, when a solver is given, drop any task it passes on
-    all solver_k runs. Write generation.json for each kept task.
+    on `stress` further runs. Then, when a solver is given, run it sequentially up to
+    `solver_k` times, early-stopping and dropping any task that passes 2/2 cleanly under
+    `fast_kill_sec` seconds or exceeds `floor(solver_k * max_pass_rate)` passes. Write
+    generation.json for each kept task.
     """
-    names = [t.resolve().name for t in tasks]
-    if any(not name for name in names) or len(set(names)) != len(tasks):
-        raise ValueError("task names must be unique within one gate run")
-    if min(attempts, solver_k) < 1:
-        raise ValueError("attempts and solver_k must be at least 1")
+    _validate_gate_args(tasks, attempts, solver_k, max_pass_rate, fast_kill_sec)
     environment = EnvironmentConfig(type=env_type)
     scores: dict[Path, dict[str, Any]] = {t: {} for t in tasks}
     reasons: dict[Path, list[str]] = {t: _precheck_reasons(t, pack) for t in tasks}
@@ -1324,6 +1483,8 @@ async def gate(
             concurrent,
             scores,
             reasons,
+            max_pass_rate=max_pass_rate,
+            fast_kill_sec=fast_kill_sec,
         )
     full_record = {
         **(record or {}),
