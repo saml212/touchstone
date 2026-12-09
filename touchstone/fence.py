@@ -106,7 +106,7 @@ def _check_workspace(task: Path, artifacts: list[Any]) -> None:
 
 
 def _check_expert_time(task: Path, cfg: dict[str, Any]) -> None:
-    """A buyer sizes a task by the expert hours it stands for; the teacher must say."""
+    """Require a positive expert-hours estimate in task.toml [metadata]."""
     hours = (cfg.get("metadata") or {}).get("expert_time_estimate_hours")
     if isinstance(hours, bool) or not isinstance(hours, (int, float)) or hours <= 0:
         raise ValueError(
