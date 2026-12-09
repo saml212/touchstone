@@ -24,11 +24,23 @@ technical depth. Anchor every task in one of four hard-work shapes:
 Every required fact and threshold must be discoverable through the system or stated in
 instruction.md.
 
-Design for experiment and investigation. A capable agent reads a whole file in seconds and
-recognizes standard patterns right away. Plant faults that show only when the student
-runs experiments, measures behavior across regimes (load, geometry, parallelism, timing,
-reloads), correlates evidence across artifacts, or balances coupled constraints. Every
-fault must show in something the student can run.
+Defeat static one-shotting and self-test hill-climbing. Fairness requires stating
+interfaces, input families, parameter bounds, and pass/fail thresholds in instruction.md.
+Because a frontier agent reads small codebases in minutes and turns any stated contract
+into a fast local self-test, never rely on planted local bugs or a fast contract-replay
+loop for difficulty. Apply the two-shortcut test before building: (1) Could an agent read
+the workspace, map instruction.md clauses to textbook fixes, and pass on the first build?
+(2) If the agent builds a local harness from instruction.md, does each failure isolate one
+bug fixable in a short diff-fix-rebuild cycle? If either answer is yes, redesign the job
+rather than adding more planted faults. Anchor difficulty in at least one fair mechanism
+surviving an exact local self-check: (a) an inadequate working baseline whose method or
+architecture cannot meet a declared regime however carefully debugged, forcing real
+algorithm or component replacement; (b) a tight, tamper-proof deterministic work or
+resource budget (steps, actions, queries, bytes) that naive correct code misses widely;
+(c) genuinely costly real checks or live stateful SLO/failover constraints that punish
+trial-and-error (never artificial sleeps); or (d) opaque/noisy artifacts requiring
+interpretation before any check exists. Write instruction.md as outcome invariants, input
+families, bounds, and thresholds, never as an itemized checklist mirroring planted faults.
 
 Zero-leak rule. Keep root causes, fault locations, fix steps, and planted helper services
 out of every student-visible surface: instruction.md, README.md, NOTES.md, runbooks/*,
