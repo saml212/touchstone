@@ -49,6 +49,61 @@ def test_no_compose_means_one_service(tmp_path):
     assert ht.static_features(root)["n_services"] == 1
 
 
+def test_counts_pgops_and_scicomp_pack_check_calls(tmp_path):
+    pg = _fixture_task(tmp_path / "pg")
+    (pg / "tests" / "test_a.py").unlink()
+    # Vendored library code must not inflate the task's assert or test counts.
+    (pg / "tests" / "pgops_grade.py").write_text(
+        "class Finding(str):\n    pass\n\ndef diff_data():\n    return [Finding('x')]\n"
+    )
+    (pg / "tests" / "grade.py").write_text(
+        "import pgops_grade as g\n"
+        "def bad(msg):\n"
+        "    return msg\n"
+        "# g.diff_data() in a comment should not count\n"
+        "diffs = []\n"
+        "diffs += g.diff_slo(shop)\n"
+        "diffs += g.diff_shop(shop)\n"
+        "diffs += g.diff_data(model, pri)\n"
+        "diffs += g.diff_cross(pri, rep)\n"
+        "diffs += g.diff_published(model, shop, pri)\n"
+        "diffs += g.diff_catalog(base, pri)\n"
+        "diffs.append(g.Finding('missing row', 'data'))\n"
+        "bad('stale marker')\n"
+        "f.close()\n"
+        "os.close(fd)\n"
+    )
+    assert ht.static_features(pg)["n_asserts"] == 8
+
+    sci = _fixture_task(tmp_path / "sci")
+    (sci / "tests" / "test_a.py").unlink()
+    (sci / "tests" / "scigrade.py").write_text(
+        "def close(a, b):\n    return a == b\n"
+    )
+    (sci / "tests" / "scicomp_grade.py").write_text(
+        "def check_run(m, ref):\n    return []\n"
+    )
+    (sci / "tests" / "grade_sim.py").write_text(
+        "import scigrade as sg\n"
+        "import scicomp_grade as scg\n"
+        "rep = sg.Report()\n"
+        "rep.close('energy', got, want, rtol=1e-6)\n"
+        "rep.at_most('drift', drift, 0.2)\n"
+        "rep.at_least('order', order, 1.8)\n"
+        "rep.true('built', ok)\n"
+        "errs = scg.grade(deck, ref)\n"
+        "errs += scg.check_run(m, ref)\n"
+        "errs += scg.check_rank_invariance(by_np, ref)\n"
+        "errs += scg.check_extras(deck, ref, 1)\n"
+        "errs += scg.check_trace(deck, ref)\n"
+        "errs += scg.virial_check(deck)\n"
+        "fh.close()\n"
+    )
+    f_sci = ht.static_features(sci)
+    assert f_sci["n_asserts"] == 10
+    assert f_sci["n_test_funcs"] == 0
+
+
 def _trial(job, name, task, reward, secs, exc=None):
     d = job / name
     d.mkdir(parents=True)
