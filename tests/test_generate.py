@@ -2257,3 +2257,119 @@ class TestPackLibrary:
         task = _task(tmp_path, "t")
         verdicts = await self._gate(tmp_path, task, pack=self._pack(tmp_path))
         assert verdicts[task]["kept"]
+
+
+class TestGatePrecheck:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_exit_file", [True, False])
+    async def test_wrong_nonzero_exit_under_harbor_028_fails_fast_before_solver(
+        self, tmp_path, with_exit_file
+    ):
+        task = _task(tmp_path, "t", **{"solution/wrong.sh": "curl -f bad\n"}, **_battery())
+        trial_dir = tmp_path / "jobs" / "w" / "t__oracle"
+        if with_exit_file:
+            (trial_dir / "agent").mkdir(parents=True)
+            (trial_dir / "agent" / "exit-code.txt").write_text("17\n")
+        seen = []
+
+        async def create(config):
+            seen.append(config)
+            path = config.tasks[0].path
+            if path == task:
+                trials = [_trial(path, "oracle", 1.0), _trial(path, "nop", 0.0)]
+            else:
+                bad = _trial(path, "oracle", None, trial_dir=trial_dir)
+                bad.exception_info = NS(
+                    exception_type="NonZeroAgentExitCodeError",
+                    exception_message="Oracle solution exited with code 17",
+                )
+                trials = [bad]
+            return NS(
+                job_dir=tmp_path / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials * config.n_samples)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate(
+                [task], "docker", tmp_path / "jobs", True, solver=g.SOLVER, stress=5
+            )
+        assert not verdicts[task]["kept"]
+        assert verdicts[task]["reason"].startswith(
+            "wrong attempt exited 17 (wrong.sh must run to the end and exit 0)"
+        )
+        # Only controls and wrong.sh ran; cheat, mutants, alternate, stress and solver were skipped.
+        assert len(seen) == 2
+        assert all(a.name != g.SOLVER.name for c in seen for a in c.agents)
+        assert not task.exists()
+
+    @pytest.mark.asyncio
+    async def test_oracle_nonzero_exit_fails_fast_before_wrong_and_solver(self, tmp_path):
+        task = _task(tmp_path, "t", **{"solution/wrong.sh": "true\n"})
+        seen = []
+
+        async def create(config):
+            seen.append(config)
+            bad = _trial(task, "oracle", None)
+            bad.exception_info = NS(
+                exception_type="NonZeroAgentExitCodeError",
+                exception_message="Oracle solution exited with code 2",
+            )
+            trials = [bad, _trial(task, "nop", 0.0)] * config.n_samples
+            return NS(
+                job_dir=tmp_path / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate(
+                [task], "docker", tmp_path / "jobs", True, solver=g.SOLVER
+            )
+        assert not verdicts[task]["kept"]
+        assert verdicts[task]["reason"] == (
+            "oracle exited 2 (solve.sh must run to the end and exit 0)"
+        )
+        assert len(seen) == 1
+        assert not task.exists()
+
+    @pytest.mark.asyncio
+    async def test_static_precheck_fails_fast_with_zero_harbor_jobs(self, tmp_path):
+        missing = _task(tmp_path, "missing")
+        (missing / "solution" / "solve.sh").unlink()
+        empty_solve = _task(tmp_path, "empty-solve", **{"solution/solve.sh": "# only comment\n"})
+        empty_wrong = _task(tmp_path, "empty-wrong", **{"solution/wrong.sh": "  \n# blank\n"})
+        pack = TestPackLibrary()._pack(tmp_path)
+        bad_pack = _task(
+            tmp_path, "bad-pack", **{"tests/pgops_grade.py": TestPackLibrary.LIB + "# edit\n"}
+        )
+        create = AsyncMock()
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate(
+                [missing, empty_solve, empty_wrong, bad_pack],
+                "docker",
+                tmp_path / "jobs",
+                True,
+                solver=g.SOLVER,
+                pack=pack,
+            )
+        create.assert_not_called()
+        assert verdicts[missing]["reason"] == "solution/solve.sh is missing"
+        assert verdicts[empty_solve]["reason"] == "solution/solve.sh is empty"
+        assert verdicts[empty_wrong]["reason"] == "solution/wrong.sh is empty"
+        assert (
+            "tests/pgops_grade.py differs from the pack's library"
+            in verdicts[bad_pack]["reason"]
+        )
+        assert all(v["job"] is None for v in verdicts.values())
+
+    def test_report_omits_job_when_none(self, tmp_path):
+        task = _task(tmp_path, "t")
+        fake = AsyncMock(
+            return_value={
+                task: {"kept": False, "reason": "solution/wrong.sh is empty", "job": None}
+            }
+        )
+        with patch("touchstone.generate.generator.gate", fake):
+            result = CliRunner().invoke(app, ["gate", str(task), "--no-solver"])
+        assert result.exit_code == 1
+        assert "Dropped: t: solution/wrong.sh is empty" in result.output
+        assert "(job:" not in result.output

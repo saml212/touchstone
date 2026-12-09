@@ -26,9 +26,8 @@ def _report(verdicts: dict[Path, dict[str, Any]]) -> None:
         if v["kept"]:
             console.print(f"[blue]Kept:[/blue] {task}")
         else:
-            console.print(
-                f"[red]Dropped:[/red] {task.name}: {v['reason']} (job: {v['job']})"
-            )
+            job = f" (job: {v['job']})" if v.get("job") else ""
+            console.print(f"[red]Dropped:[/red] {task.name}: {v['reason']}{job}")
     if not any(v["kept"] for v in verdicts.values()):
         raise SystemExit(1)
 

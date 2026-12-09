@@ -155,6 +155,9 @@ def _trial_errors(result: Any) -> dict[tuple[Path, str], str]:
     }
 
 
+_EXIT_CODE_RE = re.compile(r"\bcode\s+(-?\d+)\b")
+
+
 def _read_exit_code(path: Path) -> int | str | None:
     raw = path.read_text(errors="replace").strip()
     try:
@@ -164,13 +167,29 @@ def _read_exit_code(path: Path) -> int | str | None:
     return code or None
 
 
+def _exception_exit_code(info: Any) -> int | str | None:
+    if (
+        info is None
+        or getattr(info, "exception_type", None) != "NonZeroAgentExitCodeError"
+    ):
+        return None
+    m = _EXIT_CODE_RE.search(getattr(info, "exception_message", "") or "")
+    return int(m.group(1)) if m else "non-zero"
+
+
+def _trial_exit_code(trial: Any) -> int | str | None:
+    path = Path(unquote(urlparse(trial.trial_uri).path)) / "agent" / "exit-code.txt"
+    if path.is_file():
+        return _read_exit_code(path)
+    return _exception_exit_code(trial.exception_info)
+
+
 def _exit_codes(result: Any) -> dict[tuple[Path, str], list[int | str]]:
     """Non-zero exit codes of each trial's agent; Harbor's oracle writes
-    agent/exit-code.txt in the trial directory when solve.sh exits non-zero."""
+    agent/exit-code.txt and raises NonZeroAgentExitCodeError when solve.sh exits non-zero."""
     codes: dict[tuple[Path, str], list[int | str]] = {}
     for trial in result.trial_results:
-        path = Path(unquote(urlparse(trial.trial_uri).path)) / "agent" / "exit-code.txt"
-        if path.is_file() and (code := _read_exit_code(path)) is not None:
+        if (code := _trial_exit_code(trial)) is not None:
             codes.setdefault(_trial_key(trial), []).append(code)
     return codes
 
@@ -661,7 +680,11 @@ def fence(task: Path, internals: list[str], service: bool = False) -> None:
         toml_path.write_text(text)
 
 
-def _control_reason(agent: str, why: str, error: str | None) -> str:
+def _control_reason(
+    agent: str, why: str, error: str | None, exits: list[int | str] | None = None
+) -> str:
+    if exits:
+        return f"{agent} exited {exits[0]} (solve.sh must run to the end and exit 0)"
     if error is not None:
         return f"{agent} raised: {error}"
     if not why:
@@ -675,15 +698,19 @@ def _gate_reasons(
     runs: dict[tuple[Path, str], list[float | None]],
     errors: dict[tuple[Path, str], str],
     attempts: int,
+    exit_codes: dict[tuple[Path, str], list[int | str]] | None = None,
 ) -> tuple[dict[Path, dict[str, Any]], dict[Path, list[str]]]:
     scores: dict[Path, dict[str, Any]] = {}
     reasons: dict[Path, list[str]] = {}
+    exits = exit_codes or {}
     for t in tasks:
         path = t.resolve()
         scores[t], reasons[t] = {}, []
         for a, want in (("oracle", 1), ("nop", 0)):
             scores[t][a], why = _verdict(runs.get((path, a), []), want, attempts)
-            reason = _control_reason(a, why, errors.get((path, a)))
+            reason = _control_reason(
+                a, why, errors.get((path, a)), exits.get((path, a))
+            )
             if reason:
                 reasons[t].append(reason)
     return scores, reasons
@@ -702,6 +729,20 @@ def _vendored_reasons(task: Path, pack: Path) -> list[str]:
         copy = task / "tests" / name
         if copy.is_file() and hashlib.sha256(copy.read_bytes()).hexdigest() != digest:
             reasons.append(f"tests/{name} differs from the pack's library")
+    return reasons
+
+
+def _precheck_reasons(task: Path, pack: Path | None) -> list[str]:
+    """Cheap local checks run before any Harbor container starts."""
+    reasons = _vendored_reasons(task, pack) if pack else []
+    solve = task / "solution/solve.sh"
+    if not solve.is_file():
+        reasons.append("solution/solve.sh is missing")
+    elif not _code_lines(solve):
+        reasons.append("solution/solve.sh is empty")
+    wrong = task / "solution/wrong.sh"
+    if wrong.is_file() and not _code_lines(wrong):
+        reasons.append("solution/wrong.sh is empty")
     return reasons
 
 
@@ -895,10 +936,10 @@ def _alternate_reason(
     score, why = _verdict(runs.get(key, []), 1, attempts)
     if same_script(task / ALTERNATE, task / "solution/solve.sh"):
         return score, "alternate.sh is solve.sh reformatted, not a different approach"
-    if key in errors:
-        return score, f"alternate solution raised: {errors[key]}"
     if exit_codes.get(key):
         return score, f"alternate solution exited {exit_codes[key][0]}"
+    if key in errors:
+        return score, f"alternate solution raised: {errors[key]}"
     reason = f"the test rejects a correct solution: alternate.sh {why}" if why else ""
     return score, reason
 
@@ -969,12 +1010,12 @@ def _wrong_reason(
     runs, errors, exit_codes = seen
     score, why = _verdict(runs.get(key, []), 0, attempts)
     exits = exit_codes.get(key)
-    if key in errors:
-        return score, f"wrong attempt raised: {errors[key]}"
     if exits:
         return score, (
             f"wrong attempt exited {exits[0]} (wrong.sh must run to the end and exit 0)"
         )
+    if key in errors:
+        return score, f"wrong attempt raised: {errors[key]}"
     return score, f"wrong attempt {why}" if why else ""
 
 
@@ -1193,6 +1234,50 @@ async def _run_probes(
             await probe(probed, *shared, *extra)
 
 
+async def _run_controls(
+    ready: list[Path],
+    environment: EnvironmentConfig,
+    jobs_dir: Path | None,
+    quiet: bool,
+    concurrent: int | None,
+    attempts: int,
+    stress: int,
+    scores: dict[Path, dict[str, Any]],
+    reasons: dict[Path, list[str]],
+) -> str | None:
+    """Run controls (oracle, nop) and model-free probes (wrong.sh, cheat, mutants,
+    alternate, stress) on tasks that passed static pre-checks."""
+    if not ready:
+        return None
+    agents = [AgentConfig(name=name) for name in ("oracle", "nop")]
+    job, result = await _run(
+        ready, agents, environment, jobs_dir, quiet, concurrent, attempts
+    )
+    ctrl_scores, ctrl_reasons = _gate_reasons(
+        ready,
+        _reward_runs(result),
+        _trial_errors(result),
+        attempts,
+        _exit_codes(result),
+    )
+    scores.update(ctrl_scores)
+    for t, why in ctrl_reasons.items():
+        reasons[t] += why
+    await _run_probes(
+        ready,
+        agents[0],
+        environment,
+        jobs_dir,
+        quiet,
+        concurrent,
+        scores,
+        reasons,
+        attempts,
+        stress,
+    )
+    return str(job.job_dir)
+
+
 async def gate(
     tasks: list[Path],
     env_type: Any,
@@ -1208,7 +1293,7 @@ async def gate(
 ) -> dict[Path, dict[str, Any]]:
     """Keep each task only if any pack library it vendors under tests/ is unchanged (given
     a pack directory; see tools/<name>.sha256); in every one of `attempts` runs, oracle
-    scores 1, nop scores 0 and nothing raises; the task's wrong attempt
+    exits 0, scores 1, nop scores 0 and nothing raises; the task's wrong attempt
     (solution/wrong.sh, when present) exits 0 and scores 0; the generic cheat attempt
     (cheat.sh) scores 0; no mutant (solution/mutants/*.sh, when present) scores above 0
     and at least MIN_MUTANTS run to the end; the alternate solution
@@ -1222,26 +1307,11 @@ async def gate(
     if min(attempts, solver_k) < 1:
         raise ValueError("attempts and solver_k must be at least 1")
     environment = EnvironmentConfig(type=env_type)
-    agents = [AgentConfig(name=name) for name in ("oracle", "nop")]
-    job, result = await _run(
-        tasks, agents, environment, jobs_dir, quiet, concurrent, attempts
-    )
-    scores, reasons = _gate_reasons(
-        tasks, _reward_runs(result), _trial_errors(result), attempts
-    )
-    for t in tasks if pack else []:
-        reasons[t] += _vendored_reasons(t, pack)
-    await _run_probes(
-        tasks,
-        agents[0],
-        environment,
-        jobs_dir,
-        quiet,
-        concurrent,
-        scores,
-        reasons,
-        attempts,
-        stress,
+    scores: dict[Path, dict[str, Any]] = {t: {} for t in tasks}
+    reasons: dict[Path, list[str]] = {t: _precheck_reasons(t, pack) for t in tasks}
+    ready = [t for t in tasks if not reasons[t]]
+    gate_job = await _run_controls(
+        ready, environment, jobs_dir, quiet, concurrent, attempts, stress, scores, reasons
     )
     solved = {}
     if solver:
@@ -1258,7 +1328,7 @@ async def gate(
         )
     full_record = {
         **(record or {}),
-        "gate_job": str(job.job_dir),
+        "gate_job": gate_job,
         "attempts": attempts,
         **solved,
     }
