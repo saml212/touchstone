@@ -12,6 +12,7 @@ from touchstone.ledger.models import (
     ClaimResult,
     LedgerRecord,
     LedgerStore,
+    RecordStatus,
 )
 
 
@@ -127,3 +128,35 @@ class LeaseHeartbeat:
         tb: TracebackType | None,
     ) -> None:
         self.stop()
+
+
+def commit_claim(
+    store: LedgerStore,
+    heartbeat: LeaseHeartbeat,
+    *,
+    status: RecordStatus,
+    payload: dict[str, Any],
+) -> bool:
+    """Stop ``heartbeat`` and CAS-commit a terminal record if the lease is still held."""
+    heartbeat.stop()
+    if heartbeat.lost:
+        return False
+    terminal = replace(
+        heartbeat.record,
+        status=status,
+        lease_until=None,
+        payload=dict(payload),
+        updated_at="",
+    )
+    return store.put(terminal, expected_etag=heartbeat.etag)
+
+
+def release_claim(store: LedgerStore, heartbeat: LeaseHeartbeat) -> None:
+    """Stop ``heartbeat`` and best-effort CAS-release the lease after an error."""
+    heartbeat.stop()
+    if heartbeat.lost:
+        return
+    try:
+        store.release(heartbeat.record, expected_etag=heartbeat.etag)
+    except Exception:
+        pass

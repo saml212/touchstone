@@ -75,19 +75,24 @@ The output directory is a Harbor dataset:
   `survey.md` and `author.md` prompt overlays, and `tools/` grading libraries with
   `.sha256` pins (see [`examples/pack-minimal/`](examples/pack-minimal/)). Pass `--pack DIR`
   to `survey`, `generate`, or `gate`. See [docs/packs.md](docs/packs.md).
-- **Solver and agents.** Point `--solver-agent` and `--solver-model` at the model your
-  benchmark should stay ahead of. Any agent flag accepts a Harbor agent name, a Touchstone
-  alias (`agy-host`), or `package.module:Class`.
+- **Solver and agents.** Point `--solver-agent` and `--solver-model` (or
+  `TOUCHSTONE_SOLVER_AGENT` / `TOUCHSTONE_SOLVER_MODEL`, or `[gate]` in `touchstone.toml`)
+  at the model your benchmark should stay ahead of. Any agent flag accepts a Harbor agent
+  name, a Touchstone alias (`agy-host`), or `package.module:Class`.
 - **Thresholds.** Every default lives in [`touchstone/policy.py`](touchstone/policy.py)
   with its reason. Override on the command line with `--attempts`, `--stress`,
   `--solver-k`, `--min-mutants`, and `--max-words`; non-default values are recorded in
   `generation.json`.
-- **Where jobs run.** Set `[backend]` in `touchstone.toml`, `TOUCHSTONE_BACKEND`, or
-  `--backend` to run on `local` Docker, a remote Docker host over `ssh`, or a Harbor cloud
-  environment (`ec2`, `modal`, `daytona`, `gke`, `e2b`). A content-hash ledger (`[ledger]`
-  in `touchstone.toml` or `--ledger`, sqlite locally or S3 across workers; `--no-ledger`
-  turns it off) skips finished work. `touchstone.toml` configures execution only, never
-  keep rules. See [docs/backends.md](docs/backends.md).
+- **Where jobs run and caching.** Set `[backend]` in `touchstone.toml`,
+  `TOUCHSTONE_BACKEND`, or `--backend` on `survey`, `generate`, and `gate` (`--env-type`
+  stays as an alias) to run on `local` Docker, a remote Docker host over `ssh`, or a
+  Harbor cloud environment (`ec2`, `modal`, `daytona`, `gke`, `e2b`); preflight runs once
+  per command (never in `inspect`). A content-hash ledger (`[ledger]` in `touchstone.toml`,
+  `TOUCHSTONE_LEDGER`, or `--ledger` on `generate` and `gate`; defaults to
+  `sqlite:///.touchstone/ledger.db`, or S3 across workers; `--no-ledger` turns it off)
+  commits per task and prints `(ledger hit)` on reruns without re-running Harbor.
+  `touchstone.toml` configures `[backend]`, `[ledger]`, and `[gate]` solver defaults
+  only — never keep rules or numeric thresholds. See [docs/backends.md](docs/backends.md).
 
 ## Develop
 

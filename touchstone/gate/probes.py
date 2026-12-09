@@ -25,6 +25,7 @@ from ..harness import (
     _verdict,
 )
 from ..policy import MIN_MUTANTS, SAME_SCRIPT
+from .infra import require_no_infra_error
 from .record import Scorecard
 
 CHEAT = Path(__file__).parent / "cheat.sh"
@@ -43,9 +44,12 @@ async def _run_twins(
         for name, (task, script) in solves.items():
             shutil.copytree(task, twins[name])
             shutil.copy2(script, twins[name] / "solution/solve.sh")
-        job, result = await harness.run(list(twins.values()), [ORACLE], attempts)
+        job_dir, result = await harness.run(list(twins.values()), [ORACLE], attempts)
+        require_no_infra_error(
+            result.trial_results, prefix.rstrip("-"), job_dir, allow_empty=True
+        )
         runs = Runs.of(result)
-    return twins, runs, job.job_dir
+    return twins, runs, job_dir
 
 
 def _wrong_reason(task: Path, key: Key, runs: Runs, attempts: int) -> tuple[Any, str]:
@@ -181,7 +185,8 @@ async def _probe_mutants(
 async def _stress(probed: list[Path], harness: Harness, card: Scorecard, runs: int) -> None:
     """Run the reference solution `runs` more times; every run must score 1 and raise
     nothing, or the verdict depends on luck."""
-    job, result = await harness.run(probed, [ORACLE], runs)
+    job_dir, result = await harness.run(probed, [ORACLE], runs)
+    require_no_infra_error(result.trial_results, "stress", job_dir, allow_empty=False)
     rewards, errors = _reward_runs(result), _trial_errors(result)
     for task in probed:
         key = (task.resolve(), "oracle")
@@ -191,5 +196,5 @@ async def _stress(probed: list[Path], harness: Harness, card: Scorecard, runs: i
             detail = f": {errors[key]}" if key in errors else ""
             card.reasons[task] = [
                 f"flaky: the reference solution scored 1 in {passed} of {runs} stress "
-                f"runs{detail} (stress job: {job.job_dir})"
+                f"runs{detail} (stress job: {job_dir})"
             ]

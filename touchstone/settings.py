@@ -1,11 +1,11 @@
-"""Runtime location settings for Touchstone backends and task ledger.
+"""Runtime location and solver-default settings for Touchstone.
 
 Reads ``touchstone.toml`` from the current directory (or ``TOUCHSTONE_CONFIG``)
-with only two sections: ``[backend]`` and ``[ledger]``. Keep rules and
-thresholds never come from this file.
+with three sections: ``[backend]``, ``[ledger]``, and ``[gate]`` (``solver_agent``
+and ``solver_model`` only). Keep rules and numeric thresholds never come from
+this file.
 
-Precedence: explicit argument > ``TOUCHSTONE_BACKEND`` / ``TOUCHSTONE_LEDGER``
-> ``touchstone.toml`` > defaults.
+Precedence: explicit argument > ``TOUCHSTONE_*`` env > ``touchstone.toml`` > defaults.
 """
 
 from __future__ import annotations
@@ -17,11 +17,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import policy
+
 DEFAULT_BACKEND = "local"
 DEFAULT_LEDGER = "sqlite:///.touchstone/ledger.db"
 CONFIG_FILENAME = "touchstone.toml"
-ALLOWED_SECTIONS = frozenset({"backend", "ledger"})
+ALLOWED_SECTIONS = frozenset({"backend", "ledger", "gate"})
 ALLOWED_LEDGER_KEYS = frozenset({"url", "aws_region", "aws_profile", "endpoint_url"})
+ALLOWED_GATE_KEYS = frozenset({"solver_agent", "solver_model"})
 
 
 @dataclass(frozen=True)
@@ -35,12 +38,21 @@ class LedgerSettings:
 
 
 @dataclass(frozen=True)
+class GateSettings:
+    """Resolved ``[gate]`` solver defaults (never numeric thresholds)."""
+
+    solver_agent: str = policy.SOLVER.name or ""
+    solver_model: str | None = policy.SOLVER.model_name
+
+
+@dataclass(frozen=True)
 class Settings:
-    """Resolved backend and ledger settings."""
+    """Resolved backend, ledger, and gate solver settings."""
 
     backend: str = DEFAULT_BACKEND
     backend_options: dict[str, dict[str, Any]] = field(default_factory=dict)
     ledger: LedgerSettings = field(default_factory=LedgerSettings)
+    gate: GateSettings = field(default_factory=GateSettings)
     config_path: Path | None = None
 
     def options_for(self, name: str) -> dict[str, Any]:
@@ -77,8 +89,8 @@ def _read_toml(path: Path | None) -> dict[str, Any]:
         joined = ", ".join(f"[{name}]" for name in unknown)
         raise ValueError(
             f"Unsupported section(s) in {path}: {joined}. "
-            "Only [backend] and [ledger] are allowed; keep rules and thresholds "
-            "are never configured in touchstone.toml."
+            "Only [backend], [ledger], and [gate] (solver defaults only) are allowed; "
+            "keep rules and numeric thresholds are never configured in touchstone.toml."
         )
     return data
 
@@ -108,13 +120,34 @@ def _parse_backend_section(raw: Any, source: str) -> tuple[str | None, dict[str,
     return active, options
 
 
-def _optional_str(raw: Mapping[str, Any], key: str, source: str) -> str | None:
+def _optional_str(
+    raw: Mapping[str, Any], key: str, source: str, *, section: str = "ledger"
+) -> str | None:
     value = raw.get(key)
     if value is None:
         return None
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"[ledger].{key} in {source} must be a non-empty string")
+        raise ValueError(f"[{section}].{key} in {source} must be a non-empty string")
     return value.strip()
+
+
+def _parse_gate_section(raw: Any, source: str) -> tuple[str | None, str | None]:
+    if raw is None:
+        return None, None
+    if not isinstance(raw, dict):
+        raise ValueError(f"[gate] in {source} must be a TOML table")
+    unknown = sorted(set(raw) - ALLOWED_GATE_KEYS)
+    if unknown:
+        joined = ", ".join(unknown)
+        raise ValueError(
+            f"Unsupported key(s) in [gate] ({source}): {joined}. "
+            "Only solver_agent and solver_model are allowed in [gate]; "
+            "numeric thresholds belong in touchstone/policy.py or CLI flags."
+        )
+    return (
+        _optional_str(raw, "solver_agent", source, section="gate"),
+        _optional_str(raw, "solver_model", source, section="gate"),
+    )
 
 
 def _parse_ledger_section(raw: Any, source: str) -> LedgerSettings:
@@ -135,6 +168,13 @@ def _parse_ledger_section(raw: Any, source: str) -> LedgerSettings:
     )
 
 
+def _clean_opt(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
 def _pick_first(*values: str | None, default: str) -> str:
     for value in values:
         if value is not None and value.strip():
@@ -142,10 +182,52 @@ def _pick_first(*values: str | None, default: str) -> str:
     return default
 
 
+def _resolve_solver_model(
+    effective_agent: str,
+    candidates: tuple[tuple[str | None, str | None], ...],
+) -> str | None:
+    for target_agent, model in candidates:
+        if model is not None and (target_agent is None or target_agent == effective_agent):
+            return model
+    return None
+
+
+def _resolve_gate_settings(
+    *,
+    flag_agent: str | None,
+    flag_model: str | None,
+    env_agent: str | None,
+    env_model: str | None,
+    file_agent: str | None,
+    file_model: str | None,
+) -> GateSettings:
+    policy_agent = policy.SOLVER.name or ""
+    policy_model = policy.SOLVER.model_name
+    f_agent, f_model = _clean_opt(flag_agent), _clean_opt(flag_model)
+    e_agent, e_model = _clean_opt(env_agent), _clean_opt(env_model)
+    c_agent, c_model = _clean_opt(file_agent), _clean_opt(file_model)
+
+    effective_agent = _pick_first(f_agent, e_agent, c_agent, default=policy_agent)
+    env_target = e_agent or c_agent or policy_agent
+    file_target = c_agent or policy_agent
+    effective_model = _resolve_solver_model(
+        effective_agent,
+        (
+            (None, f_model),
+            (env_target, e_model),
+            (file_target, c_model),
+            (policy_agent, policy_model),
+        ),
+    )
+    return GateSettings(solver_agent=effective_agent, solver_model=effective_model)
+
+
 def load_settings(
     *,
     backend: str | None = None,
     ledger: str | None = None,
+    solver_agent: str | None = None,
+    solver_model: str | None = None,
     config_path: Path | str | None = None,
     env: Mapping[str, str] | None = None,
     cwd: Path | None = None,
@@ -159,6 +241,7 @@ def load_settings(
 
     file_backend, backend_options = _parse_backend_section(data.get("backend"), source)
     file_ledger = _parse_ledger_section(data.get("ledger"), source)
+    file_solver_agent, file_solver_model = _parse_gate_section(data.get("gate"), source)
 
     active_backend = _pick_first(
         backend,
@@ -172,6 +255,14 @@ def load_settings(
         file_ledger.url,
         default=DEFAULT_LEDGER,
     )
+    gate_settings = _resolve_gate_settings(
+        flag_agent=solver_agent,
+        flag_model=solver_model,
+        env_agent=env_map.get("TOUCHSTONE_SOLVER_AGENT"),
+        env_model=env_map.get("TOUCHSTONE_SOLVER_MODEL"),
+        file_agent=file_solver_agent,
+        file_model=file_solver_model,
+    )
     return Settings(
         backend=active_backend,
         backend_options=backend_options,
@@ -181,5 +272,6 @@ def load_settings(
             aws_profile=file_ledger.aws_profile,
             endpoint_url=file_ledger.endpoint_url,
         ),
+        gate=gate_settings,
         config_path=resolved_path,
     )

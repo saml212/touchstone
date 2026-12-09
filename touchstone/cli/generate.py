@@ -21,6 +21,7 @@ from .. import fence as _fence
 from .. import gate as _gate
 from .. import policy
 from .. import survey as _survey
+from ..backends import Backend
 from ..gate.record import move_failed
 from ..harness import material_hashes
 from ..packs import load_pack, resolve_env
@@ -28,14 +29,17 @@ from . import app
 from .common import (
     AgentOption,
     AttemptsOption,
+    BackendOption,
     ConcurrentOption,
     EnvOption,
     EnvTypeOption,
     FailedDirOption,
     FromOption,
     JobsDirOption,
+    LedgerOption,
     MinMutantsOption,
     ModelOption,
+    NoLedgerOption,
     NoSolver,
     PackOption,
     QuietOption,
@@ -44,8 +48,13 @@ from .common import (
     SolverModel,
     Stress,
     console,
+    effective_env_type,
+    load_cli_settings,
+    open_settings_ledger,
+    prepare_backend,
     resolve_solver,
 )
+from .ledger_generate import run_generate_with_ledger
 
 RULE_LABEL = "Rule (for your test; see when it may appear in instruction.md)"
 REQUEST_LABEL = "Assigned request (all that instruction.md says about the job)"
@@ -72,17 +81,33 @@ Failed task directories are deleted unless --failed-dir DIR is given.
 """
 
 
+def _ledger_note(verdict: dict[str, Any]) -> str:
+    if verdict.get("ledger_hit"):
+        return " (ledger hit)"
+    stages = verdict.get("ledger_hit_stages")
+    if stages:
+        return f" (ledger hit: {', '.join(stages)})"
+    return ""
+
+
 def _format_verdict(task: Path, verdict: dict[str, Any]) -> str:
+    note = _ledger_note(verdict)
     if verdict["kept"]:
-        return f"[blue]Kept:[/blue] {task}"
+        return f"[blue]Kept{note}:[/blue] {task}"
+    if verdict.get("busy"):
+        return f"[yellow]Skipped (busy):[/yellow] {task.name}: {verdict['reason']}"
     moved = f"; moved to {verdict['moved_to']}" if verdict.get("moved_to") else ""
-    return f"[red]Dropped:[/red] {task.name}: {verdict['reason']} (job: {verdict['job']}{moved})"
+    return (
+        f"[red]Dropped{note}:[/red] {task.name}: {verdict['reason']} "
+        f"(job: {verdict['job']}{moved})"
+    )
 
 
 def _report(verdicts: dict[Path, dict[str, Any]]) -> None:
     for task, verdict in verdicts.items():
         console.print(_format_verdict(task, verdict), soft_wrap=True)
-    if not any(v["kept"] for v in verdicts.values()):
+    all_busy = bool(verdicts) and all(v.get("busy") for v in verdicts.values())
+    if not all_busy and not any(v["kept"] for v in verdicts.values()):
         raise SystemExit(1)
 
 
@@ -112,7 +137,7 @@ class GenerateOptions:
     model: str | None = None
     src: Path | None = None
     n: int | None = None
-    env_type: EnvironmentType = EnvironmentType.DOCKER
+    env_type: EnvironmentType | None = None
     jobs_dir: Path | None = None
     quiet: bool = False
     concurrent: int | None = None
@@ -126,6 +151,9 @@ class GenerateOptions:
     failed_dir: Path | None = None
     min_mutants: int = policy.MIN_MUTANTS
     max_words: int = policy.MAX_WORDS
+    backend: str | None = None
+    ledger: str | None = None
+    no_ledger: bool = False
 
 
 def _dispose_fenced_failure(task: Path, failed_dir: Path | None) -> str:
@@ -169,7 +197,10 @@ def _collect_and_fence(
 
 
 async def _load_or_run_survey(
-    resolved_env: Path, opts: GenerateOptions
+    resolved_env: Path,
+    opts: GenerateOptions,
+    eff_env_type: EnvironmentType,
+    active_backend: Backend,
 ) -> tuple[dict[str, Any], Path]:
     if opts.survey_file is not None:
         return _survey.load_survey(opts.survey_file), opts.survey_file
@@ -178,10 +209,11 @@ async def _load_or_run_survey(
         opts.agent,
         opts.model,
         opts.src,
-        opts.env_type,
+        eff_env_type,
         opts.jobs_dir,
         opts.quiet,
         pack=opts.pack,
+        backend=active_backend,
     )
 
 
@@ -191,10 +223,16 @@ def _write_ungated(tasks: list[Path], record: dict[str, Any]) -> None:
         console.print(f"[blue]Written (ungated):[/blue] {task}")
 
 
-async def _run_generate(opts: GenerateOptions) -> None:
-    loaded_pack = load_pack(opts.pack) if opts.pack is not None else None
-    resolved_env = resolve_env(opts.env, loaded_pack)
-    plan, survey_job = await _load_or_run_survey(resolved_env, opts)
+async def _run_generate_direct(
+    opts: GenerateOptions,
+    loaded_pack: Any,
+    resolved_env: Path,
+    eff_env_type: EnvironmentType,
+    active_backend: Backend,
+) -> None:
+    plan, survey_job = await _load_or_run_survey(
+        resolved_env, opts, eff_env_type, active_backend
+    )
     addenda = _build_addenda(plan, opts.n)
     produced, author_job = await _author.author(
         resolved_env,
@@ -202,12 +240,13 @@ async def _run_generate(opts: GenerateOptions) -> None:
         opts.model,
         opts.src,
         addenda,
-        opts.env_type,
+        eff_env_type,
         opts.jobs_dir,
         opts.quiet,
         opts.concurrent,
         pack=opts.pack,
         min_mutants=opts.min_mutants,
+        backend=active_backend,
     )
     if not produced:
         console.print(f"[red]No task written (job: {author_job})[/red]")
@@ -230,7 +269,7 @@ async def _run_generate(opts: GenerateOptions) -> None:
         return
     verdicts = await _gate.gate(
         tasks,
-        opts.env_type,
+        eff_env_type,
         opts.jobs_dir,
         opts.quiet,
         record,
@@ -242,8 +281,33 @@ async def _run_generate(opts: GenerateOptions) -> None:
         pack=opts.pack,
         failed_dir=opts.failed_dir,
         min_mutants=opts.min_mutants,
+        backend=active_backend,
     )
     _report(verdicts)
+
+
+async def _run_generate(opts: GenerateOptions) -> None:
+    loaded_pack = load_pack(opts.pack) if opts.pack is not None else None
+    resolved_env = resolve_env(opts.env, loaded_pack)
+    settings = load_cli_settings(
+        backend=opts.backend,
+        env_type=opts.env_type,
+        ledger=opts.ledger,
+        no_ledger=opts.no_ledger,
+    )
+    active_backend = prepare_backend(opts.backend, opts.env_type, settings=settings)
+    eff_env_type = effective_env_type(active_backend, opts.env_type)
+    ledger = open_settings_ledger(settings)
+    try:
+        if ledger is not None:
+            await run_generate_with_ledger(
+                opts, loaded_pack, resolved_env, eff_env_type, active_backend, ledger
+            )
+            return
+        await _run_generate_direct(opts, loaded_pack, resolved_env, eff_env_type, active_backend)
+    finally:
+        if ledger is not None:
+            ledger.close()
 
 
 @app.command(short_help="Survey an environment, author tasks, fence, and gate them.")
@@ -257,12 +321,13 @@ def generate(
         int | None,
         Option("-n", help="Tasks to author, one per surveyed job (default: every job)."),
     ] = None,
-    env_type: EnvTypeOption = EnvironmentType.DOCKER,
+    backend: BackendOption = None,
+    env_type: EnvTypeOption = None,
     jobs_dir: JobsDirOption = None,
     quiet: QuietOption = False,
     concurrent: ConcurrentOption = None,
     attempts: AttemptsOption = policy.ATTEMPTS,
-    solver_agent: SolverAgent = policy.SOLVER.name or "",
+    solver_agent: SolverAgent = None,
     solver_model: SolverModel = None,
     solver_k: SolverK = policy.SOLVER_K,
     no_solver: NoSolver = False,
@@ -289,31 +354,44 @@ def generate(
             help="Maximum words in instruction.md (non-default recorded).",
         ),
     ] = policy.MAX_WORDS,
+    ledger: LedgerOption = None,
+    no_ledger: NoLedgerOption = False,
 ) -> None:
     """Survey ENV, author one task per job in a privileged copy of it, fence, then gate."""
-    opts = GenerateOptions(
-        env=env,
-        out=out,
-        agent=agent,
-        model=model,
-        src=src,
-        n=n,
-        env_type=env_type,
-        jobs_dir=jobs_dir,
-        quiet=quiet,
-        concurrent=concurrent,
-        attempts=attempts,
-        solver=resolve_solver(no_solver, solver_agent, solver_model),
-        solver_k=solver_k,
-        survey_file=survey_file,
-        stress=stress,
-        pack=pack,
-        no_gate=no_gate,
-        failed_dir=failed_dir,
-        min_mutants=min_mutants,
-        max_words=max_words,
-    )
     try:
+        settings = load_cli_settings(
+            backend=backend,
+            env_type=env_type,
+            ledger=ledger,
+            no_ledger=no_ledger,
+            solver_agent=solver_agent,
+            solver_model=solver_model,
+        )
+        opts = GenerateOptions(
+            env=env,
+            out=out,
+            agent=agent,
+            model=model,
+            src=src,
+            n=n,
+            env_type=env_type,
+            jobs_dir=jobs_dir,
+            quiet=quiet,
+            concurrent=concurrent,
+            attempts=attempts,
+            solver=resolve_solver(no_solver, solver_agent, solver_model, settings=settings),
+            solver_k=solver_k,
+            survey_file=survey_file,
+            stress=stress,
+            pack=pack,
+            no_gate=no_gate,
+            failed_dir=failed_dir,
+            min_mutants=min_mutants,
+            max_words=max_words,
+            backend=backend,
+            ledger=ledger,
+            no_ledger=no_ledger,
+        )
         run_async(_run_generate(opts))
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
         console.print(f"[red]Error: {e}[/red]")
@@ -326,12 +404,13 @@ def generate(
 )
 def gate(
     tasks: Annotated[list[Path], Argument(help="Task directories to check.")],
-    env_type: EnvTypeOption = EnvironmentType.DOCKER,
+    backend: BackendOption = None,
+    env_type: EnvTypeOption = None,
     jobs_dir: JobsDirOption = None,
     quiet: QuietOption = False,
     concurrent: ConcurrentOption = None,
     attempts: AttemptsOption = policy.ATTEMPTS,
-    solver_agent: SolverAgent = policy.SOLVER.name or "",
+    solver_agent: SolverAgent = None,
     solver_model: SolverModel = None,
     solver_k: SolverK = policy.SOLVER_K,
     no_solver: NoSolver = False,
@@ -339,14 +418,27 @@ def gate(
     pack: PackOption = None,
     failed_dir: FailedDirOption = None,
     min_mutants: MinMutantsOption = policy.MIN_MUTANTS,
+    ledger: LedgerOption = None,
+    no_ledger: NoLedgerOption = False,
 ) -> None:
-    solver = resolve_solver(no_solver, solver_agent, solver_model)
     try:
-        _report(
-            run_async(
+        settings = load_cli_settings(
+            backend=backend,
+            env_type=env_type,
+            ledger=ledger,
+            no_ledger=no_ledger,
+            solver_agent=solver_agent,
+            solver_model=solver_model,
+        )
+        solver = resolve_solver(no_solver, solver_agent, solver_model, settings=settings)
+        active_backend = prepare_backend(backend, env_type, settings=settings)
+        eff_env_type = effective_env_type(active_backend, env_type)
+        active_ledger = open_settings_ledger(settings)
+        try:
+            verdicts = run_async(
                 _gate.gate(
                     tasks,
-                    env_type,
+                    eff_env_type,
                     jobs_dir,
                     quiet,
                     concurrent=concurrent,
@@ -357,9 +449,14 @@ def gate(
                     pack=pack,
                     failed_dir=failed_dir,
                     min_mutants=min_mutants,
+                    backend=active_backend,
+                    ledger=active_ledger,
                 )
             )
-        )
+        finally:
+            if active_ledger is not None:
+                active_ledger.close()
+        _report(verdicts)
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
         console.print(f"[red]Error: {e}[/red]")
         raise SystemExit(1) from None

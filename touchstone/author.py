@@ -12,6 +12,7 @@ from typing import Any
 from harbor.models.trial.config import ServiceVolumeConfig
 
 from .agents import agent_config
+from .backends import Backend
 from .harness import Harness, _files, _run_template, _unique_dest, material_hashes
 from .packs import combine_prompt, load_pack
 from .policy import MIN_MUTANTS
@@ -55,12 +56,13 @@ async def author(
     *,
     pack: Path | None = None,
     min_mutants: int = MIN_MUTANTS,
+    backend: Backend | None = None,
 ) -> tuple[list[Path], Path]:
     """Run the author template once per addendum; return the produced task dirs."""
     if min_mutants < 0:
         raise ValueError("min_mutants must be at least 0")
     effective_addenda, extra_mounts = _apply_pack(addenda, pack)
-    harness = Harness(env_type, jobs_dir, quiet, concurrent)
+    harness = Harness(env_type, jobs_dir, quiet, concurrent, backend=backend)
     outs, job_dir, _ = await _run_template(
         TEMPLATE,
         env,

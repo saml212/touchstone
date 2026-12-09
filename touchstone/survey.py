@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .agents import agent_config
+from .backends import Backend
 from .harness import Harness, _reward_runs, _run_template
 from .packs import load_pack
 
@@ -95,10 +96,11 @@ async def survey(
     quiet: bool,
     *,
     pack: Path | None = None,
+    backend: Backend | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Ask the agent what the system's interface, internals and jobs are."""
     addendum = load_pack(pack).survey_prompt() if pack is not None else ""
-    harness = Harness(env_type, jobs_dir, quiet)
+    harness = Harness(env_type, jobs_dir, quiet, backend=backend)
     outs, job_dir, result = await _run_template(
         SURVEY, env, agent_config(agent, model), material, harness, [addendum]
     )
