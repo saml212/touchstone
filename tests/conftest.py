@@ -8,7 +8,6 @@ from typing import Any
 
 import pytest
 
-from touchstone.backends import ec2_guard
 from touchstone.backends.base import CommandResult
 
 
@@ -55,9 +54,6 @@ def _offline_ec2_guard_isolation(monkeypatch: pytest.MonkeyPatch) -> Iterator[No
 
     monkeypatch.setattr("touchstone.backends.ec2_guard.ec2_client", _forbidden_ec2_client)
     yield
-    leaked = list(ec2_guard._ACTIVE_RUNS)
-    ec2_guard._ACTIVE_RUNS.clear()
     assert not unexpected, (
         f"Offline test reached ec2_guard.ec2_client without stubbing it: {unexpected}"
     )
-    assert not leaked, f"Test left active EC2 runs registered: {leaked}"

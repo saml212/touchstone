@@ -174,26 +174,8 @@ class _FakeInnerEnv(BaseEnvironment):
         timeout_sec: int | None = None,
         user: str | int | None = None,
     ) -> ExecResult:
-        self.events.append(
-            ("exec", command, user, self._resolve_user(user), self._merge_env(env))
-        )
+        self.events.append(("exec", command, user))
         return ExecResult(return_code=self.exec_return_code, stdout="ok")
-
-    async def service_exec(
-        self,
-        command: str,
-        *,
-        service: str | None = None,
-        cwd: str | None = None,
-        env: dict[str, str] | None = None,
-        timeout_sec: int | None = None,
-        user: str | int | None = None,
-    ) -> ExecResult:
-        self.events.append(("service_exec", service, command))
-        return ExecResult(return_code=0, stdout="svc")
-
-    async def stop_service(self, service: str) -> None:
-        self.events.append(("stop_service", service))
 
 
 class TestLoadBackend:
@@ -309,55 +291,6 @@ class TestLocalBackend:
         backend = LocalBackend({"docker_host": "unix:///file-loses.sock"})
         await backend.run(JobConfig(job_name="j2", jobs_dir=tmp_path))
         assert seen_hosts == ["unix:///env-wins.sock", "unix:///env-wins.sock"]
-
-    async def test_concurrent_runs_refcount_docker_host_and_reject_conflicts(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import harbor.job
-
-        monkeypatch.delenv("DOCKER_HOST", raising=False)
-        first_entered = asyncio.Event()
-        release_first = asyncio.Event()
-        second_started = asyncio.Event()
-        observed_after_first_exit: list[str | None] = []
-
-        class _Job:
-            def __init__(self, name: str) -> None:
-                self.job_dir = tmp_path / name
-                self._name = name
-
-            async def run(self) -> JobResult:
-                if self._name == "first":
-                    first_entered.set()
-                    await release_first.wait()
-                elif self._name == "second":
-                    second_started.set()
-                    await asyncio.sleep(0.05)
-                    observed_after_first_exit.append(os.environ.get("DOCKER_HOST"))
-                return _fake_job_result([])
-
-        async def fake_create(config: JobConfig) -> _Job:
-            return _Job(config.job_name)
-
-        monkeypatch.setattr(harbor.job.Job, "create", fake_create)
-        backend = LocalBackend({"docker_host": "unix:///shared.sock"})
-
-        t1 = asyncio.create_task(backend.run(JobConfig(job_name="first", jobs_dir=tmp_path)))
-        await first_entered.wait()
-
-        # Conflicting docker_host fails closed while first is active.
-        other = LocalBackend({"docker_host": "unix:///other.sock"})
-        with pytest.raises(RuntimeError, match="conflicting docker_host"):
-            await other.run(JobConfig(job_name="conflict", jobs_dir=tmp_path))
-
-        # Same docker_host refcounts safely: first exiting does not wipe second's DOCKER_HOST.
-        t2 = asyncio.create_task(backend.run(JobConfig(job_name="second", jobs_dir=tmp_path)))
-        await second_started.wait()
-        release_first.set()
-        await t1
-        await t2
-        assert observed_after_first_exit == ["unix:///shared.sock"]
-        assert "DOCKER_HOST" not in os.environ
 
 
 class TestHarborCloudBackend:
@@ -718,7 +651,7 @@ class TestPrivilegedUploadEnvironment:
 
         monkeypatch.setattr(EnvironmentFactory, "create_environment", fake_create_env)
 
-        wrapper = PrivilegedUploadEnvironment(
+        env = PrivilegedUploadEnvironment(
             environment_dir=env_dir,
             environment_name="author",
             session_id="author__1__env",
@@ -736,14 +669,10 @@ class TestPrivilegedUploadEnvironment:
             ],
         )
         inner = created_inners[0]
+        assert env is inner
         assert inner.init_mounts == []
-        assert wrapper.capabilities.docker_compose is True
 
-        ctx_id = uuid4()
-        wrapper.context_id = ctx_id
-        assert inner.context_id == ctx_id
-
-        await wrapper.start(force_build=False)
+        await env.start(force_build=False)
         assert ("start", False) in inner.events
         ensure_mat_idx = inner.events.index(("ensure_dirs", ["/privileged/material"], True))
         upload_mat_idx = inner.events.index(("upload_dir", str(mat_dir), "/privileged/material"))
@@ -760,19 +689,6 @@ class TestPrivilegedUploadEnvironment:
         assert chmod_calls[0][2] == "root"
         assert "/privileged/material" in chmod_calls[0][1]
         assert "/privileged/helpers/scigrade.py" in chmod_calls[0][1]
-
-        with wrapper.with_default_user("student"), wrapper.scoped_exec_env({"API_KEY": "secret"}):
-            await wrapper.exec("whoami")
-        exec_call = [ev for ev in inner.events if ev[0] == "exec" and ev[1] == "whoami"][0]
-        assert exec_call[3] == "student"
-        assert exec_call[4] == {"API_KEY": "secret"}
-
-        await wrapper.service_exec("pg_isready", service="db")
-        await wrapper.stop_service("main")
-        await wrapper.stop(delete=True)
-        assert ("service_exec", "db", "pg_isready") in inner.events
-        assert ("stop_service", "main") in inner.events
-        assert ("stop", True) in inner.events
 
     def test_preflight_checks_missing_source(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -832,7 +748,7 @@ class TestPrivilegedUploadEnvironment:
                 "uploads": [],
             },
         )
-        wrapper = EnvironmentFactory.create_environment_from_config(
+        env = EnvironmentFactory.create_environment_from_config(
             env_cfg,
             environment_dir=env_dir,
             environment_name="author",
@@ -841,15 +757,12 @@ class TestPrivilegedUploadEnvironment:
             task_env_config=TaskEnvConfig(cpus=0.5),
             network_policy=NetworkPolicy(network_mode=NetworkMode.NO_NETWORK),
         )
-        assert isinstance(wrapper, PrivilegedUploadEnvironment)
         inner = created_inners[0]
+        assert env is inner
         assert inner.init_kwargs["override_cpus"] == 0.5
         assert inner.init_kwargs["override_memory_mb"] == 1024
         assert inner.init_kwargs["persistent_env"] == {"FOO": "bar"}
         assert inner.auto_mounting is True
-        assert wrapper.auto_mounting is True
-        wrapper.default_user = "student"
-        assert inner.default_user == "student"
 
 
 class _FakeSSHHandler:
@@ -948,14 +861,22 @@ class TestRemoteSSHBackend:
             environ=codex_env,
         ) == {"CODEX_API_KEY": "sk-codex", "OPENAI_BASE_URL": "https://oai.example/v1"}
 
-        # Custom import_path agent with provider alias google -> gemini.
+        # Gemini CLI with provider alias google -> gemini resolved by Harbor.
+        gemini_agents = [AgentConfig(name="gemini-cli", model_name="google/gemini-2.5-pro")]
+        assert resolve_forwarded_env(
+            gemini_agents,
+            environ={"GEMINI_API_KEY": "sk-gem", "OPENAI_API_KEY": "unused"},
+        ) == {"GEMINI_API_KEY": "sk-gem"}
+
+        # Unimportable custom import_path forwards nothing unless requested via forward_env.
         custom_agents = [
             AgentConfig(import_path="custom.pkg:MyAgent", model_name="google/gemini-2.5-pro")
         ]
         assert resolve_forwarded_env(
             custom_agents,
-            environ={"GEMINI_API_KEY": "sk-gem", "OPENAI_API_KEY": "unused"},
-        ) == {"GEMINI_API_KEY": "sk-gem"}
+            extra_names=("CUSTOM_KEY",),
+            environ={"GEMINI_API_KEY": "sk-gem", "CUSTOM_KEY": "sk-custom"},
+        ) == {"CUSTOM_KEY": "sk-custom"}
 
         # Oracle and nop need no model API keys.
         no_keys = resolve_forwarded_env(
@@ -964,35 +885,24 @@ class TestRemoteSSHBackend:
         )
         assert no_keys == {}
 
-    def test_ssh_option_validation_and_multi_host_pool_preflight(self) -> None:
-        with pytest.raises(ValueError, match="either 'host' or 'hosts'"):
+    def test_ssh_option_validation_and_preflight_checks_tools(self) -> None:
+        with pytest.raises(ValueError, match="non-empty 'host'"):
+            RemoteSSHBackend({})
+        with pytest.raises(ValueError, match="Unknown option"):
             RemoteSSHBackend({"host": "u@a", "hosts": ["u@b"]})
-        with pytest.raises(ValueError, match="non-empty list"):
-            RemoteSSHBackend({"hosts": []})
+        with pytest.raises(ValueError, match="Unknown option"):
+            RemoteSSHBackend({"host": "u@a", "keep_remote_on_error": True})
         with pytest.raises(ValueError, match="remote_root"):
             RemoteSSHBackend({"host": "u@a", "remote_root": "~other/runs"})
 
-        # Mixed-architecture pool fails preflight.
-        def mixed_arch(cmd: list[str], **kw: Any) -> CommandResult:
-            host = cmd[-2]
-            arch = "linux/x86_64" if host == "u@amd64" else "linux/aarch64"
-            return CommandResult(0, stdout=f"HOME=/home/u\nARCH={arch}\n")
-
-        mixed = RemoteSSHBackend({"hosts": ["u@amd64", "u@arm64"]}, runner=_SpyRunner(mixed_arch))
-        with pytest.raises(RuntimeError, match="mixed Docker architectures"):
-            mixed.preflight()
-
-        # Uniform-architecture pool passes preflight and checks both uvx and rsync.
-        uniform_spy = _SpyRunner(
+        spy = _SpyRunner(
             lambda cmd, **kw: CommandResult(0, stdout="HOME=/home/u\nARCH=linux/x86_64\n")
         )
-        pool = RemoteSSHBackend({"hosts": ["u@ec2-1", "u@ec2-2"]}, runner=uniform_spy)
-        assert pool.name == "ssh:2-hosts"
-        pool.preflight()
-        assert pool.arch() == "linux/amd64"
-        assert len(uniform_spy.calls) == 2
-        assert "command -v rsync" in uniform_spy.calls[0]["cmd"][-1]
-        assert "command -v uvx" in uniform_spy.calls[0]["cmd"][-1]
+        backend = RemoteSSHBackend({"host": "u@ec2-1"}, runner=spy)
+        backend.preflight()
+        assert backend.arch() == "linux/amd64"
+        assert "command -v rsync" in spy.calls[0]["cmd"][-1]
+        assert "command -v uvx" in spy.calls[0]["cmd"][-1]
 
     def test_preflight_extracts_home_arch_and_exports_docker_host(self) -> None:
         spy = _SpyRunner(
@@ -1078,7 +988,7 @@ class TestRemoteSSHBackend:
         assert uploaded_config["data"]["jobs_dir"] == "/home/runner/touchstone-runs/runs/j-ssh/jobs"
         assert (
             uploaded_config["data"]["tasks"][0]["path"]
-            == "/home/runner/touchstone-runs/runs/j-ssh/inputs/tasks/my-task"
+            == "/home/runner/touchstone-runs/runs/j-ssh/inputs/tasks/000/my-task"
         )
         mounts = uploaded_config["data"]["environment"]["mounts"]
         assert (
@@ -1109,43 +1019,25 @@ class TestRemoteSSHBackend:
         assert spy.calls[-1]["cmd"][0] == "ssh"
         assert "rm -rf /home/runner/touchstone-runs/runs/j-ssh" in spy.calls[-1]["cmd"][-1]
 
-    async def test_stage_tasks_batches_unique_twins_and_preserves_dot_and_duplicates(
+    async def test_stage_tasks_preserves_dot_and_duplicate_basenames(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # 1. Batching 10 unique twin tasks uses ONE single rsync call and preserves basenames.
-        twins_root = tmp_path / "twins"
-        twin_dirs = [write_smoke_task(twins_root / f"task-m{i}") for i in range(10)]
-        spy = _SpyRunner()
-        backend = RemoteSSHBackend({"host": "ci@box", "remote_root": "/tmp/ts"}, runner=spy)
-        remote_tasks, task_map = backend._stage_tasks(
-            "ci@box",
-            [TaskConfig(path=p) for p in twin_dirs],
-            "/tmp/ts/runs/j-twins",
-        )
-        rsync_calls = [c for c in spy.calls if c["cmd"][0] == "rsync"]
-        assert len(rsync_calls) == 1
-        assert [Path(t.path).name for t in remote_tasks if t.path] == [
-            f"task-m{i}" for i in range(10)
-        ]
-        assert task_map["/tmp/ts/runs/j-twins/inputs/tasks/task-m0"] == twin_dirs[0].resolve()
-
-        # 2. Path(".") resolves to the actual directory name (not "0-").
+        # 1. Path(".") resolves to the actual directory name (not "0-").
         dot_task = write_smoke_task(tmp_path / "dot-task")
         monkeypatch.chdir(dot_task)
-        dot_spy = _SpyRunner()
-        dot_backend = RemoteSSHBackend({"host": "ci@box", "remote_root": "/tmp/ts"}, runner=dot_spy)
-        dot_remote, _ = dot_backend._stage_tasks(
-            "ci@box", [TaskConfig(path=Path("."))], "/tmp/ts/runs/j-dot"
+        dot_backend = RemoteSSHBackend(
+            {"host": "ci@box", "remote_root": "/tmp/ts"}, runner=_SpyRunner()
         )
-        assert str(dot_remote[0].path) == "/tmp/ts/runs/j-dot/inputs/tasks/dot-task"
+        dot_remote, _ = dot_backend._stage_tasks([TaskConfig(path=Path("."))], "/tmp/ts/runs/j-dot")
+        assert str(dot_remote[0].path) == "/tmp/ts/runs/j-dot/inputs/tasks/000/dot-task"
 
-        # 3. Duplicate basenames stage under indexed subdirs while still preserving exact basename.
+        # 2. Duplicate basenames stage under indexed subdirs while preserving exact basename.
         dup_a = write_smoke_task(tmp_path / "dir_a" / "shared-name")
         dup_b = write_smoke_task(tmp_path / "dir_b" / "shared-name")
-        dup_spy = _SpyRunner()
-        dup_backend = RemoteSSHBackend({"host": "ci@box", "remote_root": "/tmp/ts"}, runner=dup_spy)
+        dup_backend = RemoteSSHBackend(
+            {"host": "ci@box", "remote_root": "/tmp/ts"}, runner=_SpyRunner()
+        )
         dup_remote, dup_map = dup_backend._stage_tasks(
-            "ci@box",
             [TaskConfig(path=dup_a), TaskConfig(path=dup_b)],
             "/tmp/ts/runs/j-dup",
         )
@@ -1157,42 +1049,7 @@ class TestRemoteSSHBackend:
         assert dup_map["/tmp/ts/runs/j-dup/inputs/tasks/000/shared-name"] == dup_a.resolve()
         assert dup_map["/tmp/ts/runs/j-dup/inputs/tasks/001/shared-name"] == dup_b.resolve()
 
-    async def test_multi_host_pool_spreads_runs_across_hosts(self, tmp_path: Path) -> None:
-        task_dir = write_smoke_task(tmp_path / "pool-task")
-        hosts_used: list[str] = []
-
-        def pool_handler(cmd: list[str], stdin: str | None = None, **kw: Any) -> CommandResult:
-            if cmd[0] == "ssh":
-                host, script = cmd[-2], cmd[-1]
-                if "ARCH=" in script:
-                    return CommandResult(0, stdout="HOME=/home/ubuntu\nARCH=linux/x86_64\n")
-                if "harbor run --config" in script:
-                    hosts_used.append(host)
-                return CommandResult(0)
-            if cmd[0] == "rsync" and "/jobs/" in cmd[-2]:
-                local_dest = Path(cmd[-1].rstrip("/"))
-                local_dest.mkdir(parents=True, exist_ok=True)
-                job_res = _fake_job_result([])
-                (local_dest / "result.json").write_text(
-                    job_res.model_dump_json(exclude={"trial_results"})
-                )
-            return CommandResult(0)
-
-        backend = RemoteSSHBackend(
-            {"hosts": ["ubuntu@ec2-1", "ubuntu@ec2-2"], "remote_root": "/tmp/ts"},
-            runner=_SpyRunner(pool_handler),
-        )
-        for i in range(4):
-            cfg = JobConfig(
-                job_name=f"j-pool-{i}",
-                jobs_dir=tmp_path / "jobs",
-                agents=[AgentConfig(name="oracle")],
-                tasks=[TaskConfig(path=task_dir)],
-            )
-            await backend.run(cfg)
-        assert hosts_used == ["ubuntu@ec2-1", "ubuntu@ec2-2", "ubuntu@ec2-1", "ubuntu@ec2-2"]
-
-    async def test_run_failure_pulls_logs_uses_per_run_src_and_respects_keep_remote(
+    async def test_run_failure_pulls_logs_uses_per_run_src_and_preserves_on_pull_fail(
         self, tmp_path: Path
     ) -> None:
         task_dir = write_smoke_task(tmp_path / "t1")
@@ -1215,7 +1072,7 @@ class TestRemoteSSHBackend:
         with pytest.raises(RuntimeError, match="remote boom.*logs pulled to"):
             await backend.run(cfg)
 
-        # Per-run touchstone-src (not shared root) and remote agy check were injected.
+        # Per-run touchstone-src (not shared root) was injected.
         harbor_cmds = [
             c["cmd"][-1]
             for c in spy.calls
@@ -1223,7 +1080,6 @@ class TestRemoteSSHBackend:
         ]
         assert len(harbor_cmds) == 1
         assert "--with /tmp/ts/runs/j-fail/touchstone-src" in harbor_cmds[0]
-        assert "command -v agy" in harbor_cmds[0]
 
         # Termination + log pull ran BEFORE remote cleanup.
         kill_idx = next(
@@ -1310,6 +1166,10 @@ class TestRemoteSSHBackend:
             c["cmd"][0] == "ssh" and "kill -TERM" in c["cmd"][-1] and "j-cancel" in c["cmd"][-1]
             for c in spy.calls
         )
+        assert any(
+            c["cmd"][0] == "ssh" and "rm -rf /tmp/ts/runs/j-cancel" in c["cmd"][-1]
+            for c in spy.calls
+        )
 
 
 class TestBackendCheck:
@@ -1373,14 +1233,14 @@ class TestBackendCheck:
         monkeypatch.delenv("TOUCHSTONE_CONFIG", raising=False)
         monkeypatch.chdir(tmp_path)
         (tmp_path / "touchstone.toml").write_text(
-            '[backend.ssh]\nhosts = ["a@h1", "a@h2"]\nremote_root = "~/custom"\n'
+            '[backend.ssh]\nhost = "a@h1"\nremote_root = "~/custom"\n'
         )
         args = _parse_args(
             ["--backend", "ssh", "--host", "ubuntu@ec2-test", "-i", "~/.ssh/test.pem"]
         )
         selected = _select_backend(args)
         assert isinstance(selected, RemoteSSHBackend)
-        assert selected.hosts == ("ubuntu@ec2-test",)
+        assert selected.host == "ubuntu@ec2-test"
         assert selected.remote_root == "~/custom"
         assert selected.ssh_options == ("-i", "~/.ssh/test.pem")
 

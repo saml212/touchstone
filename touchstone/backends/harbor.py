@@ -16,23 +16,20 @@ from harbor.models.job.result import JobResult
 from harbor.models.trial.config import EnvironmentConfig, ServiceVolumeConfig
 
 from touchstone.backends import ec2_guard
-from touchstone.backends.base import CommandRunner, normalize_arch, run_subprocess
+from touchstone.backends.base import ARCH_ALIASES, CommandRunner, normalize_arch, run_subprocess
 
 PRIVILEGED_IMPORT_PATH = "touchstone.backends.privileged:PrivilegedUploadEnvironment"
 AGY_HOST_IMPORT_PATH = "touchstone.agents.agy_host:AgyHost"
 _GRAVITON_RE = re.compile(r"^(?:a1|[a-z]+\d+g)")
 _DEFAULT_EC2_INSTANCE_TYPE = "m7i-flex.large"
 EC2_START_TIMEOUT_MULTIPLIER = 8.0
-_ARCH_TOKENS = frozenset({"amd64", "x86_64", "x64", "arm64", "aarch64", "arm64v8"})
 
 
 def _platform_to_arch(platform: Any) -> str | None:
-    if not isinstance(platform, str) or not platform.strip():
+    if not isinstance(platform, str):
         return None
-    parts = [p.strip().lower() for p in platform.strip().split("/") if p.strip()]
-    if not any(part in _ARCH_TOKENS for part in parts):
-        return None
-    return normalize_arch(platform)
+    parts = [p.strip().lower() for p in platform.split("/") if p.strip()]
+    return normalize_arch(platform) if any(part in ARCH_ALIASES for part in parts) else None
 
 
 def _check_ec2_credentials(kwargs: Mapping[str, Any]) -> None:
@@ -111,12 +108,14 @@ def _resolve_keep_instances(
 def _parse_start_timeout_multiplier(value: Any) -> float | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int | float):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or value <= 0
+    ):
         raise ValueError("start_timeout_multiplier must be a positive number")
-    result = float(value)
-    if not math.isfinite(result) or result <= 0:
-        raise ValueError("start_timeout_multiplier must be a positive number")
-    return result
+    return float(value)
 
 
 def _mounts_to_uploads(mounts: list[ServiceVolumeConfig]) -> list[dict[str, Any]]:

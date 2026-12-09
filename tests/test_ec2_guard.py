@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import threading
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any
@@ -20,19 +19,16 @@ from touchstone.backends.harbor import PRIVILEGED_IMPORT_PATH, HarborBackend
 
 
 class FakeEC2:
-    def __init__(self, live: list[str], *, on_paginate: Any = None) -> None:
+    def __init__(self, live: list[str]) -> None:
         self.live = list(live)
         self.filters: list[dict[str, Any]] | None = None
         self.terminated: list[str] = []
         self.calls = 0
-        self._on_paginate = on_paginate
 
     def get_paginator(self, _name: str) -> Any:
         def paginate(Filters: list[dict[str, Any]]) -> list[dict[str, Any]]:
             self.calls += 1
             self.filters = Filters
-            if self._on_paginate is not None:
-                self._on_paginate()
             return [{"Reservations": [{"Instances": [{"InstanceId": i} for i in self.live]}]}]
 
         return NS(paginate=paginate)
@@ -159,18 +155,11 @@ def test_ec2_run_terminates_leftovers_when_the_job_fails(monkeypatch: pytest.Mon
     assert client.terminated == ["i-left"]
 
 
-async def test_ec2_run_shields_cleanup_across_repeated_cancellations(
+async def test_ec2_run_terminates_leftovers_on_cancel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     started = asyncio.Event()
-    reap_entered = threading.Event()
-    release_reap = threading.Event()
-
-    def block_reap() -> None:
-        reap_entered.set()
-        release_reap.wait(timeout=5.0)
-
-    client = FakeEC2(["i-cancel"], on_paginate=block_reap)
+    client = FakeEC2(["i-cancel"])
     backend = HarborBackend(EnvironmentType.EC2, {"region": "us-west-2", "ami_id": "ami-1"})
 
     async def waiting_start(config: JobConfig) -> tuple[str, str]:
@@ -183,23 +172,7 @@ async def test_ec2_run_shields_cleanup_across_repeated_cancellations(
 
     task = asyncio.create_task(backend.run(_config()))
     await started.wait()
-
-    # First cancellation unwinds _start and begins reaping.
     task.cancel()
-    for _ in range(200):
-        if reap_entered.is_set():
-            break
-        await asyncio.sleep(0.01)
-    assert reap_entered.is_set()
-
-    # Repeated cancellations while _reap is in flight must not abort cleanup.
-    task.cancel()
-    await asyncio.sleep(0.01)
-    task.cancel()
-    await asyncio.sleep(0.01)
-    assert not task.done()
-
-    release_reap.set()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert client.terminated == ["i-cancel"]
@@ -222,24 +195,9 @@ def test_ec2_run_terminates_leftovers_on_keyboard_interrupt_and_generator_exit(
         asyncio.run(backend1.run(_config()))
     assert client1.terminated == ["i-ki"]
 
-    # 2. KeyboardInterrupt arriving while reap_async is awaiting asyncio.shield.
-    client2 = FakeEC2(["i-ki-reap"])
-    monkeypatch.setattr(ec2_guard, "ec2_client", lambda kwargs: client2)
-
-    async def interrupt_shield() -> None:
-        ec2_guard.register_run("run-ki-reap", {"region": "us-west-2"})
-        monkeypatch.setattr(
-            asyncio, "shield", lambda _task: (_ for _ in ()).throw(KeyboardInterrupt)
-        )
-        await ec2_guard.reap_async("run-ki-reap")
-
-    with pytest.raises(KeyboardInterrupt):
-        asyncio.run(interrupt_shield())
-    assert client2.terminated == ["i-ki-reap"]
-
-    # 3. GeneratorExit (coroutine closed directly on event-loop teardown).
-    client3 = FakeEC2(["i-genexit"])
-    backend3 = HarborBackend(EnvironmentType.EC2, {"region": "us-west-2", "ami_id": "ami-1"})
+    # 2. GeneratorExit (coroutine closed directly on event-loop teardown).
+    client2 = FakeEC2(["i-genexit"])
+    backend2 = HarborBackend(EnvironmentType.EC2, {"region": "us-west-2", "ami_id": "ami-1"})
 
     class _Suspend:
         def __await__(self) -> Any:
@@ -249,31 +207,12 @@ def test_ec2_run_terminates_leftovers_on_keyboard_interrupt_and_generator_exit(
         await _Suspend()
         return "dir", "result"
 
-    monkeypatch.setattr(backend3, "_start", suspended_start)
-    monkeypatch.setattr(ec2_guard, "ec2_client", lambda kwargs: client3)
-    coro = backend3.run(_config())
+    monkeypatch.setattr(backend2, "_start", suspended_start)
+    monkeypatch.setattr(ec2_guard, "ec2_client", lambda kwargs: client2)
+    coro = backend2.run(_config())
     coro.send(None)
     coro.close()
-    assert client3.terminated == ["i-genexit"]
-
-
-def test_atexit_backstop_reaps_unreaped_active_runs(monkeypatch: pytest.MonkeyPatch) -> None:
-    client = FakeEC2(["i-orphan"])
-    monkeypatch.setattr(ec2_guard, "ec2_client", lambda kwargs: client)
-    ec2_guard.register_run("run-atexit", {"region": "us-west-2"})
-    assert ec2_guard.is_active("run-atexit")
-
-    ec2_guard._reap_all_active()
-    assert client.terminated == ["i-orphan"]
-    assert client.calls == 1
-    assert client.filters is not None
-    assert {"Name": "tag:project", "Values": ["touchstone"]} in client.filters
-    assert {"Name": "tag:touchstone:run", "Values": ["run-atexit"]} in client.filters
-    assert not ec2_guard.is_active("run-atexit")
-
-    # Idempotent: a second call makes no further AWS requests.
-    ec2_guard._reap_all_active()
-    assert client.calls == 1
+    assert client2.terminated == ["i-genexit"]
 
 
 def test_attach_mode_skips_tagging_and_reaping(monkeypatch: pytest.MonkeyPatch) -> None:

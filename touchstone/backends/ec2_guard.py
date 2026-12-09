@@ -9,10 +9,7 @@ live instance matching both tags is terminated.
 
 from __future__ import annotations
 
-import asyncio
-import atexit
 import sys
-import threading
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
@@ -23,9 +20,6 @@ _LIVE_STATES = ["pending", "running", "stopping", "stopped"]
 _BOTO_RETRIES = {"max_attempts": 10, "mode": "standard"}
 _CONNECT_TIMEOUT = 10
 _READ_TIMEOUT = 30
-
-_ACTIVE_LOCK = threading.Lock()
-_ACTIVE_RUNS: dict[str, tuple[dict[str, Any], threading.Lock]] = {}
 
 
 def new_run_id() -> str:
@@ -85,19 +79,8 @@ def terminate_run(client: Any, run_id: str) -> list[str]:
     return ids
 
 
-def register_run(run_id: str, kwargs: Mapping[str, Any]) -> None:
-    """Track an active ephemeral EC2 run for cleanup and the process atexit backstop."""
-    _require_run_id(run_id)
-    with _ACTIVE_LOCK:
-        _ACTIVE_RUNS[run_id] = (dict(kwargs), threading.Lock())
-
-
-def is_active(run_id: str) -> bool:
-    with _ACTIVE_LOCK:
-        return run_id in _ACTIVE_RUNS
-
-
-def _terminate_and_report(kwargs: Mapping[str, Any], run_id: str) -> None:
+def reap_run(kwargs: Mapping[str, Any], run_id: str) -> None:
+    """Synchronously terminate any live instances for ``run_id`` without masking errors."""
     try:
         left = terminate_run(ec2_client(kwargs), run_id)
     except Exception as exc:  # never hide the job's own error; say what to clean up
@@ -114,63 +97,16 @@ def _terminate_and_report(kwargs: Mapping[str, Any], run_id: str) -> None:
         )
 
 
-def reap_run(run_id: str) -> None:
-    """Synchronously terminate any live instances for ``run_id`` once and unregister it."""
-    with _ACTIVE_LOCK:
-        entry = _ACTIVE_RUNS.get(run_id)
-    if entry is None:
-        return
-    run_kwargs, lock = entry
-    with lock:
-        if not is_active(run_id):
-            return
-        _terminate_and_report(run_kwargs, run_id)
-        with _ACTIVE_LOCK:
-            _ACTIVE_RUNS.pop(run_id, None)
-
-
-async def reap_async(run_id: str) -> None:
-    """Reap ``run_id`` in a worker thread, shielded from repeated cancellations."""
-    if not is_active(run_id):
-        return
-    task = asyncio.create_task(asyncio.to_thread(reap_run, run_id))
-    cancelled = False
-    try:
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cancelled = True
-    except BaseException:
-        task.cancel()
-        reap_run(run_id)
-        raise
-    if cancelled:
-        raise asyncio.CancelledError
-
-
 async def run_guarded[T](
     run_id: str,
     kwargs: Mapping[str, Any],
     start: Callable[[], Awaitable[T]],
 ) -> T:
     """Run ``start()`` under the EC2 guard and always reap ``run_id`` when it exits."""
-    register_run(run_id, kwargs)
+    _require_run_id(run_id)
     try:
         return await start()
-    except (KeyboardInterrupt, GeneratorExit, SystemExit):
-        reap_run(run_id)
-        raise
     finally:
-        if is_active(run_id):
-            await reap_async(run_id)
-
-
-def _reap_all_active() -> None:
-    with _ACTIVE_LOCK:
-        run_ids = list(_ACTIVE_RUNS)
-    for run_id in run_ids:
-        reap_run(run_id)
-
-
-atexit.register(_reap_all_active)
+        # Synchronous reap has no await points, so CancelledError, KeyboardInterrupt,
+        # SystemExit, and GeneratorExit all complete cleanup cleanly.
+        reap_run(kwargs, run_id)

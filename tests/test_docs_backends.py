@@ -33,8 +33,8 @@ def test_documented_toml_examples_load_cleanly(tmp_path: Path) -> None:
     assert parsed_settings[0].gate.solver_agent == "terminus-2"
     assert parsed_settings[0].gate.solver_model == "deepseek/deepseek-v4-pro"
 
-    ssh_pool = RemoteSSHBackend(parsed_settings[2].options_for("ssh"))
-    assert len(ssh_pool.hosts) == 2
+    ssh_ec2 = RemoteSSHBackend(parsed_settings[2].options_for("ssh"))
+    assert ssh_ec2.host == "ubuntu@ec2-worker-1.example"
 
     ec2_opts = parsed_settings[3].options_for("ec2")
     EnvironmentFactory.validate_options(
