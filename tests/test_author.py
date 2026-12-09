@@ -234,3 +234,25 @@ class TestAuthorAddenda:
         texts = [(t.path / "instruction.md").read_text() for t in config.tasks]
         assert texts[0].endswith("Assigned job: a: do a\nInternals: /opt/x\n")
         assert "Assigned job: b" in texts[1] and "Assigned job: a" not in texts[1]
+
+
+class TestAuthorDiagnostics:
+    def test_says_why_an_authored_task_is_skipped(self, tmp_path, capsys):
+        from touchstone.author import _incomplete
+
+        task = tmp_path / "half"
+        (task / "solution").mkdir(parents=True)
+        (task / "instruction.md").write_text("x")
+        assert _incomplete(task).startswith("missing task.toml")
+
+    def test_collect_says_when_every_name_is_taken(self, tmp_path):
+        from touchstone.author import _collect_one
+
+        src = tmp_path / "src" / "t"
+        src.mkdir(parents=True)
+        (src / "a.txt").write_text("a")
+        out = tmp_path / "out"
+        for d in ["t", *(f"t-{i}" for i in range(2, 100))]:
+            (out / d).mkdir(parents=True)
+        with pytest.raises(ValueError, match="99 tasks named t"):
+            _collect_one(src, out, set())

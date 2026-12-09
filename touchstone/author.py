@@ -44,16 +44,25 @@ async def author(
     outs, job_dir, _ = await _run_template(
         TEMPLATE, env, agent_config(agent, model), material, harness, addenda
     )
-    produced = [
-        p
-        for out in outs
-        if out.is_dir()
-        for p in sorted(out.iterdir())
-        if p.is_dir()
-        and all((p / f).is_file() for f in REQUIRED)
-        and len(mutants(p)) >= MIN_MUTANTS
-    ]
+    written = [p for out in outs if out.is_dir() for p in sorted(out.iterdir()) if p.is_dir()]
+    produced = []
+    for task in written:
+        why = _incomplete(task)
+        if why:
+            print(f"Skipped {task.name}: {why}")
+        else:
+            produced.append(task)
     return produced, job_dir
+
+
+def _incomplete(task: Path) -> str:
+    """Why an authored task cannot be gated, or "" when it has every required file."""
+    missing = [f for f in REQUIRED if not (task / f).is_file()]
+    if missing:
+        return f"missing {', '.join(missing)}"
+    if len(mutants(task)) < MIN_MUTANTS:
+        return f"{len(mutants(task))} mutants (need {MIN_MUTANTS})"
+    return ""
 
 
 def _validate_copies(copies: dict[Path, Path], dest: Path, banned: set[str]) -> None:
@@ -68,9 +77,10 @@ def _collect_one(src: Path, out: Path, banned: set[str]) -> Path:
     name = src.name
     if not NAME.match(name):
         raise ValueError(f"bad task name: {name}")
-    dest = next(
-        d for d in (out / name, *(out / f"{name}-{i}" for i in range(2, 100))) if not d.exists()
-    )
+    candidates = (out / name, *(out / f"{name}-{i}" for i in range(2, 100)))
+    dest = next((d for d in candidates if not d.exists()), None)
+    if dest is None:
+        raise ValueError(f"{out} already holds 99 tasks named {name}")
     copies = {file: (dest / file.relative_to(src)).resolve() for file in _files(src)}
     _validate_copies(copies, dest, banned)
     for file, target in copies.items():
