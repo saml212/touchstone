@@ -26,7 +26,9 @@ def _task(root: Path, name: str, **files: str) -> Path:
     task = root / name
     for rel, text in {
         "instruction.md": "do it",
-        "task.toml": 'schema_version = "1.4"\n' + ART,
+        "task.toml": (
+            'schema_version = "1.4"\n' + ART + '[verifier]\nenvironment_mode = "separate"\n'
+        ),
         "environment/Dockerfile": "FROM python:3.13\n",
         "tests/test.sh": "cat /tmp/state.json; echo 1 > /logs/verifier/reward.txt\n",
         "solution/solve.sh": "true\n",

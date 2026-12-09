@@ -181,12 +181,54 @@ def _prepare_separate_verifier(
     return _verifier_copies(task / "environment", task / "tests")
 
 
-def _strip_dockerfile(dockerfile: str, doomed: list[str]) -> str:
-    quoted = " ".join("'" + p.replace("'", "'\\''") + "'" for p in doomed)
-    strip = f"RUN rm -rf -- {quoted}\n"
+def _quote_paths(paths: list[str]) -> str:
+    return " ".join("'" + p.replace("'", "'\\''") + "'" for p in paths)
+
+
+def _final_stage_user(dockerfile: str) -> str | None:
     users = re.findall(r"(?im)^\s*USER\s+(\S+)", re.split(r"(?im)^\s*FROM\b", dockerfile)[-1])
-    if users:
-        strip = f"USER root\n{strip}USER {users[-1]}\n"
+    return users[-1] if users else None
+
+
+def _is_non_root_user(user: str | None) -> bool:
+    return bool(user) and user.split(":")[0].lower() not in ("root", "0")
+
+
+def _artifact_source(entry: Any) -> str | None:
+    if isinstance(entry, str):
+        return entry
+    return entry.get("source") if isinstance(entry, dict) else None
+
+
+def _artifact_parents(artifacts: list[Any]) -> list[str]:
+    parents: list[str] = []
+    for entry in artifacts:
+        src = _artifact_source(entry)
+        if not src:
+            continue
+        parent = str(PurePosixPath("/" + str(src).lstrip("/")).parent)
+        if parent != "/" and parent not in parents:
+            parents.append(parent)
+    return parents
+
+
+def _verifier_dockerfile(dockerfile: str, artifacts: list[Any]) -> str:
+    """Build tests/Dockerfile: root-only /tests (700) and pre-created artifact parent dirs."""
+    lines: list[str] = []
+    if _is_non_root_user(_final_stage_user(dockerfile)):
+        lines.append("USER root")
+    parents = _artifact_parents(artifacts)
+    if parents:
+        lines.append(f"RUN mkdir -p -- {_quote_paths(parents)}")
+    lines.append("COPY --chmod=700 . /tests/")
+    return dockerfile + "\n" + "\n".join(lines) + "\n"
+
+
+def _strip_dockerfile(dockerfile: str, doomed: list[str]) -> str:
+    strip = f"RUN rm -rf -- {_quote_paths(doomed)}\n"
+    user = _final_stage_user(dockerfile)
+    if user:
+        strip = f"USER root\n{strip}USER {user}\n"
     return dockerfile + "\n" + strip
 
 
@@ -244,7 +286,9 @@ def fence(
     for file, target in copies.items():
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(file, target)
-    (tests_dir / "Dockerfile").write_text(dockerfile + "\nCOPY --chmod=755 . /tests/\n")
+    (tests_dir / "Dockerfile").write_text(
+        _verifier_dockerfile(dockerfile, cfg.get("artifacts") or [])
+    )
     doomed = internals + ["/setup.sh"] * (env_dir / "setup.sh").is_file()
     if doomed:
         (env_dir / "Dockerfile").write_text(_strip_dockerfile(dockerfile, doomed))

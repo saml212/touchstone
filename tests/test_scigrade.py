@@ -66,20 +66,30 @@ def test_all_distinct_catches_hard_coded_output():
     assert not sg.all_distinct([0.5, math.nan])
 
 
-def test_report_writes_zero_first_and_one_only_when_every_check_passes(tmp_path):
+def test_report_writes_no_reward_before_finish_and_one_only_when_every_check_passes(tmp_path):
     reward, metrics = tmp_path / "v" / "reward.txt", tmp_path / "v" / "metrics.json"
     report = sg.Report(str(reward), str(metrics))
-    assert reward.read_text() == "0\n"  # a test that crashes later still scores 0
+    assert not reward.exists()  # a missing capture or crash before finish() is a verifier error
     assert report.close("energy", 1.0005, 1.0, rtol=1e-3)
     assert report.at_most("drift", 2e-12, 1e-10)
     assert report.at_least("order", 1.97, 1.8)
     assert report.true("responds to input", sg.all_distinct([1.0, 2.0]))
+    assert not reward.exists()
     assert report.finish() == 1 and reward.read_text() == "1\n"
     checks = json.loads(metrics.read_text())["checks"]
     assert [c["name"] for c in checks] == ["energy", "drift", "order", "responds to input"]
     assert checks[0] == {
         "name": "energy", "got": 1.0005, "ok": True, "want": 1.0, "rtol": 1e-3, "atol": 0.0
     }
+
+
+def test_report_leaves_no_reward_on_missing_capture_before_finish(tmp_path):
+    reward, metrics = tmp_path / "v" / "reward.txt", tmp_path / "v" / "metrics.json"
+    sg.Report(str(reward), str(metrics))
+    with pytest.raises(FileNotFoundError):
+        (tmp_path / "missing-snapshot.json").read_text()
+    assert not reward.exists()
+    assert not metrics.exists()
 
 
 def test_report_scores_zero_on_a_failed_check_a_nan_or_no_checks(tmp_path):

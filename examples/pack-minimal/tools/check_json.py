@@ -22,13 +22,17 @@ def grade_json(
     expected: Mapping[str, Any],
     reward_path: Path = REWARD_PATH,
 ) -> int:
-    """Write 0 first, then 1 only when `source` parses as a JSON object matching `expected`."""
-    write_reward(False, reward_path)
+    """Grade a captured JSON file without pre-writing reward 0.
+
+    Missing or unreadable captures raise OSError with no reward written so Harbor records
+    a verifier error; readable files score 1 only when valid JSON objects match `expected`.
+    """
+    raw = source.read_text(encoding="utf-8")
     try:
-        data = json.loads(source.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return 0
+        data = json.loads(raw)
+    except ValueError:
+        return write_reward(False, reward_path)
     if not isinstance(data, dict):
-        return 0
+        return write_reward(False, reward_path)
     ok = all(data.get(key) == value for key, value in expected.items())
     return write_reward(ok, reward_path)

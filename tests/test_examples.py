@@ -92,6 +92,15 @@ def test_pack_minimal_overlay_and_sha256_pins(tmp_path: Path) -> None:
     assert _vendored_reasons(task, pack) == ["tests/check_json.py differs from the pack's library"]
 
     check_json = _load_module("example_check_json", helper)
+    missing_reward = tmp_path / "missing-reward.txt"
+    try:
+        check_json.grade_json(tmp_path / "absent.json", {"status": "shipped"}, missing_reward)
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError("missing capture must raise instead of writing reward 0")
+    assert not missing_reward.exists()
+
     data = tmp_path / "state.json"
     reward = tmp_path / "reward.txt"
     data.write_text(json.dumps({"status": "shipped", "stock": 6}))

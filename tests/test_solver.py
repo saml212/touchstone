@@ -288,7 +288,7 @@ class TestSolverFilter:
             tmp_path,
             "easy",
             **{
-                "task.toml": 'schema_version = "1.4"\n',
+                "task.toml": 'schema_version = "1.4"\n[verifier]\nenvironment_mode = "separate"\n',
                 "tests/test.sh": "echo 0 > /logs/verifier/reward.txt\n",
             },
         )

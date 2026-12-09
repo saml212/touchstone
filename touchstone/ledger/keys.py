@@ -10,6 +10,7 @@ from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any
 
+from ..packs import BUILTIN_LINT_RULES
 from ..policy import FAST_KILL_SEC, MAX_PASS_RATE
 
 SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv"})
@@ -209,6 +210,7 @@ def gate_key(
             "task_hash": task_content_hash(task_dir),
             "arch": arch,
             "cheat_hash": file_sha256(cheat),
+            "builtin_lint": sorted(BUILTIN_LINT_RULES),
             "pack_hash": pack_hash(pack),
             "thresholds": dict(thresholds) if thresholds else {},
             **_profile_extra(profile),

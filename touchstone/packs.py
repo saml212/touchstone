@@ -7,7 +7,8 @@ import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from harbor.lint.models import LintFinding
+from harbor.lint.builtin import DEFAULT_RULES
+from harbor.lint.models import LintFinding, LintRule
 from harbor.lint.rules import RuleError, RuleSpec
 from harbor.lint.runner import lint_task, load_rules
 from harbor.models.trial.config import ServiceVolumeConfig
@@ -44,6 +45,20 @@ def _format_lint_finding(root: Path, finding: LintFinding) -> str:
             parts.append(str(finding.column))
     loc = f" {':'.join(parts)}" if parts else ""
     return f"lint [{finding.rule}]{loc}: {finding.message}"
+
+
+# Built-in Harbor lint rules run as gate pre-checks on every task. Exclude
+# unpinned-python-dependency because some pack and user Dockerfiles do not pin every pip package.
+BUILTIN_LINT_RULES: frozenset[str] = frozenset(
+    spec.value for spec in DEFAULT_RULES if spec != LintRule.UNPINNED_PYTHON_DEPENDENCY
+)
+
+
+def builtin_lint_reasons(task: Path) -> list[str]:
+    """Run Touchstone's selected Harbor built-in lint rules statically on ``task``."""
+    resolved = task.resolve()
+    findings = lint_task(resolved, selected_rules=set(BUILTIN_LINT_RULES))
+    return [_format_lint_finding(resolved, finding) for finding in findings]
 
 
 def _load_lint_dir(lint_dir: Path | None) -> tuple[RuleSpec, ...]:

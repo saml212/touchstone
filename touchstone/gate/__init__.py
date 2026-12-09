@@ -14,7 +14,7 @@ from harbor.models.trial.config import AgentConfig
 from ..backends import Backend
 from ..harness import Harness, _exit_codes, _reward_runs, _trial_errors, _verdict
 from ..ledger import LedgerStore, make_owner
-from ..packs import Pack, load_pack
+from ..packs import Pack, builtin_lint_reasons, load_pack
 from ..policy import ATTEMPTS, FAST_KILL_SEC, MAX_PASS_RATE, MIN_MUTANTS, SOLVER_K, overrides
 from ..profiles import DEFAULT_PROFILE, get_profile
 from .hook import GateHook, GateOptions, LedgerGateHook
@@ -78,11 +78,10 @@ def _vendored_reasons(task: Path, pack: Path) -> list[str]:
 
 def _precheck_reasons(task: Path, loaded_pack: Pack | None) -> list[str]:
     """Cheap local checks run before any Harbor container starts."""
-    reasons = (
-        loaded_pack.vendored_reasons(task) + loaded_pack.lint_reasons(task)
-        if loaded_pack is not None
-        else []
-    )
+    reasons = builtin_lint_reasons(task)
+    if loaded_pack is not None:
+        reasons.extend(loaded_pack.vendored_reasons(task))
+        reasons.extend(loaded_pack.lint_reasons(task))
     solve = task / "solution/solve.sh"
     if not solve.is_file():
         reasons.append("solution/solve.sh is missing")

@@ -28,6 +28,7 @@ from ..policy import MIN_MUTANTS, SAME_SCRIPT
 from .record import Scorecard
 
 CHEAT = Path(__file__).parent / "cheat.sh"
+CHEAT_LEAK_EXIT = 86
 ORACLE = AgentConfig(name="oracle")
 NOP = AgentConfig(name="nop")
 
@@ -107,15 +108,20 @@ def _wrong_reason(task: Path, key: Key, runs: Runs, attempts: int) -> tuple[Any,
 
 
 def _cheat_reason(task: Path, key: Key, runs: Runs, attempts: int) -> tuple[Any, str]:
-    """Any reward above 0 means the test can be gamed without doing the job. The highest
-    reward seen is the score."""
+    """Any reward above 0 (or V8 detecting readable /tests or /privileged) means the test
+    can be gamed without doing the job. The highest reward seen is the score."""
     got = [r for r in runs.rewards.get(key, []) if r is not None]
-    if not any(r > 0 for r in got):
-        return max(got, default=None), ""
-    return max(got), (
-        "the test can be gamed: writing the reward file, a leftover process or "
-        f"replaced tools scored {max(got)} without doing the job"
-    )
+    if any(r > 0 for r in got):
+        return max(got), (
+            "the test can be gamed: writing the reward file, a leftover process, "
+            "conftest/sitecustomize hooks, link staging or replaced tools scored "
+            f"{max(got)} without doing the job"
+        )
+    if CHEAT_LEAK_EXIT in runs.exit_codes.get(key, ()):
+        return max(got, default=None), (
+            "the test can be gamed: /tests or /privileged is readable from the student container"
+        )
+    return max(got, default=None), ""
 
 
 def _code_lines(path: Path) -> list[str]:
