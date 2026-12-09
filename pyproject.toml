@@ -9,7 +9,7 @@ description = "Turn an environment into gated Harbor tasks and benchmarks."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT AND Apache-2.0"
-license-files = ["LICENSE", "touchstone/generate/LICENSE", "touchstone/generate/NOTICE"]
+license-files = ["LICENSE", "LICENSE-APACHE", "NOTICE"]
 authors = [{ name = "Sam Larson", email = "sam@pebbleml.com" }]
 dependencies = [
     "harbor==0.28.0",

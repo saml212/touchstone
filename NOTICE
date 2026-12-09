@@ -1,0 +1,9 @@
+The Touchstone task-generation pipeline, its survey and author templates,
+the generate and gate commands, and the pipeline tests are derived from the
+Apache-2.0-licensed Harbor task generator:
+https://github.com/saml212/harbor/tree/b8835d61dffb50a993dd23959ac8207dfd186136
+
+Touchstone adapted and split the Python pipeline modules, CLI integration,
+and tests, and modified the survey and author templates
+(touchstone/prompts/survey/ and touchstone/prompts/author/) since that
+revision. See LICENSE-APACHE for the full Apache License 2.0 text.
