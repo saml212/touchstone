@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import socket
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -287,7 +286,6 @@ async def _finish_claimed_unit(
         )
         return "kept"
 
-    hb.renew_once(payload={"staged_tasks": [t.name for t in fenced], "host": socket.gethostname()})
     verdicts = await _gate.gate(
         fenced,
         ctx.eff_env_type,

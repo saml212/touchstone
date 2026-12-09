@@ -585,8 +585,8 @@ class TestGateLedgerWiring:
             assert "Dropped (ledger hit: solver):" in r2.output
             assert [k for k, _ in seen] == ["controls", "wrong", "cheat"]
 
-            # Running hard WITHOUT --probe-first uses a distinct gate_key, so gate runs again
-            # while solver still hits the solver ledger.
+            # Running hard WITHOUT --probe-first reuses BOTH gate and solver records (0 jobs),
+            # because committed gate records checked the exact same probes regardless of order.
             seen.clear()
             r3 = CliRunner().invoke(
                 app,
@@ -608,8 +608,8 @@ class TestGateLedgerWiring:
                 ],
             )
             assert r3.exit_code == 0, r3.output
-            assert "Kept (ledger hit: solver):" in r3.output
-            assert "solver" not in [k for k, _ in seen]
+            assert "Kept (ledger hit):" in r3.output
+            assert seen == []
 
     def test_static_precheck_under_ledger_runs_zero_harbor_jobs_and_omits_job_suffix(
         self, tmp_path: Path
@@ -919,7 +919,6 @@ class TestGenerateLedgerWiring:
             store = kwargs["ledger"]
             claimed = [r for r in store.list(kind="author") if r.status == "claimed"]
             assert len(claimed) == 1
-            assert "staged_tasks" in claimed[0].payload
             author_status_during_gate.append(claimed[0].status)
             return {t: {"kept": True, "rewards": {"oracle": 1.0, "nop": 0.0}} for t in tasks}
 

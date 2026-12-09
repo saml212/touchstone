@@ -116,7 +116,6 @@ def _claim_gate(task: Path, spec: GateRunSpec, arch: str) -> ClaimResult:
         red_team_model=(rt.model_name or "") if rt is not None else "",
         red_team_prompt=RED_TEAM_PROMPT if rt is not None else None,
         thresholds=overrides(min_mutants=spec.min_mutants),
-        probe_first=spec.probe_first,
     )
     return spec.ledger.try_claim(
         "gate",
@@ -125,9 +124,7 @@ def _claim_gate(task: Path, spec: GateRunSpec, arch: str) -> ClaimResult:
         DEFAULT_LEASE_TTL_SEC,
         arch=arch,
         backend=spec.backend.name,
-        satisfies=lambda r: gate_satisfies(
-            r, attempts=spec.attempts, stress=spec.stress, probe_first=spec.probe_first
-        ),
+        satisfies=lambda r: gate_satisfies(r, attempts=spec.attempts, stress=spec.stress),
     )
 
 
@@ -158,7 +155,6 @@ def _commit_model_free(
             "stress": spec.stress,
             "rewards": scores,
             "gate_job": gate_job,
-            "probe_first": spec.probe_first,
             **rt_meta,
         }
         if why:
@@ -309,12 +305,7 @@ async def _run_or_reuse_solver(
         arch=arch,
         backend=spec.backend.name,
         retry_failed=True,
-        satisfies=lambda r: solver_satisfies(
-            r,
-            solver_k=spec.solver_k,
-            max_pass_rate=spec.max_pass_rate,
-            fast_kill_sec=spec.fast_kill_sec,
-        ),
+        satisfies=lambda r: solver_satisfies(r, solver_k=spec.solver_k),
     )
     if claim.outcome == "already_done" and claim.record.status == "done":
         return _apply_cached_solver(task, spec.solver, claim.record, spec, card)
