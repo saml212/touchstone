@@ -7,9 +7,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from harbor.models.trial.config import (
-    AgentConfig,
-)
+from harbor.models.trial.config import AgentConfig
 
 from ..harness import (
     Harness,

@@ -12,9 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from harbor.models.trial.config import (
-    AgentConfig,
-)
+from harbor.models.trial.config import AgentConfig
 
 from ..author import ALTERNATE, mutants
 from ..harness import (

@@ -98,7 +98,7 @@ def _verdict(runs: list[float | None], want: float, attempts: int) -> tuple[Any,
     return score, ""
 
 
-def _trial_errors(result: Any) -> dict[tuple[Path, str], str]:
+def _trial_errors(result: Any) -> dict[Key, str]:
     return {
         _trial_key(trial): trial.exception_info.exception_message
         for trial in result.trial_results
@@ -115,10 +115,10 @@ def _read_exit_code(path: Path) -> int | str | None:
     return code or None
 
 
-def _exit_codes(result: Any) -> dict[tuple[Path, str], list[int | str]]:
+def _exit_codes(result: Any) -> dict[Key, list[int | str]]:
     """Non-zero exit codes of each trial's agent; Harbor's oracle writes
     agent/exit-code.txt in the trial directory when solve.sh exits non-zero."""
-    codes: dict[tuple[Path, str], list[int | str]] = {}
+    codes: dict[Key, list[int | str]] = {}
     for trial in result.trial_results:
         path = Path(unquote(urlparse(trial.trial_uri).path)) / "agent" / "exit-code.txt"
         if path.is_file() and (code := _read_exit_code(path)) is not None:

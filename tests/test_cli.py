@@ -176,3 +176,11 @@ class TestGenerateWiring:
         assert all(a.split("\n")[1] == f"Shape: {shape}" for a in addenda)
         assert gate.call_args.args[4]["survey"] == plan
         assert gate.call_args.args[7:] == (SOLVER, SOLVER_K, STRESS)
+
+
+def test_version_prints_the_installed_version():
+    from importlib.metadata import version
+
+    r = CliRunner().invoke(app, ["--version"])
+    assert r.exit_code == 0
+    assert version("touchstone-bench") in r.output
