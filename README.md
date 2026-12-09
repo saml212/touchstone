@@ -83,9 +83,10 @@ The output directory is a Harbor dataset:
 ## Make it yours
 
 - **Packs.** A pack directory can hold `environment/` (used when `-e` is omitted),
-  `survey.md` and `author.md` prompt overlays, and `tools/` grading libraries with
-  `.sha256` pins (see [`examples/pack-minimal/`](examples/pack-minimal/)). Pass `--pack DIR`
-  to `survey`, `generate`, or `gate`. See [docs/packs.md](docs/packs.md).
+  `survey.md` and `author.md` prompt overlays, `tools/` grading libraries with `.sha256`
+  pins, and optional static lint rules in `lint/` or `lint.py` (see
+  [`examples/pack-minimal/`](examples/pack-minimal/)). Pass `--pack DIR` to `survey`,
+  `generate`, or `gate`. See [docs/packs.md](docs/packs.md).
 - **Solver and agents.** Point `--solver-agent` and `--solver-model` (or
   `TOUCHSTONE_SOLVER_AGENT` / `TOUCHSTONE_SOLVER_MODEL`, or `[gate]` in `touchstone.toml`)
   at the model your benchmark should stay ahead of. Any agent flag accepts a Harbor agent

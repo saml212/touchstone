@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from harbor.lint.rules import RuleSpec
 from harbor.models.trial.config import AgentConfig
 
 from ..backends import Backend
@@ -50,6 +51,7 @@ class GateRunSpec:
     fast_kill_sec: float | None = FAST_KILL_SEC
     probe_first: bool = False
     keep_on_drop: bool = False
+    lint_rules: tuple[RuleSpec, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -149,7 +151,10 @@ async def _execute_model_free(
 ) -> tuple[Scorecard, str | None]:
     from . import _heavy_probe_steps, _precheck_reasons, _run_controls, _run_probe_steps
 
-    card = Scorecard(scores={task: {}}, reasons={task: _precheck_reasons(task, loaded_pack)})
+    card = Scorecard(
+        scores={task: {}},
+        reasons={task: _precheck_reasons(task, loaded_pack, spec.lint_rules)},
+    )
     ready = card.passing([task])
     gate_job = await _run_controls(ready, harness, card, spec.attempts)
     heavy = _heavy_probe_steps(spec.attempts, spec.stress, spec.min_mutants)
@@ -378,7 +383,10 @@ async def _run_probe_first_claimed(
 ) -> dict[str, Any]:
     from . import _heavy_probe_steps, _precheck_reasons, _run_controls, _run_probe_steps
 
-    card = Scorecard(scores={task: {}}, reasons={task: _precheck_reasons(task, loaded_pack)})
+    card = Scorecard(
+        scores={task: {}},
+        reasons={task: _precheck_reasons(task, loaded_pack, spec.lint_rules)},
+    )
     ready = card.passing([task])
     gate_job = await _run_controls(ready, harness, card, spec.attempts)
     if card.reasons[task]:

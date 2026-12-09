@@ -16,7 +16,7 @@ from touchstone.author import REQUIRED
 from touchstone.fence import _mounts, _snapshot_sound, fence
 from touchstone.gate import _vendored_reasons
 from touchstone.gate.probes import same_script
-from touchstone.packs import _pinned
+from touchstone.packs import _pinned, load_pack
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 
@@ -98,6 +98,25 @@ def test_pack_minimal_overlay_and_sha256_pins(tmp_path: Path) -> None:
     assert reward.read_text() == "1\n"
     assert check_json.grade_json(data, {"status": "pending"}, reward) == 0
     assert reward.read_text() == "0\n"
+
+
+def test_pack_minimal_lint_rule(tmp_path: Path) -> None:
+    pack = load_pack(EXAMPLES / "pack-minimal")
+    assert pack.lint_dir == (EXAMPLES / "pack-minimal" / "lint").resolve()
+    rules = pack.load_lint_rules()
+    assert [r.name for r in rules] == ["pack-minimal/no-todo"]
+
+    # Clean smoke task passes.
+    assert pack.lint_reasons(EXAMPLES / "count-the-lines", rules=rules) == []
+
+    # Task with TODO / FIXME in instruction.md fails with line numbers.
+    dirty = tmp_path / "dirty"
+    dirty.mkdir()
+    (dirty / "instruction.md").write_text("Step 1\nTODO: fill this in\nFIXME later\n")
+    reasons = pack.lint_reasons(dirty, rules=rules)
+    assert len(reasons) == 2
+    assert reasons[0].startswith("lint [pack-minimal/no-todo] instruction.md:2:")
+    assert reasons[1].startswith("lint [pack-minimal/no-todo] instruction.md:3:")
 
 
 def test_count_the_lines_smoke_task_is_ready_for_gate(tmp_path: Path) -> None:

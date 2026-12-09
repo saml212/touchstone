@@ -139,7 +139,13 @@ Stress = Annotated[
 ]
 PackOption = Annotated[
     Path | None,
-    Option("--pack", help="Pack directory (optional environment/, survey.md, author.md, tools/)."),
+    Option(
+        "--pack",
+        help=(
+            "Pack directory (optional environment/, survey.md, author.md, "
+            "tools/, lint/ or lint.py)."
+        ),
+    ),
 ]
 ProbeFirstOption = Annotated[
     bool,

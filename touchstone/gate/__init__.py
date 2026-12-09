@@ -4,11 +4,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
 from typing import Any
 
+from harbor.lint.rules import RuleSpec
 from harbor.models.trial.config import AgentConfig
 
 from ..backends import Backend
@@ -75,9 +76,24 @@ def _vendored_reasons(task: Path, pack: Path) -> list[str]:
     return load_pack(pack).vendored_reasons(task)
 
 
-def _precheck_reasons(task: Path, loaded_pack: Pack | None) -> list[str]:
+def _pack_precheck_reasons(
+    task: Path, loaded_pack: Pack | None, lint_rules: Sequence[RuleSpec]
+) -> list[str]:
+    if loaded_pack is None:
+        return []
+    reasons = loaded_pack.vendored_reasons(task)
+    if lint_rules:
+        reasons.extend(loaded_pack.lint_reasons(task, rules=lint_rules))
+    return reasons
+
+
+def _precheck_reasons(
+    task: Path,
+    loaded_pack: Pack | None,
+    lint_rules: Sequence[RuleSpec] = (),
+) -> list[str]:
     """Cheap local checks run before any Harbor container starts."""
-    reasons = loaded_pack.vendored_reasons(task) if loaded_pack is not None else []
+    reasons = _pack_precheck_reasons(task, loaded_pack, lint_rules)
     solve = task / "solution/solve.sh"
     if not solve.is_file():
         reasons.append("solution/solve.sh is missing")
@@ -190,6 +206,7 @@ def _check_gate_args(
 async def _run_gate_direct(
     tasks: list[Path],
     loaded_pack: Pack | None,
+    lint_rules: Sequence[RuleSpec],
     harness: Harness,
     *,
     record: dict[str, Any] | None,
@@ -206,7 +223,7 @@ async def _run_gate_direct(
 ) -> dict[Path, dict[str, Any]]:
     card = Scorecard(
         scores={t: {} for t in tasks},
-        reasons={t: _precheck_reasons(t, loaded_pack) for t in tasks},
+        reasons={t: _precheck_reasons(t, loaded_pack, lint_rules) for t in tasks},
     )
     ready = card.passing(tasks)
     gate_job = await _run_controls(ready, harness, card, attempts)
@@ -268,19 +285,19 @@ async def gate(
     owner: str | None = None,
 ) -> dict[Path, dict[str, Any]]:
     """Keep each task only if any pack library it vendors under tests/ is unchanged (given
-    a pack directory; see tools/<name>.sha256); in every one of `attempts` runs, oracle
-    exits 0, scores 1, nop scores 0 and nothing raises; the task's wrong attempt
-    (solution/wrong.sh, when present) exits 0 and scores 0; the generic cheat attempt
-    (cheat.sh) scores 0; no mutant (solution/mutants/*.sh, when present) scores above 0
-    and at least min_mutants run to the end; the alternate solution
-    (solution/alternate.sh, when present) scores 1; and the reference solution scores 1
-    on `stress` further runs. When a solver is given, run it sequentially up to `solver_k`
-    times, early-stopping and dropping any task that passes 2/2 cleanly under
-    `fast_kill_sec` seconds or exceeds `floor(solver_k * max_pass_rate)` passes. With
-    `probe_first`, run the solver before mutants, alternate.sh, and stress so easy duds
-    fail fast. With `keep_on_drop`, leave dropped task directories on disk instead of
-    deleting them (mutually exclusive with `failed_dir`). Write generation.json for each
-    kept task.
+    a pack directory; see tools/<name>.sha256) and any pack lint rules (lint/ or lint.py)
+    report no findings; in every one of `attempts` runs, oracle exits 0, scores 1, nop
+    scores 0 and nothing raises; the task's wrong attempt (solution/wrong.sh, when
+    present) exits 0 and scores 0; the generic cheat attempt (cheat.sh) scores 0; no
+    mutant (solution/mutants/*.sh, when present) scores above 0 and at least min_mutants
+    run to the end; the alternate solution (solution/alternate.sh, when present) scores 1;
+    and the reference solution scores 1 on `stress` further runs. When a solver is given,
+    run it sequentially up to `solver_k` times, early-stopping and dropping any task that
+    passes 2/2 cleanly under `fast_kill_sec` seconds or exceeds
+    `floor(solver_k * max_pass_rate)` passes. With `probe_first`, run the solver before
+    mutants, alternate.sh, and stress so easy duds fail fast. With `keep_on_drop`, leave
+    dropped task directories on disk instead of deleting them (mutually exclusive with
+    `failed_dir`). Write generation.json for each kept task.
     """
     _check_gate_args(
         tasks,
@@ -294,6 +311,7 @@ async def gate(
         keep_on_drop,
     )
     loaded_pack = load_pack(pack) if pack is not None else None
+    lint_rules = tuple(loaded_pack.load_lint_rules()) if loaded_pack is not None else ()
     harness = Harness(env_type, jobs_dir, quiet, concurrent, backend=backend)
     if ledger is not None:
         spec = GateRunSpec(
@@ -308,6 +326,7 @@ async def gate(
             fast_kill_sec=fast_kill_sec,
             probe_first=probe_first,
             keep_on_drop=keep_on_drop,
+            lint_rules=lint_rules,
             record=dict(record or {}),
             backend=harness.active_backend(),
             ledger=ledger,
@@ -317,6 +336,7 @@ async def gate(
     return await _run_gate_direct(
         tasks,
         loaded_pack,
+        lint_rules,
         harness,
         record=record,
         attempts=attempts,

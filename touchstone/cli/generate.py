@@ -14,6 +14,7 @@ from harbor.cli.utils import run_async
 from harbor.models.environment_type import EnvironmentType
 from harbor.models.trial.config import AgentConfig
 from pydantic import ValidationError
+from rich.markup import escape as _escape_markup
 from typer import Argument, Option
 
 from .. import author as _author
@@ -73,7 +74,8 @@ Verify tasks and keep only those that pass every gate rule (see docs/gate.md).
 \b
 Keep rules (every applicable check must pass):
   - Pre-checks (local, before any container): vendored --pack libraries match
-    tools/<name>.sha256, solution/solve.sh exists and is non-empty, and
+    tools/<name>.sha256, any --pack lint rules (lint/ or lint.py) report no
+    findings, solution/solve.sh exists and is non-empty, and
     solution/wrong.sh (if present) is non-empty.
   - Controls (--attempts runs): oracle exits 0 and scores 1, nop scores 0,
     nothing raises.
@@ -106,15 +108,20 @@ def _ledger_note(verdict: dict[str, Any]) -> str:
 def _format_verdict(task: Path, verdict: dict[str, Any]) -> str:
     note = _ledger_note(verdict)
     if verdict["kept"]:
-        return f"[blue]Kept{note}:[/blue] {task}"
+        return f"[blue]Kept{note}:[/blue] {_escape_markup(str(task))}"
     if verdict.get("busy"):
-        return f"[yellow]Skipped (busy):[/yellow] {task.name}: {verdict['reason']}"
+        return (
+            f"[yellow]Skipped (busy):[/yellow] {_escape_markup(task.name)}: "
+            f"{_escape_markup(str(verdict['reason']))}"
+        )
     details = [
         *(f"job: {verdict['job']}" for _ in (1,) if verdict.get("job")),
         *(f"moved to {verdict['moved_to']}" for _ in (1,) if verdict.get("moved_to")),
     ]
     suffix = f" ({'; '.join(details)})" if details else ""
-    return f"[red]Dropped{note}:[/red] {task.name}: {verdict['reason']}{suffix}"
+    name = _escape_markup(task.name)
+    reason = _escape_markup(str(verdict["reason"]))
+    return f"[red]Dropped{note}:[/red] {name}: {reason}{_escape_markup(suffix)}"
 
 
 def _report(verdicts: dict[Path, dict[str, Any]]) -> None:
