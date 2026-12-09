@@ -1,44 +1,10 @@
-"""Touchstone CLI: init, doctor, demo, serve, review, bench, jobs. Errors exit non-zero.
-
-The app object and shared version/skew helpers live here; each command lives in its own module
-(bench, doctor, review, survey, train) and binds onto `app`, imported at the bottom."""
+"""Touchstone CLI. Each command module binds onto `app`, imported at the bottom."""
 
 from __future__ import annotations
 
-import os
-import sqlite3
-from pathlib import Path
-
 import typer
 
-from .. import store
-from ..config import DEFAULT_DB, load_settings
-
-# _installed is used by cli.doctor via the package (`_cli._installed`) and patched there in tests.
-from ._common import _fail, _installed  # noqa: F401
-
-app = typer.Typer(add_completion=True)
-
-_LOOP = (
-    ("capture", "import touchstone; touchstone.trace()  (or touchstone demo)"),
-    ("bench", "touchstone bench -m <provider/model>"),
-    ("review", "touchstone serve  /  touchstone review"),
-)
-_EMPTY_SIGNALS = {"episodes": 0, "rooms": 0}
-
-
-def _next_step() -> str:
-    """This project's one next move — the same hint the Overview page shows."""
-    from ..overview import next_step, project_signals
-
-    settings = load_settings()
-    if not settings.db.exists():  # a bare `touchstone` must not create a database
-        return next_step(_EMPTY_SIGNALS)
-    conn = store.connect(settings.db_path)
-    try:
-        return next_step(project_signals(conn))
-    finally:
-        conn.close()
+app = typer.Typer(add_completion=False, no_args_is_help=True)
 
 
 def _package_version() -> str:
@@ -57,166 +23,13 @@ def _version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
-# Distribution names touchstone has shipped under (the example locked the old `touchstone`).
-_DIST_NAMES = ("touchstone-bench", "touchstone")
-
-
-def _version_key(v: str) -> tuple:
-    """A comparable tuple from a dotted version, digits only ('0.1.10' -> (0, 1, 10))."""
-    out = []
-    for part in v.split("."):
-        digits = "".join(c for c in part if c.isdigit())
-        out.append(int(digits) if digits else 0)
-    return tuple(out)
-
-
-def _uv_tool_version() -> str | None:
-    """The newest touchstone-bench installed as a uv tool on this machine, or None. Best effort: a
-    1 s timeout, and uv missing / no tool / a parse failure all read as None (skip silently)."""
-    import shutil
-    import subprocess
-
-    if not shutil.which("uv"):
-        return None
-    try:
-        proc = subprocess.run(["uv", "tool", "list"], capture_output=True, text=True, timeout=1)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    versions = []
-    for line in proc.stdout.splitlines() if proc.returncode == 0 else []:
-        parts = line.split()
-        if len(parts) >= 2 and parts[0] in _DIST_NAMES and parts[1].startswith("v"):
-            versions.append(parts[1][1:])
-    return max(versions, key=_version_key) if versions else None
-
-
-def _tool_skew_note() -> None:
-    """One line when the touchstone-bench you're running (from a project venv) is older than the
-    newest installed as a uv tool — the stranger's `uv run touchstone` was 0.1.3 while the tool was
-    0.1.5. Suggest refreshing the project's lock; silent when they match or uv tool is absent."""
-    tool = _uv_tool_version()
-    running = _package_version()
-    if tool and _version_key(running) < _version_key(tool):
-        typer.echo(f"Note: touchstone-bench {tool} is installed as a uv tool; you are running "
-                   f"{running} here (uv lock --upgrade-package touchstone-bench).", err=True)
-
-
-@app.callback(invoke_without_command=True)
+@app.callback()
 def main(
-    ctx: typer.Context,
-    version: bool = typer.Option(  # noqa: ARG001 — consumed eagerly by the callback
+    version: bool = typer.Option(  # noqa: ARG001 - consumed eagerly by the callback
         None, "--version", callback=_version_callback, is_eager=True,
         help="Print the version and exit."),
-    debug: bool = typer.Option(False, "--debug", help="Show full tracebacks on error."),
 ) -> None:
-    """Touchstone — turn your running agent into a benchmark, review it, train on it."""
-    if debug:
-        os.environ["TOUCHSTONE_DEBUG"] = "1"
-    _tool_skew_note()
-    if ctx.invoked_subcommand is not None:
-        return
-    typer.echo("Touchstone — the loop:")
-    for i, (label, cmd) in enumerate(_LOOP, 1):
-        typer.echo(f"  {i}. {label:9} {cmd}")
-    typer.echo(f"\nNext: {_next_step()}")
-
-TOML_TEMPLATE = f"""# Touchstone config. Keys above a [table] header are top-level.
-db_path = "{DEFAULT_DB}"
-provider = "scripted"
-agent_provider = "claude-cli"   # surveys and reviews: claude-cli | codex-cli | openai:<m>
-# keychain_prefix = "touchstone-"   # Keychain items <prefix>openai-api-key / anthropic-api-key
-{{keychain_prefix}}
-[speech]
-mode = "auto"                  # auto | local | realtime (auto = realtime when a key resolves)
-stt = "none"
-tts = "browser"
-
-[survey]
-provider = "claude-cli"        # read-only code-mapping agent: claude-cli | codex-cli
-# model = ""                     # provider default when empty
-fidelity_threshold = 0.8       # a simulator below this is flagged, never silently used
-names = []                     # full names to scrub from recordings before they enter files
-
-[harbor]
-# survey (its gate + baseline), bench, and train run in Docker. No daemon on this machine?
-# Name a host you can ssh to and everything runs there instead:
-# host = "my-build-box"
-# remote_root = "/srv/touchstone"
-"""
+    """Turn an environment into gated Harbor tasks."""
 
 
-@app.command()
-def init(
-    path: str = typer.Option("touchstone.toml", help="Config file to write."),
-    keychain_prefix: str = typer.Option(
-        None, "--keychain-prefix",
-        help="Pin the macOS Keychain service prefix (default: touchstone-).",
-    ),
-) -> None:
-    """Write touchstone.toml and create the .touchstone/ db directory."""
-    cfg = Path(path)
-    if cfg.exists():
-        typer.echo(f"{cfg} already exists; leaving it untouched.")
-    else:
-        prefix_line = f'keychain_prefix = "{keychain_prefix}"\n' if keychain_prefix else ""
-        cfg.write_text(TOML_TEMPLATE.format(keychain_prefix=prefix_line), encoding="utf-8")
-        typer.echo(f"wrote {cfg}")
-    settings = load_settings(cfg)
-    try:
-        store.connect(settings.db_path).close()
-    except (OSError, sqlite3.Error) as exc:
-        _fail(f"cannot open database: {exc}")
-    typer.echo(f"initialized db at {settings.db}")
-
-
-@app.command()
-def version() -> None:
-    """Print the installed Touchstone version."""
-    typer.echo(_package_version())
-
-
-@app.command()
-def demo(
-    n: int = typer.Option(30, help="Number of episodes to generate."),
-    db: str = typer.Option(None, help="Override db path."),
-) -> None:
-    """Run the built-in scripted support agent and capture real episodes."""
-    import touchstone
-
-    from ..demo import run_demo
-
-    settings = load_settings()
-    db_path = db or settings.db_path
-    touchstone.trace(db_path)
-    run_demo(n=n)
-    conn = store.connect(db_path)
-    episodes = store.list_episodes(conn)
-    resolved = len(store.list_episodes(conn, "resolved"))
-    spans = sum(len(store.list_spans(conn, e.id)) for e in episodes)
-    conn.close()
-    typer.echo(
-        f"captured {len(episodes)} episodes ({resolved} resolved), {spans} spans in {settings.db}"
-    )
-
-
-@app.command()
-def serve(
-    host: str = typer.Option("127.0.0.1", help="Bind host."),
-    port: int = typer.Option(8765, help="Bind port."),
-) -> None:
-    """Run the local UI: overview, tasks, trials, review room, train."""
-    from ._common import _build_server
-
-    typer.echo(f"Touchstone UI on http://{host}:{port}")
-    _build_server(host, port).run()
-
-
-# Register the remaining top-level commands. Imported last so `app` and the shared helpers above
-# already exist when each module binds onto them. The doctor rows are re-exported for callers that
-# reach them by name (e.g. tests) now that the command lives in its own module.
-from . import bench, doctor, generate, review, survey, train  # noqa: E402,F401
-from .doctor import (  # noqa: E402,F401
-    _docker_row,
-    _harbor_host_docker_row,
-    _harbor_host_row,
-)
+from . import generate  # noqa: E402,F401
