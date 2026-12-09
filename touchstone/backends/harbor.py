@@ -22,6 +22,7 @@ PRIVILEGED_IMPORT_PATH = "touchstone.backends.privileged:PrivilegedUploadEnviron
 AGY_HOST_IMPORT_PATH = "touchstone.agents.agy_host:AgyHost"
 _GRAVITON_RE = re.compile(r"^(?:a1|[a-z]+\d+g)")
 _DEFAULT_EC2_INSTANCE_TYPE = "m7i-flex.large"
+EC2_START_TIMEOUT_MULTIPLIER = 8.0
 _ARCH_TOKENS = frozenset({"amd64", "x86_64", "x64", "arm64", "aarch64", "arm64v8"})
 
 
@@ -115,6 +116,13 @@ class HarborBackend:
         # Touchstone terminates every EC2 instance a run launched when the run ends;
         # keep_instances = true in [backend.ec2] leaves them for debugging.
         self.keep_instances: bool = bool(opts.pop("keep_instances", False))
+        # An EC2 trial boots a VM and installs Docker before the task's own build starts,
+        # so the task's build_timeout_sec is stretched by this factor there.
+        is_ec2 = env_type == EnvironmentType.EC2
+        default_multiplier = EC2_START_TIMEOUT_MULTIPLIER if is_ec2 else None
+        self.start_timeout_multiplier: float | None = opts.pop(
+            "start_timeout_multiplier", default_multiplier
+        )
         self._env_kwargs: dict[str, Any] = opts
         self._cached_arch: str | None = None
         self._runner = runner
@@ -214,6 +222,8 @@ class HarborBackend:
             updates["kwargs"] = merged_kwargs
 
         prepared.environment = prepared.environment.model_copy(update=updates)
+        if prepared.environment_build_timeout_multiplier is None:
+            prepared.environment_build_timeout_multiplier = self.start_timeout_multiplier
         return prepared
 
     async def run(self, config: JobConfig) -> tuple[Path, JobResult]:

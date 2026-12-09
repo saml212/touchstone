@@ -99,3 +99,10 @@ def test_a_failed_check_for_leftovers_names_the_run_and_keeps_the_jobs_error(mon
     with pytest.raises(RuntimeError, match="trial crashed"):
         asyncio.run(backend.run(_config()))
     assert "Terminate any instance tagged touchstone:run=" in capsys.readouterr().out
+
+
+def test_ec2_stretches_the_start_timeout_unless_the_job_sets_one():
+    backend = HarborBackend(EnvironmentType.EC2, {"region": "us-west-2", "ami_id": "ami-1"})
+    assert backend._prepare_config(_config()).environment_build_timeout_multiplier == 8.0
+    own = _config().model_copy(update={"environment_build_timeout_multiplier": 2.0})
+    assert backend._prepare_config(own).environment_build_timeout_multiplier == 2.0
