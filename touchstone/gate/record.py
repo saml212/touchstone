@@ -88,8 +88,16 @@ def move_failed(task: Path, failed_dir: Path) -> Path:
     return dest
 
 
-def _dispose_failed(task: Path, why: str, job: str, failed_dir: Path | None) -> dict[str, Any]:
+def _dispose_failed(
+    task: Path,
+    why: str,
+    job: str | None,
+    failed_dir: Path | None,
+    keep_on_drop: bool = False,
+) -> dict[str, Any]:
     verdict: dict[str, Any] = {"kept": False, "reason": why, "job": job}
+    if keep_on_drop:
+        return verdict
     if failed_dir is None:
         shutil.rmtree(task)
     else:
@@ -136,15 +144,19 @@ def _apply_gate_verdicts(
     record: dict[str, Any],
     failed_dir: Path | None = None,
     gate_policy: dict[str, int] | None = None,
+    keep_on_drop: bool = False,
 ) -> dict[Path, dict[str, Any]]:
-    """Delete failed tasks (or move them into failed_dir). For a kept one, write
-    generation.json (what an earlier gate run recorded stays unless this run measured
-    it again) and publish the checks and solve rates in task.toml."""
+    """Delete failed tasks (or move them into failed_dir, or leave them on disk when
+    keep_on_drop is True). For a kept one, write generation.json (what an earlier gate
+    run recorded stays unless this run measured it again) and publish the checks and
+    solve rates in task.toml."""
     verdicts: dict[Path, dict[str, Any]] = {}
     for task in tasks:
         why, scores = "; ".join(card.reasons[task]), card.scores[task]
         if why:
-            verdicts[task] = _dispose_failed(task, why, record["gate_job"], failed_dir)
+            verdicts[task] = _dispose_failed(
+                task, why, record["gate_job"], failed_dir, keep_on_drop=keep_on_drop
+            )
             continue
         manifest, rates = _merge_manifest(task, record, scores, gate_policy or {})
         (task / "generation.json").write_text(json.dumps(manifest, indent=2))

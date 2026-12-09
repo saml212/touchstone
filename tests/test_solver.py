@@ -10,13 +10,16 @@ import pytest
 from fakes import _solver_create, _task, _trial
 from harbor.job import Job
 
+from touchstone.agents import agent_config
 from touchstone.gate import gate
-from touchstone.policy import SOLVER, SOLVER_K
+from touchstone.policy import MAX_PASS_RATE, SOLVER_K
+
+SOLVER = agent_config("terminus-2", "test-model")
 
 
 class TestSolverFilter:
     @pytest.mark.asyncio
-    async def test_drops_a_task_the_solver_passes_every_run(self, tmp_path):
+    async def test_drops_2_of_3_early_and_keeps_1_of_3(self, tmp_path):
         easy, hard, broken = (_task(tmp_path, n) for n in ("easy", "hard", "broken"))
         controls = [
             _trial(t, a, r)
@@ -25,42 +28,208 @@ class TestSolverFilter:
         ] + [_trial(broken, "oracle", 0.0), _trial(broken, "nop", 0.0)]
         seen = []
         create = _solver_create(
-            tmp_path, controls, {"easy": [1.0] * 3, "hard": [1.0, 0.0, None]}, seen
+            tmp_path,
+            controls,
+            {"easy": [1.0, 1.0, 0.0], "hard": [1.0, 0.0, 0.0]},
+            seen,
         )
         with patch.object(Job, "create", create):
             verdicts = await gate(
                 [easy, hard, broken], "docker", tmp_path / "jobs", True, solver=SOLVER
             )
-        solver_job = seen[-1]
-        assert solver_job.n_samples == SOLVER_K == 3
-        assert solver_job.agents[0].model_name == "deepseek/deepseek-v4-pro"
-        assert [t.path.name for t in solver_job.tasks] == ["easy", "hard"]
+        solver_jobs = [c for c in seen if c.agents[0].name == "terminus-2"]
+        assert len(solver_jobs) == SOLVER_K == 3
+        assert all(j.n_samples == 1 for j in solver_jobs)
+        assert solver_jobs[0].agents[0].model_name == "test-model"
+        # easy hit 2 passes on round 2 (> floor(3 * 0.34) = 1), so round 3 runs only hard.
+        assert [[t.path.name for t in j.tasks] for j in solver_jobs] == [
+            ["easy", "hard"],
+            ["easy", "hard"],
+            ["hard"],
+        ]
         assert verdicts[easy]["reason"].startswith(
-            "too easy: terminus-2 deepseek/deepseek-v4-pro passed 3 of 3 runs"
+            "too easy: terminus-2 test-model passed 2 of 2 runs (max 1 of 3;"
         )
         assert not easy.exists()
+        assert verdicts[hard]["kept"]
         assert verdicts[hard]["rewards"]["solver_passes"] == 1
         record = json.loads((hard / "generation.json").read_text())
         assert record["rewards"]["solver_passes"] == 1
         assert record["solver"] == {
             "agent": "terminus-2",
-            "model": "deepseek/deepseek-v4-pro",
+            "model": "test-model",
             "k": 3,
+            "max_pass_rate": MAX_PASS_RATE,
         }
         assert record["solver_job"] == str(tmp_path / "jobs" / "terminus-2")
+        assert len(record["solver_jobs"]) == 3
 
     @pytest.mark.asyncio
-    async def test_solver_k_sets_the_runs_and_the_bar(self, tmp_path):
-        task = _task(tmp_path, "t")
+    async def test_drops_2_of_3_on_final_round(self, tmp_path):
+        task = _task(tmp_path, "two-of-three")
         controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
         seen = []
-        create = _solver_create(tmp_path, controls, {"t": [1.0] * 4 + [0.0]}, seen)
+        create = _solver_create(
+            tmp_path, controls, {"two-of-three": [1.0, 0.0, 1.0]}, seen
+        )
+        with patch.object(Job, "create", create):
+            verdicts = await gate([task], "docker", None, True, solver=SOLVER)
+        solver_jobs = [c for c in seen if c.agents[0].name == "terminus-2"]
+        assert len(solver_jobs) == 3
+        assert not verdicts[task]["kept"]
+        assert verdicts[task]["reason"].startswith(
+            "too easy: terminus-2 test-model passed 2 of 3 runs (max 1 of 3;"
+        )
+        assert not task.exists()
+
+    @pytest.mark.asyncio
+    async def test_solver_k_and_max_pass_rate_set_the_runs_and_early_stop_bar(
+        self, tmp_path
+    ):
+        drop_task, keep_task = _task(tmp_path, "drop"), _task(tmp_path, "keep")
+        controls = [
+            _trial(t, a, r)
+            for t in (drop_task, keep_task)
+            for a, r in (("oracle", 1.0), ("nop", 0.0))
+        ]
+        seen = []
+        # k=5, max_pass_rate=0.4 -> floor(5 * 0.4) = 2 allowed passes; 3rd pass stops early.
+        create = _solver_create(
+            tmp_path,
+            controls,
+            {
+                "drop": [1.0, 0.0, 1.0, 1.0, 0.0],
+                "keep": [0.0, 1.0, 0.0, 1.0, 0.0],
+            },
+            seen,
+        )
         with patch.object(Job, "create", create):
             verdicts = await gate(
-                [task], "docker", None, True, solver=SOLVER, solver_k=5
+                [drop_task, keep_task],
+                "docker",
+                None,
+                True,
+                solver=SOLVER,
+                solver_k=5,
+                max_pass_rate=0.4,
             )
-        assert seen[-1].n_samples == 5
-        assert verdicts[task]["kept"] and verdicts[task]["rewards"]["solver_passes"] == 4
+        solver_jobs = [c for c in seen if c.agents[0].name == "terminus-2"]
+        assert len(solver_jobs) == 5
+        assert [[t.path.name for t in j.tasks] for j in solver_jobs] == [
+            ["drop", "keep"],
+            ["drop", "keep"],
+            ["drop", "keep"],
+            ["drop", "keep"],
+            ["keep"],
+        ]
+        assert not verdicts[drop_task]["kept"]
+        assert "passed 3 of 4 runs (max 2 of 5;" in verdicts[drop_task]["reason"]
+        assert verdicts[keep_task]["kept"]
+        assert verdicts[keep_task]["rewards"]["solver_passes"] == 2
+
+    @pytest.mark.asyncio
+    async def test_fast_kill_drops_2_of_2_clean_passes_under_threshold(self, tmp_path):
+        fast, slow, mixed = (_task(tmp_path, n) for n in ("fast", "slow", "mixed"))
+        controls = [
+            _trial(t, a, r)
+            for t in (fast, slow, mixed)
+            for a, r in (("oracle", 1.0), ("nop", 0.0))
+        ]
+        seen = []
+        # k=6, max_pass_rate=0.34 -> max_passes=2. fast passes 2/2 in <1500s -> killed on
+        # round 2; slow passes 2/2 with one >=1500s -> continues and keeps at 2/6;
+        # mixed fails round 1 then passes 2 fast runs -> not 2/2, keeps at 2/6.
+        create = _solver_create(
+            tmp_path,
+            controls,
+            {
+                "fast": [(1.0, None, 600.0), (1.0, None, 1499.0), 0.0, 0.0, 0.0, 0.0],
+                "slow": [
+                    (1.0, None, 600.0),
+                    (1.0, None, 1500.0),
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+                "mixed": [
+                    (0.0, None, 300.0),
+                    (1.0, None, 200.0),
+                    (1.0, None, 200.0),
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+            },
+            seen,
+        )
+        with patch.object(Job, "create", create):
+            verdicts = await gate(
+                [fast, slow, mixed],
+                "docker",
+                None,
+                True,
+                solver=SOLVER,
+                solver_k=6,
+                max_pass_rate=0.34,
+                fast_kill_sec=1500.0,
+            )
+        solver_jobs = [c for c in seen if c.agents[0].name == "terminus-2"]
+        assert len(solver_jobs) == 6
+        assert [t.path.name for t in solver_jobs[1].tasks] == ["fast", "slow", "mixed"]
+        assert [t.path.name for t in solver_jobs[2].tasks] == ["slow", "mixed"]
+        assert not verdicts[fast]["kept"]
+        assert verdicts[fast]["reason"].startswith(
+            "too easy: terminus-2 test-model passed 2 of 2 runs under 1500s (fast-kill;"
+        )
+        assert verdicts[slow]["kept"] and verdicts[slow]["rewards"]["solver_passes"] == 2
+        assert verdicts[mixed]["kept"] and verdicts[mixed]["rewards"]["solver_passes"] == 2
+
+    @pytest.mark.asyncio
+    async def test_fast_kill_falls_back_to_trial_timestamps_and_can_be_disabled(
+        self, tmp_path
+    ):
+        task1, task2 = _task(tmp_path, "fallback"), _task(tmp_path, "disabled")
+        c1 = [_trial(task1, "oracle", 1.0), _trial(task1, "nop", 0.0)]
+        seen1 = []
+        trials1 = [
+            _trial(task1, "terminus-2", 1.0, duration_sec=500.0, timing_field="trial"),
+            _trial(task1, "terminus-2", 1.0, duration_sec=400.0, timing_field="trial"),
+        ]
+        with patch.object(
+            Job, "create", _solver_create(tmp_path, c1, {"fallback": trials1}, seen1)
+        ):
+            v1 = await gate([task1], "docker", None, True, solver=SOLVER, solver_k=6)
+        assert not v1[task1]["kept"] and "fast-kill" in v1[task1]["reason"]
+        assert len([c for c in seen1 if c.agents[0].name == "terminus-2"]) == 2
+
+        c2 = [_trial(task2, "oracle", 1.0), _trial(task2, "nop", 0.0)]
+        seen2 = []
+        runs2 = [(1.0, None, 10.0), (1.0, None, 10.0), 0.0, 0.0, 0.0, 0.0]
+        with patch.object(
+            Job, "create", _solver_create(tmp_path, c2, {"disabled": runs2}, seen2)
+        ):
+            v2 = await gate(
+                [task2],
+                "docker",
+                None,
+                True,
+                solver=SOLVER,
+                solver_k=6,
+                fast_kill_sec=0,
+            )
+        assert v2[task2]["kept"]
+        assert len([c for c in seen2 if c.agents[0].name == "terminus-2"]) == 6
+
+    @pytest.mark.asyncio
+    async def test_rejects_invalid_max_pass_rate_and_fast_kill_sec(self, tmp_path):
+        task = _task(tmp_path, "t")
+        with pytest.raises(ValueError, match="max_pass_rate"):
+            await gate([task], "docker", None, True, max_pass_rate=1.5)
+        with pytest.raises(ValueError, match="max_pass_rate"):
+            await gate([task], "docker", None, True, max_pass_rate=-0.1)
+        with pytest.raises(ValueError, match="fast_kill_sec"):
+            await gate([task], "docker", None, True, fast_kill_sec=-1)
 
     @pytest.mark.asyncio
     async def test_no_solver_job_without_a_solver_or_survivors(self, tmp_path):
@@ -307,47 +476,44 @@ class TestSolverFilter:
             await gate([task], "docker", None, True, solver=SOLVER)
 
     @pytest.mark.asyncio
-    async def test_drops_tasks_without_a_clean_solver_failure_on_errors_or_missing_runs(
+    async def test_drops_tasks_without_enough_clean_solver_failures_on_errors_or_missing_runs(
         self, tmp_path
     ):
-        partial, errored, short = (
-            _task(tmp_path, n) for n in ("partial", "errored", "short")
+        partial, errored, short, ok = (
+            _task(tmp_path, n) for n in ("partial", "errored", "short", "ok")
         )
         controls = [
             _trial(t, a, r)
-            for t in (partial, errored, short)
+            for t in (partial, errored, short, ok)
             for a, r in (("oracle", 1.0), ("nop", 0.0))
         ]
-        solver_trials = [
-            _trial(partial, "terminus-2", 1.0),
-            _trial(partial, "terminus-2", 1.0),
-            _trial(partial, "terminus-2", None, "429 rate limited"),
-            _trial(errored, "terminus-2", None, "tmux failed"),
-            _trial(errored, "terminus-2", None, "tmux failed"),
-            _trial(errored, "terminus-2", None, "tmux failed"),
-            _trial(short, "terminus-2", 1.0),
-            _trial(short, "terminus-2", 1.0),
-        ]
-
-        async def create(config):
-            trials = (
-                controls * config.n_samples
-                if config.agents[0].name == "oracle"
-                else solver_trials
-            )
-            return NS(
-                job_dir=tmp_path / "j",
-                run=AsyncMock(return_value=NS(trial_results=trials)),
-            )
+        seen = []
+        # k=3, max_pass_rate=0.34 -> max_passes=1 -> need at least 2 clean failures.
+        # partial has 1 pass, 1 failure, 1 error -> cannot guarantee <=1/3 -> drops with error.
+        # errored has 3 errors -> drops with error.
+        # short has 1 pass, 1 failure, 1 missing -> drops with graded count.
+        # ok has 2 clean failures and 1 error -> guaranteed <=1/3 -> kept.
+        create = _solver_create(
+            tmp_path,
+            controls,
+            {
+                "partial": [1.0, 0.0, (None, "429 rate limited")],
+                "errored": [(None, "tmux failed")] * 3,
+                "short": [1.0, 0.0, "missing"],
+                "ok": [0.0, 0.0, (None, "transient")],
+            },
+            seen,
+        )
 
         with patch.object(Job, "create", create):
             verdicts = await gate(
-                [partial, errored, short], "docker", None, True, solver=SOLVER
+                [partial, errored, short, ok], "docker", None, True, solver=SOLVER
             )
         assert verdicts[partial]["reason"].startswith("solver raised: 429 rate limited")
         assert verdicts[errored]["reason"].startswith("solver raised: tmux failed")
         assert verdicts[short]["reason"].startswith("solver graded only 2 of 3 runs")
         assert not partial.exists() and not errored.exists() and not short.exists()
+        assert verdicts[ok]["kept"] and verdicts[ok]["rewards"]["solver_passes"] == 0
 
     @pytest.mark.asyncio
     async def test_uses_import_path_when_solver_name_is_unset(self, tmp_path):
@@ -360,6 +526,7 @@ class TestSolverFilter:
             for a, r in (("oracle", 1.0), ("nop", 0.0))
         ]
         solver = AgentConfig(import_path="pkg.mod:CustomSolver", model_name="m")
+        queues = {"easy": [1.0, 1.0, 1.0], "hard": [0.0, 0.0, 0.0]}
 
         async def create(config):
             if config.agents[0].name == "oracle":
@@ -371,14 +538,10 @@ class TestSolverFilter:
                         trial_name=f"{t.path.name}__custom",
                         trial_uri="file:///nonexistent",
                         config=NS(task=NS(path=t.path), agent=NS(name=None)),
-                        verifier_result=NS(rewards={"reward": r}),
+                        verifier_result=NS(rewards={"reward": queues[t.path.name].pop(0)}),
                         exception_info=None,
                     )
-                    for t, rewards in (
-                        (config.tasks[0], [1.0] * 3),
-                        (config.tasks[1], [0.0] * 3),
-                    )
-                    for r in rewards
+                    for t in config.tasks
                 ]
             return NS(
                 job_dir=tmp_path / "j",
@@ -388,7 +551,7 @@ class TestSolverFilter:
         with patch.object(Job, "create", create):
             verdicts = await gate([easy, hard], "docker", None, True, solver=solver)
         assert verdicts[easy]["reason"].startswith(
-            "too easy: pkg.mod:CustomSolver m passed 3 of 3 runs"
+            "too easy: pkg.mod:CustomSolver m passed 2 of 2 runs (max 1 of 3;"
         )
         record = json.loads((hard / "generation.json").read_text())
         assert record["solver"]["agent"] == "pkg.mod:CustomSolver"

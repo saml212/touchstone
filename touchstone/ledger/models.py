@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import socket
 import uuid
@@ -122,20 +123,71 @@ class ClaimResult:
 SatisfiesFn = Callable[[LedgerRecord], bool]
 
 
-def gate_satisfies(record: LedgerRecord, *, attempts: int, stress: int) -> bool:
+def _probe_first_matches(payload: Mapping[str, Any], probe_first: bool | None) -> bool:
+    return (
+        probe_first is None
+        or "probe_first" not in payload
+        or bool(payload["probe_first"]) == bool(probe_first)
+    )
+
+
+def gate_satisfies(
+    record: LedgerRecord,
+    *,
+    attempts: int,
+    stress: int,
+    probe_first: bool | None = None,
+) -> bool:
     """Return True if a completed gate record satisfies the requested strength."""
     if record.status != "done" or record.payload.get("kept") is not True:
+        return False
+    if not _probe_first_matches(record.payload, probe_first):
         return False
     rec_attempts = int(record.payload.get("attempts", 0))
     rec_stress = int(record.payload.get("stress", 0))
     return rec_attempts >= attempts and rec_stress >= stress
 
 
-def solver_satisfies(record: LedgerRecord, *, solver_k: int) -> bool:
-    """Return True if a completed solver record satisfies the requested ``solver_k``."""
+def _norm_fast_kill(value: float | None) -> float:
+    return float(value) if value else 0.0
+
+
+def _solver_rate_matches(
+    payload: Mapping[str, Any], rec_k: int, solver_k: int, max_pass_rate: float | None
+) -> bool:
+    if max_pass_rate is None:
+        return True
+    if "max_pass_rate" in payload and float(payload["max_pass_rate"]) != float(max_pass_rate):
+        return False
+    if rec_k > solver_k and not payload.get("too_easy"):
+        allowed = math.floor(solver_k * max_pass_rate + 1e-12)
+        return int(payload.get("passes", 0)) <= allowed
+    return True
+
+
+def _solver_fast_kill_matches(payload: Mapping[str, Any], fast_kill_sec: float | None) -> bool:
+    if fast_kill_sec is None or "fast_kill_sec" not in payload:
+        return True
+    return _norm_fast_kill(payload["fast_kill_sec"]) == _norm_fast_kill(fast_kill_sec)
+
+
+def solver_satisfies(
+    record: LedgerRecord,
+    *,
+    solver_k: int,
+    max_pass_rate: float | None = None,
+    fast_kill_sec: float | None = None,
+) -> bool:
+    """Return True if a completed solver record satisfies the requested ``solver_k`` and
+    solver-filter thresholds."""
     if record.status != "done" or record.payload.get("error") is not None:
         return False
-    return int(record.payload.get("k", 0)) >= solver_k
+    rec_k = int(record.payload.get("k", 0))
+    if rec_k < solver_k:
+        return False
+    return _solver_rate_matches(
+        record.payload, rec_k, solver_k, max_pass_rate
+    ) and _solver_fast_kill_matches(record.payload, fast_kill_sec)
 
 
 class LedgerStore(Protocol):

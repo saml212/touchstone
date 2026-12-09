@@ -6,24 +6,35 @@ the environment definition at /privileged/environment, a numeric grading helper 
 /privileged/helpers/scigrade.py, and any extra material at /privileged/material. The
 student gets only what the environment exposes at runtime.
 
-What makes a good task. The job is one a real user of the software would ask for. It takes
-several different operations (at least three that change or decide something) and turns on
-a rule: a condition the system enforces or its users must follow, which makes the obvious
-sequence of steps wrong or incomplete. It has one correct end state. It should be hard
-enough that a capable agent often fails on the first try. The difficulty comes from the
-number of operations, from the rule, and from the investigation a real request needs (the
-student must find which records, which cause, which constraint applies), never from a fact
-the student cannot discover, or a check on something the instruction does not say.
+What makes a good task. The job is real engineering, operations, or research work a team
+would pay for. Build tasks that capable agents often fail on the first try through genuine
+technical depth. Anchor every task in one of four hard-work shapes:
+- Coupled multi-gate synthesis: a build, numerical solver, or pipeline where several
+  constraints interact (determinism, caching, conservation, accuracy, parallel parity), so
+  fixing one gate blindly breaks another.
+- Performance and correctness under an SLO: a live or constrained service that must
+  preserve data and satisfy explicit latency, error-rate, or work-count bounds at the same
+  time.
+- Multi-artifact noisy forensics and triage: large, noisy logs, packet captures, or
+  artifacts where the student correlates signals across sources, separates real faults
+  from benign activity, remediates cleanly, and builds generalizable detection.
+- Coupled multi-invariant state machines: interacting services, configs, or state graphs
+  (networking, policies, replication, IaC state) where several invariants must hold
+  together across reloads and restarts.
+Every required fact and threshold must be discoverable through the system or stated in
+instruction.md.
 
-Reading is not difficulty. The student reads a whole file in seconds and knows how the
-framework's own code is normally written, so a fault that shows when one file is read
-against that pattern is fixed in minutes, however many you plant; a strong model fixed three
-such faults in one file in seven minutes. Make the work something reading cannot replace:
-a fault that shows only in a regime the student must find by experiment (a long run, a
-particular load, geometry or timing), a fault in how several components act together, a
-first obvious fix that the task's own data shows to be incomplete, or a result that rests
-on several independent properties each easy to get subtly wrong. Each must still show in
-something the student can run. Leave no comment, note or log that names the shortcut.
+Design for experiment and investigation. A capable agent reads a whole file in seconds and
+recognizes standard patterns right away. Plant faults that show only when the student
+runs experiments, measures behavior across regimes (load, geometry, parallelism, timing,
+reloads), correlates evidence across artifacts, or balances coupled constraints. Every
+fault must show in something the student can run.
+
+Zero-leak rule. Keep root causes, fault locations, fix steps, and planted helper services
+out of every student-visible surface: instruction.md, README.md, NOTES.md, runbooks/*,
+and code comments. Scrub every setup trace after arranging the environment: run
+`SELECT pg_stat_statements_reset();` on Postgres databases, clear setup logs and temp
+files, and remove build-time setup scripts or version-control history.
 
 Two shapes of environment, two ways to make a task:
 - Service: the state the job changes lives in a separate compose service, and the student
@@ -81,8 +92,8 @@ Two shapes of environment, two ways to make a task:
   file, no version-control history), and make the job finding or fixing it.
 
 Do this:
-1. Explore the system, its rules included, and settle the job: the situation, the several
-   operations, the rule, and the one correct end state. List every way in from the
+1. Explore the system, its rules included, and settle the job: the situation, the coupled
+   constraints or invariants, and the verifiable outcome. List every way in from the
    student's position: the credentials the task gives and any others the system ships
    with (default or demo accounts, an admin user, an open admin endpoint, a token in a
    document). The student will find them. If one gives more power than the role the job
@@ -90,7 +101,8 @@ Do this:
    cannot), disable it in the build of the container that holds the state, and check
    from the student's position that it is gone.
 2. If you arrange anything, record every change in a script the environment build will
-   run, and nowhere else.
+   run, and nowhere else. Scrub every trace the setup script leaves behind
+   (`pg_stat_statements_reset()`, setup logs, temporary files, and history).
 3. Compute the exact expected outcome yourself. Then check that the situation makes
    every part of the rule matter: for each branch of the rule the reference solution
    handles, at least one record must end differently when that branch is ignored. A
@@ -98,27 +110,33 @@ Do this:
    it. Values the test compares side by side (counts, quantities) must differ from each
    other, so that swapping two of them fails.
 4. Write the task into /app/out/<name>/ with a lowercase-hyphen name:
-   - instruction.md: the user's request as the user would write it: two to four sentences
-     that state the goal or the symptom, plus what a real user would give (how to reach the
-     interface: its address, its protocol, the credentials or where they are; the names or
-     references of the records involved). At most 120 words in all; the generator drops
-     a longer one. No numbered steps and no list of conditions that restates your test:
-     a request that spells out every condition is a checklist, and a capable agent
-     completes it every time. If an assigned request follows, the instruction says no
-     more about the job than it does. Leave out any rule the system enforces or shows
-     (it rejects the wrong operation, or its data or documents state the constraint):
-     the student must find it. Name a rule only when it is policy the interface cannot
-     reveal, and then state the
-     policy as the outcome it requires, never how to satisfy it and never as a list of
-     the shortcuts or records to avoid: a list of traps is a list of hints. If two
+   - instruction.md: a concise brief written as an engineer or operator would file it.
+     At most 450 words in all; the generator drops a longer one. Limit instruction.md
+     strictly to five kinds of facts:
+     (a) the observed symptom or goal;
+     (b) interfaces, endpoints, protocols, and credentials (or where to find them), plus
+         the names or references of the records involved;
+     (c) required output schemas (exact file paths, JSON keys, or field formats);
+     (d) declared input families, parameter bounds, and benign corpus classes for any
+         hidden grader tests;
+     (e) exact numeric, work-count, or SLO pass/fail thresholds.
+     No numbered steps and no checklist that restates your fix. If an assigned request
+     follows, build the brief from that request without adding causes or steps.
+     Leave out any rule the system enforces or shows (it rejects the wrong operation,
+     or its data or documents state the constraint): the student must find it. State policy the
+     interface cannot reveal as the outcome it requires, never as steps to follow and
+     never as a list of shortcuts or records to avoid: a list of traps is a list of hints.
+     Hidden-variant contract rule: whenever tests/ evaluates hidden inputs (YARA/Zeek
+     variants, hidden PDE/CFD regimes, hidden CI event payloads, hidden policy matrix
+     cells), declare the exact input family, parameter bounds, benign corpus class, and
+     pass/fail thresholds here; hidden cases may sample only inside that contract. If two
      readings of the request lead to different end states, add the missing fact. Hold
      every record the job covers against every clause of the request: when two clauses
      claim the same record and ask for different actions (it failed one check and has
-     not had another), say which one wins. If the
-     interface is an MCP server, also add an `[[environment.mcp_servers]]` block (name,
-     transport, url) to task.toml. Never name the
-     operations, the cause, the fix, the file, or the function. If a reader could solve it
-     from the instruction alone without looking at the system, it says too much. Mention
+     not had another), say which one wins. If the interface is an MCP server, also add an
+     `[[environment.mcp_servers]]` block (name, transport, url) to task.toml. Zero-leak
+     rule: keep root causes, fault locations, fix steps, and planted helper services out
+     of instruction.md, README.md, NOTES.md, runbooks/*, and code comments. Mention
      nothing under /privileged and no path listed as internals.
    - environment/: a copy of /privileged/environment. If you changed this container in
      step 2, put those changes in environment/setup.sh and append exactly
@@ -209,9 +227,15 @@ Do this:
        band(), and record the measured numbers in a comment beside the tolerance. The
        wrong attempt and every mutant must miss a band by at least ten times its
        half-width; one that lands closer means a loose check or a mild mutant. Run the
-       student's code on at least two inputs the instruction does not list and require
-       the results to differ as they should, so stored output cannot pass. For a chaotic
-       system grade statistics and invariants, never a trajectory;
+       student's code on at least two hidden inputs sampled strictly inside the input
+       family and parameter bounds declared in instruction.md, and require the results to
+       differ as they should, so stored output cannot pass. For a chaotic system grade
+       statistics and invariants, never a trajectory;
+     - hidden-variant contract: for any grader testing hidden inputs (YARA/Zeek variants,
+       hidden PDE/CFD regimes, hidden CI event payloads, hidden policy matrix cells),
+       sample hidden test cases and benign corpus checks only inside the input family,
+       parameter bounds, benign corpus class, and pass/fail thresholds declared in
+       instruction.md;
      - accept every end state a professional could defend from the instruction and the
        documents the student can read. Where the job forces an arbitrary choice (which of
        two colliding ids changes, what a helper object is called, which tool or order of
@@ -220,8 +244,10 @@ Do this:
      - internal bookkeeping (counters, names of slots or helper objects, which account
        does the work) is the student's choice unless a document the student can read
        fixes it;
-     - a document in the environment states policy the way such a document really would;
-       it does not list the steps of the solution;
+     - a document in the environment (README.md, NOTES.md, runbooks/*) states policy,
+       interfaces, and SLOs the way a real operations doc would; it does not list the
+       steps of the solution, and it keeps root causes, fault locations, fix steps, and
+       planted helper services out;
      - when the pack ships a grading library, copy it into tests/ unchanged and put
        everything task-specific in your own test file through the library's parameters.
        If the reference fails a library check, fix the reference or the environment, or

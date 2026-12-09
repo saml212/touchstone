@@ -12,10 +12,10 @@ from typing import Any
 from harbor.models.trial.config import AgentConfig
 
 from ..backends import Backend
-from ..harness import Harness, _reward_runs, _trial_errors, _verdict
+from ..harness import Harness, _exit_codes, _reward_runs, _trial_errors, _verdict
 from ..ledger import LedgerStore, make_owner
-from ..packs import load_pack
-from ..policy import ATTEMPTS, MIN_MUTANTS, SOLVER_K, overrides
+from ..packs import Pack, load_pack
+from ..policy import ATTEMPTS, FAST_KILL_SEC, MAX_PASS_RATE, MIN_MUTANTS, SOLVER_K, overrides
 from .infra import require_no_infra_error
 from .ledger_gate import GateRunSpec, gate_with_ledger
 from .probes import (
@@ -24,6 +24,7 @@ from .probes import (
     NOP,
     ORACLE,
     WRONG_PROBE,
+    _code_lines,
     _probe_mutants,
     _stress,
     mutants,
@@ -35,8 +36,14 @@ from .solver import _filter_by_solver
 # has to require a recorded note or state change, or it cannot be graded.
 _NOP_HINT = " (doing nothing must fail; a refusal must leave a recorded note or state)"
 
+ProbeStep = tuple[Callable[[Path], Any], Callable[..., Any]]
 
-def _control_reason(agent: str, why: str, error: str | None) -> str:
+
+def _control_reason(
+    agent: str, why: str, error: str | None, exits: list[int | str] | None = None
+) -> str:
+    if exits:
+        return f"{agent} exited {exits[0]} (solve.sh must run to the end and exit 0)"
     if error is not None:
         return f"{agent} raised: {error}"
     if not why:
@@ -45,19 +52,22 @@ def _control_reason(agent: str, why: str, error: str | None) -> str:
     return f"{agent} {why}{hint}"
 
 
-def _judge_controls(tasks: list[Path], result: Any, attempts: int) -> Scorecard:
-    """Open the card with the controls: oracle must score 1 and nop 0 on every run."""
-    runs, errors = _reward_runs(result), _trial_errors(result)
-    card = Scorecard({}, {})
+def _judge_controls(
+    tasks: list[Path], result: Any, attempts: int, card: Scorecard | None = None
+) -> Scorecard:
+    """Score the controls: oracle must exit 0 and score 1, nop must score 0 on every run."""
+    runs, errors, exits = _reward_runs(result), _trial_errors(result), _exit_codes(result)
+    out = card if card is not None else Scorecard({}, {})
     for t in tasks:
         path = t.resolve()
-        card.scores[t], card.reasons[t] = {}, []
+        out.scores.setdefault(t, {})
+        out.reasons.setdefault(t, [])
         for a, want in (("oracle", 1), ("nop", 0)):
-            card.scores[t][a], why = _verdict(runs.get((path, a), []), want, attempts)
-            reason = _control_reason(a, why, errors.get((path, a)))
+            out.scores[t][a], why = _verdict(runs.get((path, a), []), want, attempts)
+            reason = _control_reason(a, why, errors.get((path, a)), exits.get((path, a)))
             if reason:
-                card.reasons[t].append(reason)
-    return card
+                out.reasons[t].append(reason)
+    return out
 
 
 def _vendored_reasons(task: Path, pack: Path) -> list[str]:
@@ -65,27 +75,66 @@ def _vendored_reasons(task: Path, pack: Path) -> list[str]:
     return load_pack(pack).vendored_reasons(task)
 
 
-async def _run_probes(
-    tasks: list[Path],
-    harness: Harness,
-    card: Scorecard,
-    attempts: int,
-    stress: int,
-    min_mutants: int = MIN_MUTANTS,
-) -> None:
-    """Run the model-free probes in order, each only on tasks no earlier check failed and
-    that have what the probe needs."""
-    steps: list[tuple[Callable[[Path], Any], Callable[..., Any]]] = [
+def _precheck_reasons(task: Path, loaded_pack: Pack | None) -> list[str]:
+    """Cheap local checks run before any Harbor container starts."""
+    reasons = loaded_pack.vendored_reasons(task) if loaded_pack is not None else []
+    solve = task / "solution/solve.sh"
+    if not solve.is_file():
+        reasons.append("solution/solve.sh is missing")
+    elif not _code_lines(solve):
+        reasons.append("solution/solve.sh is empty")
+    wrong = task / "solution/wrong.sh"
+    if wrong.is_file() and not _code_lines(wrong):
+        reasons.append("solution/wrong.sh is empty")
+    return reasons
+
+
+def _fast_probe_steps(attempts: int) -> list[ProbeStep]:
+    return [
         (WRONG_PROBE.applies, partial(WRONG_PROBE.run, attempts=attempts)),
         (CHEAT_PROBE.applies, partial(CHEAT_PROBE.run, attempts=attempts)),
+    ]
+
+
+def _heavy_probe_steps(
+    attempts: int, stress: int, min_mutants: int = MIN_MUTANTS
+) -> list[ProbeStep]:
+    return [
         (mutants, partial(_probe_mutants, min_mutants=min_mutants)),
         (ALTERNATE_PROBE.applies, partial(ALTERNATE_PROBE.run, attempts=attempts)),
         (lambda t: stress > 0, partial(_stress, runs=stress)),
     ]
+
+
+async def _run_probe_steps(
+    tasks: list[Path], steps: list[ProbeStep], harness: Harness, card: Scorecard
+) -> None:
+    """Run probe steps in order, each only on tasks no earlier check failed and that
+    have what the probe needs."""
     for applies, probe in steps:
         probed = [t for t in card.passing(tasks) if applies(t)]
         if probed:
             await probe(probed, harness, card)
+
+
+async def _run_controls(
+    ready: list[Path], harness: Harness, card: Scorecard, attempts: int
+) -> str | None:
+    """Run controls (oracle, nop) and fast probes (wrong.sh, cheat.sh) on tasks that
+    passed static pre-checks."""
+    if not ready:
+        return None
+    job_dir, result = await harness.run(ready, [ORACLE, NOP], attempts)
+    require_no_infra_error(result.trial_results, "controls", job_dir, allow_empty=False)
+    _judge_controls(ready, result, attempts, card)
+    await _run_probe_steps(ready, _fast_probe_steps(attempts), harness, card)
+    return str(job_dir)
+
+
+def _check_unique_names(tasks: list[Path]) -> None:
+    names = [t.resolve().name for t in tasks]
+    if any(not name for name in names) or len(set(names)) != len(tasks):
+        raise ValueError("task names must be unique within one gate run")
 
 
 def _check_failed_dir(tasks: list[Path], failed_dir: Path | None) -> None:
@@ -98,21 +147,101 @@ def _check_failed_dir(tasks: list[Path], failed_dir: Path | None) -> None:
             raise ValueError(f"failed_dir {failed_dir} cannot be inside task {task}")
 
 
+def _check_numeric_args(
+    attempts: int,
+    solver_k: int,
+    min_mutants: int,
+    max_pass_rate: float,
+    fast_kill_sec: float | None,
+    concurrent: int | None,
+) -> None:
+    if min(attempts, solver_k) < 1:
+        raise ValueError("attempts and solver_k must be at least 1")
+    if min_mutants < 0:
+        raise ValueError("min_mutants must be at least 0")
+    if not 0.0 <= max_pass_rate <= 1.0:
+        raise ValueError("max_pass_rate must be between 0 and 1")
+    if fast_kill_sec is not None and fast_kill_sec < 0:
+        raise ValueError("fast_kill_sec must be non-negative")
+    if concurrent is not None and concurrent < 1:
+        raise ValueError("concurrent must be at least 1")
+
+
 def _check_gate_args(
     tasks: list[Path],
     attempts: int,
     solver_k: int,
     min_mutants: int,
     failed_dir: Path | None,
+    max_pass_rate: float,
+    fast_kill_sec: float | None,
+    concurrent: int | None,
+    keep_on_drop: bool,
 ) -> None:
-    names = [t.resolve().name for t in tasks]
-    if any(not name for name in names) or len(set(names)) != len(tasks):
-        raise ValueError("task names must be unique within one gate run")
-    if min(attempts, solver_k) < 1:
-        raise ValueError("attempts and solver_k must be at least 1")
-    if min_mutants < 0:
-        raise ValueError("min_mutants must be at least 0")
+    _check_unique_names(tasks)
+    _check_numeric_args(
+        attempts, solver_k, min_mutants, max_pass_rate, fast_kill_sec, concurrent
+    )
+    if keep_on_drop and failed_dir is not None:
+        raise ValueError("Pass either --keep-on-drop or --failed-dir, not both.")
     _check_failed_dir(tasks, failed_dir)
+
+
+async def _run_gate_direct(
+    tasks: list[Path],
+    loaded_pack: Pack | None,
+    harness: Harness,
+    *,
+    record: dict[str, Any] | None,
+    attempts: int,
+    solver: AgentConfig | None,
+    solver_k: int,
+    stress: int,
+    failed_dir: Path | None,
+    min_mutants: int,
+    max_pass_rate: float,
+    fast_kill_sec: float | None,
+    probe_first: bool,
+    keep_on_drop: bool,
+) -> dict[Path, dict[str, Any]]:
+    card = Scorecard(
+        scores={t: {} for t in tasks},
+        reasons={t: _precheck_reasons(t, loaded_pack) for t in tasks},
+    )
+    ready = card.passing(tasks)
+    gate_job = await _run_controls(ready, harness, card, attempts)
+    heavy = _heavy_probe_steps(attempts, stress, min_mutants)
+    if not probe_first:
+        await _run_probe_steps(ready, heavy, harness, card)
+    solved = (
+        await _filter_by_solver(
+            tasks,
+            solver,
+            solver_k,
+            harness,
+            card,
+            max_pass_rate=max_pass_rate,
+            fast_kill_sec=fast_kill_sec,
+        )
+        if solver
+        else {}
+    )
+    if probe_first:
+        await _run_probe_steps(ready, heavy, harness, card)
+    full_record = {
+        **(record or {}),
+        "gate_job": gate_job,
+        "attempts": attempts,
+        **solved,
+    }
+    return _apply_gate_verdicts(
+        tasks,
+        card,
+        full_record,
+        failed_dir=failed_dir,
+        gate_policy=overrides(min_mutants=min_mutants),
+        keep_on_drop=keep_on_drop,
+    )
 
 
 async def gate(
@@ -121,7 +250,7 @@ async def gate(
     jobs_dir: Path | None,
     quiet: bool,
     record: dict[str, Any] | None = None,
-    concurrent: int | None = None,
+    concurrent: int | None = 1,
     attempts: int = ATTEMPTS,
     solver: AgentConfig | None = None,
     solver_k: int = SOLVER_K,
@@ -130,21 +259,40 @@ async def gate(
     *,
     failed_dir: Path | None = None,
     min_mutants: int = MIN_MUTANTS,
+    max_pass_rate: float = MAX_PASS_RATE,
+    fast_kill_sec: float | None = FAST_KILL_SEC,
+    probe_first: bool = False,
+    keep_on_drop: bool = False,
     backend: Backend | None = None,
     ledger: LedgerStore | None = None,
     owner: str | None = None,
 ) -> dict[Path, dict[str, Any]]:
     """Keep each task only if any pack library it vendors under tests/ is unchanged (given
     a pack directory; see tools/<name>.sha256); in every one of `attempts` runs, oracle
-    scores 1, nop scores 0 and nothing raises; the task's wrong attempt
+    exits 0, scores 1, nop scores 0 and nothing raises; the task's wrong attempt
     (solution/wrong.sh, when present) exits 0 and scores 0; the generic cheat attempt
     (cheat.sh) scores 0; no mutant (solution/mutants/*.sh, when present) scores above 0
     and at least min_mutants run to the end; the alternate solution
     (solution/alternate.sh, when present) scores 1; and the reference solution scores 1
-    on `stress` further runs. Then, when a solver is given, drop any task it passes on
-    all solver_k runs. Write generation.json for each kept task.
+    on `stress` further runs. When a solver is given, run it sequentially up to `solver_k`
+    times, early-stopping and dropping any task that passes 2/2 cleanly under
+    `fast_kill_sec` seconds or exceeds `floor(solver_k * max_pass_rate)` passes. With
+    `probe_first`, run the solver before mutants, alternate.sh, and stress so easy duds
+    fail fast. With `keep_on_drop`, leave dropped task directories on disk instead of
+    deleting them (mutually exclusive with `failed_dir`). Write generation.json for each
+    kept task.
     """
-    _check_gate_args(tasks, attempts, solver_k, min_mutants, failed_dir)
+    _check_gate_args(
+        tasks,
+        attempts,
+        solver_k,
+        min_mutants,
+        failed_dir,
+        max_pass_rate,
+        fast_kill_sec,
+        concurrent,
+        keep_on_drop,
+    )
     loaded_pack = load_pack(pack) if pack is not None else None
     harness = Harness(env_type, jobs_dir, quiet, concurrent, backend=backend)
     if ledger is not None:
@@ -156,31 +304,29 @@ async def gate(
             pack=pack,
             failed_dir=failed_dir,
             min_mutants=min_mutants,
+            max_pass_rate=max_pass_rate,
+            fast_kill_sec=fast_kill_sec,
+            probe_first=probe_first,
+            keep_on_drop=keep_on_drop,
             record=dict(record or {}),
             backend=harness.active_backend(),
             ledger=ledger,
             owner=owner or make_owner(),
         )
         return await gate_with_ledger(tasks, spec, loaded_pack, harness)
-    job_dir, result = await harness.run(tasks, [ORACLE, NOP], attempts)
-    require_no_infra_error(result.trial_results, "controls", job_dir, allow_empty=False)
-    card = _judge_controls(tasks, result, attempts)
-    for t in tasks if loaded_pack is not None else []:
-        card.reasons[t] += loaded_pack.vendored_reasons(t)
-    await _run_probes(tasks, harness, card, attempts, stress, min_mutants)
-    solved = {}
-    if solver:
-        solved = await _filter_by_solver(tasks, solver, solver_k, harness, card)
-    full_record = {
-        **(record or {}),
-        "gate_job": str(job_dir),
-        "attempts": attempts,
-        **solved,
-    }
-    return _apply_gate_verdicts(
+    return await _run_gate_direct(
         tasks,
-        card,
-        full_record,
+        loaded_pack,
+        harness,
+        record=record,
+        attempts=attempts,
+        solver=solver,
+        solver_k=solver_k,
+        stress=stress,
         failed_dir=failed_dir,
-        gate_policy=overrides(min_mutants=min_mutants),
+        min_mutants=min_mutants,
+        max_pass_rate=max_pass_rate,
+        fast_kill_sec=fast_kill_sec,
+        probe_first=probe_first,
+        keep_on_drop=keep_on_drop,
     )

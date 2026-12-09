@@ -72,6 +72,14 @@ ConcurrentOption = Annotated[
     int | None,
     Option("--n-concurrent", min=1, help="Trials to run at once in each phase."),
 ]
+GateConcurrentOption = Annotated[
+    int,
+    Option(
+        "--n-concurrent",
+        min=1,
+        help="Trials to run at once in each gate phase (default: 1).",
+    ),
+]
 AttemptsOption = Annotated[
     int,
     Option("--attempts", min=1, help="Times the gate runs each control."),
@@ -81,8 +89,8 @@ SolverAgent = Annotated[
     Option(
         "--solver-agent",
         help=(
-            "Agent for the cheap-solver filter (name, alias, or module.path:ClassName). "
-            "Overrides TOUCHSTONE_SOLVER_AGENT, [gate].solver_agent, and policy.SOLVER."
+            "Agent for the solver filter (name, alias, or module.path:ClassName). "
+            "Required unless configured in [gate] / TOUCHSTONE_SOLVER_AGENT or --no-solver."
         ),
     ),
 ]
@@ -91,18 +99,39 @@ SolverModel = Annotated[
     Option(
         "--solver-model",
         help=(
-            "Model for the cheap-solver filter. "
-            "Overrides TOUCHSTONE_SOLVER_MODEL, [gate].solver_model, and policy.SOLVER."
+            "Model for the solver filter. "
+            "Overrides TOUCHSTONE_SOLVER_MODEL and [gate].solver_model."
         ),
     ),
 ]
 SolverK = Annotated[
     int,
-    Option("--solver-k", min=1, help="Solver runs per task; passing all drops it."),
+    Option(
+        "--solver-k",
+        min=1,
+        help="Maximum sequential solver runs per task (early-stops once pass bar is exceeded).",
+    ),
+]
+MaxPassRate = Annotated[
+    float,
+    Option(
+        "--max-pass-rate",
+        min=0.0,
+        max=1.0,
+        help="Drop a task when solver passes exceed floor(solver_k * rate).",
+    ),
+]
+FastKillSec = Annotated[
+    float,
+    Option(
+        "--fast-kill-sec",
+        min=0.0,
+        help="Drop on 2/2 clean passes each faster than this many seconds (0 disables).",
+    ),
 ]
 NoSolver = Annotated[
     bool,
-    Option("--no-solver", help="Skip the cheap-solver filter (no model calls)."),
+    Option("--no-solver", help="Skip the solver filter (no model calls)."),
 ]
 Stress = Annotated[
     int,
@@ -111,6 +140,23 @@ Stress = Annotated[
 PackOption = Annotated[
     Path | None,
     Option("--pack", help="Pack directory (optional environment/, survey.md, author.md, tools/)."),
+]
+ProbeFirstOption = Annotated[
+    bool,
+    Option(
+        "--probe-first",
+        help=(
+            "Run controls, wrong.sh, cheat.sh, and the solver before mutants, "
+            "alternate.sh, and stress."
+        ),
+    ),
+]
+KeepOnDropOption = Annotated[
+    bool,
+    Option(
+        "--keep-on-drop",
+        help="Keep dropped task directories on disk instead of deleting them.",
+    ),
 ]
 FailedDirOption = Annotated[
     Path | None,
@@ -212,6 +258,12 @@ def effective_env_type(
     return EnvironmentType.DOCKER
 
 
+def validate_drop_disposition(failed_dir: Path | None, keep_on_drop: bool) -> None:
+    """Reject passing both --keep-on-drop and --failed-dir."""
+    if keep_on_drop and failed_dir is not None:
+        raise ValueError("Pass either --keep-on-drop or --failed-dir, not both.")
+
+
 def resolve_solver(
     skip: bool,
     agent: str | None,
@@ -226,4 +278,15 @@ def resolve_solver(
         if settings is not None
         else load_settings(solver_agent=agent, solver_model=model).gate
     )
-    return agent_config(gate_cfg.solver_agent, gate_cfg.solver_model)
+    if not gate_cfg.solver_agent:
+        raise ValueError(
+            "pass --solver-agent (and --solver-model), configure [gate] / "
+            "TOUCHSTONE_SOLVER_AGENT, or pass --no-solver"
+        )
+    cfg = agent_config(gate_cfg.solver_agent, gate_cfg.solver_model)
+    if not cfg.model_name and cfg.import_path is None:
+        raise ValueError(
+            f"--solver-agent {gate_cfg.solver_agent} requires --solver-model "
+            "(or pass --no-solver)"
+        )
+    return cfg

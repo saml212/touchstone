@@ -9,7 +9,9 @@ Keep rules and numeric thresholds are never configured here (they live in
 Precedence: CLI flags (`--backend`, `--ledger` / `--no-ledger`, `--solver-agent` /
 `--solver-model`) > environment (`TOUCHSTONE_BACKEND`, `TOUCHSTONE_LEDGER`,
 `TOUCHSTONE_SOLVER_AGENT`, `TOUCHSTONE_SOLVER_MODEL`) > `touchstone.toml` > defaults
-(`local`, `sqlite:///.touchstone/ledger.db`, and `policy.SOLVER`).
+(`local`, `sqlite:///.touchstone/ledger.db`, and no implicit default solver — pass
+`--solver-agent` / `--solver-model`, configure `[gate]` or `TOUCHSTONE_SOLVER_*`, or pass
+`--no-solver`).
 
 ## CLI flags
 

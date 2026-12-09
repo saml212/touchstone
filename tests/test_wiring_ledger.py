@@ -332,7 +332,7 @@ class TestGateLedgerWiring:
             )
             assert r4.exit_code == 0, r4.output
             assert "Kept (ledger hit: gate):" in r4.output
-            assert len(seen) == after_r2 + 1
+            assert len(seen) == after_r2 + 2
             assert seen[-1].agents[0].model_name == "m1"
 
             # Run 5: same solver again -> BOTH gate and solver hit ledger, zero Harbor runs!
@@ -357,10 +357,63 @@ class TestGateLedgerWiring:
             )
             assert r5.exit_code == 0, r5.output
             assert "Kept (ledger hit):" in r5.output
-            assert len(seen) == after_r2 + 1
+            assert len(seen) == after_r2 + 2
 
-            # Run 6: non-default --min-mutants invalidates gate_key -> runs gate again.
-            r6 = CliRunner().invoke(
+            # Run 6: changing --max-pass-rate or --fast-kill-sec invalidates solver_key!
+            r6_rate = CliRunner().invoke(
+                app,
+                [
+                    "gate",
+                    str(task),
+                    "--attempts",
+                    "1",
+                    "--stress",
+                    "1",
+                    "--solver-agent",
+                    "terminus-2",
+                    "--solver-model",
+                    "m1",
+                    "--solver-k",
+                    "2",
+                    "--max-pass-rate",
+                    "0.5",
+                    "--ledger",
+                    ledger_url,
+                ],
+            )
+            assert r6_rate.exit_code == 0, r6_rate.output
+            assert "Kept (ledger hit: gate):" in r6_rate.output
+            assert len(seen) == after_r2 + 4
+
+            r6_fk = CliRunner().invoke(
+                app,
+                [
+                    "gate",
+                    str(task),
+                    "--attempts",
+                    "1",
+                    "--stress",
+                    "1",
+                    "--solver-agent",
+                    "terminus-2",
+                    "--solver-model",
+                    "m1",
+                    "--solver-k",
+                    "2",
+                    "--max-pass-rate",
+                    "0.5",
+                    "--fast-kill-sec",
+                    "0",
+                    "--ledger",
+                    ledger_url,
+                ],
+            )
+            assert r6_fk.exit_code == 0, r6_fk.output
+            assert "Kept (ledger hit: gate):" in r6_fk.output
+            assert len(seen) == after_r2 + 6
+
+            # Run 7: non-default --min-mutants invalidates gate_key -> runs gate again.
+            r7 = CliRunner().invoke(
                 app,
                 [
                     "gate",
@@ -376,9 +429,9 @@ class TestGateLedgerWiring:
                     ledger_url,
                 ],
             )
-            assert r6.exit_code == 0, r6.output
-            assert "ledger hit" not in r6.output
-            assert len(seen) > after_r2 + 1
+            assert r7.exit_code == 0, r7.output
+            assert "ledger hit" not in r7.output
+            assert len(seen) > after_r2 + 6
 
     def test_solver_infra_error_releases_claim_and_preserves_task(
         self, tmp_path: Path
@@ -406,6 +459,10 @@ class TestGateLedgerWiring:
                     "1",
                     "--stress",
                     "0",
+                    "--solver-agent",
+                    "terminus-2",
+                    "--solver-model",
+                    "test-model",
                     "--solver-k",
                     "2",
                     "--ledger",
@@ -425,6 +482,157 @@ class TestGateLedgerWiring:
             assert not is_lease_active(solver_recs[0].lease_until)
         finally:
             store.close()
+
+    def test_probe_first_with_ledger_skips_heavy_probes_on_dud_and_separates_keys(
+        self, tmp_path: Path
+    ) -> None:
+        from fakes import _battery
+
+        dud = _task(tmp_path, "dud", **{"solution/wrong.sh": "echo w\n"}, **_battery())
+        hard = _task(
+            tmp_path,
+            "hard",
+            **{"instruction.md": "solve hard", "solution/wrong.sh": "echo w\n"},
+            **_battery(),
+        )
+        ledger_url = f"sqlite:///{tmp_path / 'ledger.db'}"
+        seen: list[tuple[str, list[str]]] = []
+        queues = {
+            "dud": [(1.0, None, 200.0), (1.0, None, 200.0)],
+            "hard": [(0.0, None, 900.0), (0.0, None, 900.0), (0.0, None, 900.0)],
+        }
+
+        async def create(config):
+            agent = config.agents[0]
+            first = config.tasks[0].path
+            if agent.name == "terminus-2":
+                kind = "solver"
+                trials = []
+                for t in config.tasks:
+                    r, err, dur = queues[t.path.name].pop(0)
+                    trials.append(_trial(t.path, agent.name, r, err, duration_sec=dur))
+            elif first.parent != tmp_path:
+                kind = first.parent.name.split("-")[0]
+                reward = 1.0 if kind == "alternate" else 0.0
+                trials = [_trial(t.path, "oracle", reward) for t in config.tasks] * config.n_samples
+            else:
+                kind = "controls" if len(config.agents) == 2 else "stress"
+                trials = [
+                    _trial(t.path, a.name, float(a.name == "oracle"))
+                    for t in config.tasks
+                    for a in config.agents
+                ] * config.n_samples
+            seen.append((kind, [t.path.name for t in config.tasks]))
+            return NS(
+                job_dir=tmp_path / "jobs" / f"{kind}-{len(seen)}",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        args = [
+            "gate",
+            str(dud),
+            str(hard),
+            "--attempts",
+            "1",
+            "--stress",
+            "1",
+            "--solver-agent",
+            "terminus-2",
+            "--solver-model",
+            "m1",
+            "--solver-k",
+            "3",
+            "--probe-first",
+            "--keep-on-drop",
+            "--ledger",
+            ledger_url,
+        ]
+        with patch.object(Job, "create", create):
+            r1 = CliRunner().invoke(app, args)
+            assert r1.exit_code == 0, r1.output
+            assert dud.exists() and not (dud / "generation.json").exists()
+            assert hard.exists() and (hard / "generation.json").is_file()
+            dud_phases = [k for k, names in seen if any(n.startswith("dud") for n in names)]
+            assert dud_phases == ["controls", "wrong", "cheat", "solver", "solver"]
+            hard_phases = [k for k, names in seen if any(n.startswith("hard") for n in names)]
+            assert hard_phases == [
+                "controls",
+                "wrong",
+                "cheat",
+                "solver",
+                "solver",
+                "solver",
+                "mutant",
+                "alternate",
+                "stress",
+            ]
+
+            # Gate ledger has done only for hard; dud's gate lease was released, not committed done!
+            store = open_ledger(ledger_url)
+            assert store is not None
+            try:
+                assert len(store.list(kind="gate", status="done")) == 1
+                assert len(store.list(kind="solver", status="done")) == 2
+            finally:
+                store.close()
+
+            # Rerun with --probe-first: hard hits BOTH gate & solver (0 jobs);
+            # dud hits solver ledger (0 solver jobs!) and still skips heavy probes.
+            seen.clear()
+            r2 = CliRunner().invoke(app, args)
+            assert r2.exit_code == 0, r2.output
+            assert "Kept (ledger hit):" in r2.output
+            assert "Dropped (ledger hit: solver):" in r2.output
+            assert [k for k, _ in seen] == ["controls", "wrong", "cheat"]
+
+            # Running hard WITHOUT --probe-first uses a distinct gate_key, so gate runs again
+            # while solver still hits the solver ledger.
+            seen.clear()
+            r3 = CliRunner().invoke(
+                app,
+                [
+                    "gate",
+                    str(hard),
+                    "--attempts",
+                    "1",
+                    "--stress",
+                    "1",
+                    "--solver-agent",
+                    "terminus-2",
+                    "--solver-model",
+                    "m1",
+                    "--solver-k",
+                    "3",
+                    "--ledger",
+                    ledger_url,
+                ],
+            )
+            assert r3.exit_code == 0, r3.output
+            assert "Kept (ledger hit: solver):" in r3.output
+            assert "solver" not in [k for k, _ in seen]
+
+    def test_static_precheck_under_ledger_runs_zero_harbor_jobs_and_omits_job_suffix(
+        self, tmp_path: Path
+    ) -> None:
+        empty = _task(tmp_path, "empty-wrong", **{"solution/wrong.sh": "# empty\n"})
+        ledger_url = f"sqlite:///{tmp_path / 'ledger.db'}"
+        no_harbor = AsyncMock(side_effect=AssertionError("should fail in static precheck"))
+        with patch.object(Job, "create", no_harbor):
+            res = CliRunner().invoke(
+                app,
+                [
+                    "gate",
+                    str(empty),
+                    "--no-solver",
+                    "--keep-on-drop",
+                    "--ledger",
+                    ledger_url,
+                ],
+            )
+        assert res.exit_code == 1
+        assert "Dropped: empty-wrong: solution/wrong.sh is empty" in res.output
+        assert "(job:" not in res.output
+        assert empty.exists()
 
 
 class TestGenerateLedgerWiring:

@@ -13,6 +13,7 @@ from ..backends import Backend
 from ..harness import Harness
 from ..ledger import (
     DEFAULT_LEASE_TTL_SEC,
+    ClaimResult,
     LeaseHeartbeat,
     LedgerRecord,
     LedgerStore,
@@ -24,11 +25,10 @@ from ..ledger import (
     solver_satisfies,
 )
 from ..packs import Pack
-from ..policy import overrides
-from .infra import require_no_infra_error
-from .probes import CHEAT, NOP, ORACLE
+from ..policy import FAST_KILL_SEC, MAX_PASS_RATE, overrides
+from .probes import CHEAT
 from .record import Scorecard, _apply_gate_verdicts
-from .solver import _filter_by_solver
+from .solver import _filter_by_solver, _max_solver_passes
 
 
 @dataclass(frozen=True)
@@ -46,13 +46,17 @@ class GateRunSpec:
     backend: Backend
     ledger: LedgerStore
     owner: str
+    max_pass_rate: float = MAX_PASS_RATE
+    fast_kill_sec: float | None = FAST_KILL_SEC
+    probe_first: bool = False
+    keep_on_drop: bool = False
 
 
 @dataclass(frozen=True)
 class _ModelFreeOutcome:
     passed: bool
     scores: dict[str, Any] = field(default_factory=dict)
-    gate_job: str = ""
+    gate_job: str | None = None
     attempts: int = 0
     reason: str = ""
     ledger_hit: bool = False
@@ -75,13 +79,65 @@ def _model_free_from_record(record: LedgerRecord, default_attempts: int) -> _Mod
     payload = record.payload
     kept = record.status == "done" and payload.get("kept") is True
     reason = "" if kept else str(payload.get("reason") or "failed in ledger")
+    gate_job = payload["gate_job"] if "gate_job" in payload else "ledger"
     return _ModelFreeOutcome(
         passed=kept,
         scores=dict(payload.get("rewards") or {}),
-        gate_job=str(payload.get("gate_job") or "ledger"),
+        gate_job=gate_job,
         attempts=int(payload.get("attempts", default_attempts)),
         reason=reason,
         ledger_hit=True,
+    )
+
+
+def _claim_gate(task: Path, spec: GateRunSpec, arch: str) -> ClaimResult:
+    g_key = gate_key(
+        task,
+        arch=arch,
+        cheat=CHEAT,
+        pack=spec.pack,
+        thresholds=overrides(min_mutants=spec.min_mutants),
+        probe_first=spec.probe_first,
+    )
+    return spec.ledger.try_claim(
+        "gate",
+        g_key,
+        spec.owner,
+        DEFAULT_LEASE_TTL_SEC,
+        arch=arch,
+        backend=spec.backend.name,
+        satisfies=lambda r: gate_satisfies(
+            r, attempts=spec.attempts, stress=spec.stress, probe_first=spec.probe_first
+        ),
+    )
+
+
+def _commit_model_free(
+    spec: GateRunSpec,
+    hb: LeaseHeartbeat,
+    task: Path,
+    card: Scorecard,
+    gate_job: str | None,
+) -> _ModelFreeOutcome:
+    why = "; ".join(card.reasons[task])
+    scores = {k: v for k, v in card.scores[task].items() if k != "solver_passes"}
+    payload: dict[str, Any] = {
+        "kept": not why,
+        "attempts": spec.attempts,
+        "stress": spec.stress,
+        "rewards": scores,
+        "gate_job": gate_job,
+        "probe_first": spec.probe_first,
+    }
+    if why:
+        payload["reason"] = why
+    commit_claim(spec.ledger, hb, status="failed" if why else "done", payload=payload)
+    return _ModelFreeOutcome(
+        passed=not why,
+        scores=scores,
+        gate_job=gate_job,
+        attempts=spec.attempts,
+        reason=why,
     )
 
 
@@ -90,16 +146,15 @@ async def _execute_model_free(
     spec: GateRunSpec,
     loaded_pack: Pack | None,
     harness: Harness,
-) -> tuple[Scorecard, Path]:
-    from . import _judge_controls, _run_probes
+) -> tuple[Scorecard, str | None]:
+    from . import _heavy_probe_steps, _precheck_reasons, _run_controls, _run_probe_steps
 
-    job_dir, result = await harness.run([task], [ORACLE, NOP], spec.attempts)
-    require_no_infra_error(result.trial_results, "controls", job_dir, allow_empty=False)
-    card = _judge_controls([task], result, spec.attempts)
-    if loaded_pack is not None:
-        card.reasons[task] += loaded_pack.vendored_reasons(task)
-    await _run_probes([task], harness, card, spec.attempts, spec.stress, spec.min_mutants)
-    return card, job_dir
+    card = Scorecard(scores={task: {}}, reasons={task: _precheck_reasons(task, loaded_pack)})
+    ready = card.passing([task])
+    gate_job = await _run_controls(ready, harness, card, spec.attempts)
+    heavy = _heavy_probe_steps(spec.attempts, spec.stress, spec.min_mutants)
+    await _run_probe_steps(ready, heavy, harness, card)
+    return card, gate_job
 
 
 async def _run_or_reuse_model_free(
@@ -109,22 +164,7 @@ async def _run_or_reuse_model_free(
     harness: Harness,
     arch: str,
 ) -> _ModelFreeOutcome:
-    g_key = gate_key(
-        task,
-        arch=arch,
-        cheat=CHEAT,
-        pack=spec.pack,
-        thresholds=overrides(min_mutants=spec.min_mutants),
-    )
-    claim = spec.ledger.try_claim(
-        "gate",
-        g_key,
-        spec.owner,
-        DEFAULT_LEASE_TTL_SEC,
-        arch=arch,
-        backend=spec.backend.name,
-        satisfies=lambda r: gate_satisfies(r, attempts=spec.attempts, stress=spec.stress),
-    )
+    claim = _claim_gate(task, spec, arch)
     if claim.outcome == "already_done":
         return _model_free_from_record(claim.record, spec.attempts)
     if claim.outcome == "busy":
@@ -136,58 +176,46 @@ async def _run_or_reuse_model_free(
 
     hb = LeaseHeartbeat(spec.ledger, claim).start()
     try:
-        card, job_dir = await _execute_model_free(task, spec, loaded_pack, harness)
+        card, gate_job = await _execute_model_free(task, spec, loaded_pack, harness)
     except BaseException:
         release_claim(spec.ledger, hb)
         raise
 
-    why = "; ".join(card.reasons[task])
-    scores = dict(card.scores[task])
-    payload: dict[str, Any] = {
-        "kept": not why,
-        "attempts": spec.attempts,
-        "stress": spec.stress,
-        "rewards": scores,
-        "gate_job": str(job_dir),
-    }
-    if why:
-        payload["reason"] = why
-    commit_claim(spec.ledger, hb, status="failed" if why else "done", payload=payload)
-    return _ModelFreeOutcome(
-        passed=not why,
-        scores=scores,
-        gate_job=str(job_dir),
-        attempts=spec.attempts,
-        reason=why,
-    )
+    return _commit_model_free(spec, hb, task, card, gate_job)
 
 
 def _apply_cached_solver(
     task: Path,
     solver: AgentConfig,
     record: LedgerRecord,
-    default_k: int,
+    spec: GateRunSpec,
     card: Scorecard,
 ) -> _SolverOutcome:
     payload = record.payload
     passes = int(payload.get("passes", 0))
-    rec_k = int(payload.get("k", default_k))
+    rec_k = int(payload.get("k", spec.solver_k))
+    rec_rate = float(payload.get("max_pass_rate", spec.max_pass_rate))
     agent_id = _solver_agent_id(solver)
     solver_job = str(payload.get("solver_job") or "ledger")
     solver_meta = payload.get("solver") or {
         "agent": agent_id or None,
         "model": solver.model_name,
         "k": rec_k,
+        "max_pass_rate": rec_rate,
     }
     card.scores[task]["solver_passes"] = passes
-    if payload.get("too_easy") or passes >= rec_k:
+    max_passes = _max_solver_passes(rec_k, rec_rate)
+    if payload.get("too_easy") or passes > max_passes:
         label = f"{agent_id} {solver.model_name or ''}".strip()
-        fallback = f"too easy: {label} passed {passes} of {rec_k} runs (solver job: {solver_job})"
+        fallback = (
+            f"too easy: {label} passed {passes} of {rec_k} runs "
+            f"(max {max_passes} of {rec_k}; solver job: {solver_job})"
+        )
         card.reasons[task].append(str(payload.get("reason") or fallback))
-    return _SolverOutcome(
-        solved={"solver": solver_meta, "solver_job": solver_job},
-        ledger_hit=True,
-    )
+    solved: dict[str, Any] = {"solver": solver_meta, "solver_job": solver_job}
+    if payload.get("solver_jobs"):
+        solved["solver_jobs"] = list(payload["solver_jobs"])
+    return _SolverOutcome(solved=solved, ledger_hit=True)
 
 
 def _commit_solver_outcome(
@@ -209,10 +237,13 @@ def _commit_solver_outcome(
         payload={
             "passes": int(card.scores[task].get("solver_passes", 0)),
             "k": spec.solver_k,
+            "max_pass_rate": spec.max_pass_rate,
+            "fast_kill_sec": float(spec.fast_kill_sec) if spec.fast_kill_sec else 0.0,
             "too_easy": bool(reasons),
             "reason": "; ".join(reasons),
             "solver": solved.get("solver"),
             "solver_job": solved.get("solver_job", ""),
+            "solver_jobs": solved.get("solver_jobs", []),
             "error": None,
         },
     )
@@ -231,6 +262,8 @@ async def _run_or_reuse_solver(
         arch=arch,
         agent=_solver_agent_id(spec.solver),
         model=spec.solver.model_name,
+        max_pass_rate=spec.max_pass_rate,
+        fast_kill_sec=spec.fast_kill_sec,
     )
     claim = spec.ledger.try_claim(
         "solver",
@@ -240,10 +273,15 @@ async def _run_or_reuse_solver(
         arch=arch,
         backend=spec.backend.name,
         retry_failed=True,
-        satisfies=lambda r: solver_satisfies(r, solver_k=spec.solver_k),
+        satisfies=lambda r: solver_satisfies(
+            r,
+            solver_k=spec.solver_k,
+            max_pass_rate=spec.max_pass_rate,
+            fast_kill_sec=spec.fast_kill_sec,
+        ),
     )
     if claim.outcome == "already_done" and claim.record.status == "done":
-        return _apply_cached_solver(task, spec.solver, claim.record, spec.solver_k, card)
+        return _apply_cached_solver(task, spec.solver, claim.record, spec, card)
     if claim.outcome == "busy":
         return _SolverOutcome(
             busy=True,
@@ -252,7 +290,15 @@ async def _run_or_reuse_solver(
 
     hb = LeaseHeartbeat(spec.ledger, claim).start()
     try:
-        solved = await _filter_by_solver([task], spec.solver, spec.solver_k, harness, card)
+        solved = await _filter_by_solver(
+            [task],
+            spec.solver,
+            spec.solver_k,
+            harness,
+            card,
+            max_pass_rate=spec.max_pass_rate,
+            fast_kill_sec=spec.fast_kill_sec,
+        )
     except BaseException:
         release_claim(spec.ledger, hb)
         raise
@@ -279,27 +325,13 @@ def _attach_ledger_meta(
     return {**verdict, "ledger_hit_stages": stages} if stages else verdict
 
 
-async def _gate_one_task(
+def _finish_verdict(
     task: Path,
     spec: GateRunSpec,
-    loaded_pack: Pack | None,
-    harness: Harness,
-    arch: str,
+    card: Scorecard,
+    mf: _ModelFreeOutcome,
+    sol: _SolverOutcome,
 ) -> dict[str, Any]:
-    mf = await _run_or_reuse_model_free(task, spec, loaded_pack, harness, arch)
-    if mf.busy:
-        return {"kept": False, "busy": True, "reason": mf.reason, "job": ""}
-
-    card = Scorecard(
-        scores={task: dict(mf.scores)},
-        reasons={task: [mf.reason] if mf.reason else []},
-    )
-    sol = _SolverOutcome()
-    if mf.passed and spec.solver is not None:
-        sol = await _run_or_reuse_solver(task, spec, harness, arch, card)
-        if sol.busy:
-            return {"kept": False, "busy": True, "reason": sol.busy_reason, "job": ""}
-
     full_record = {
         **spec.record,
         "gate_job": mf.gate_job,
@@ -312,8 +344,108 @@ async def _gate_one_task(
         full_record,
         failed_dir=spec.failed_dir,
         gate_policy=overrides(min_mutants=spec.min_mutants),
+        keep_on_drop=spec.keep_on_drop,
     )[task]
     return _attach_ledger_meta(verdict, mf, sol, spec.solver is not None)
+
+
+async def _finish_from_model_free(
+    task: Path,
+    spec: GateRunSpec,
+    harness: Harness,
+    arch: str,
+    mf: _ModelFreeOutcome,
+) -> dict[str, Any]:
+    card = Scorecard(
+        scores={task: dict(mf.scores)},
+        reasons={task: [mf.reason] if mf.reason else []},
+    )
+    sol = _SolverOutcome()
+    if mf.passed and spec.solver is not None:
+        sol = await _run_or_reuse_solver(task, spec, harness, arch, card)
+        if sol.busy:
+            return {"kept": False, "busy": True, "reason": sol.busy_reason, "job": ""}
+    return _finish_verdict(task, spec, card, mf, sol)
+
+
+async def _run_probe_first_claimed(
+    task: Path,
+    spec: GateRunSpec,
+    loaded_pack: Pack | None,
+    harness: Harness,
+    arch: str,
+    hb: LeaseHeartbeat,
+) -> dict[str, Any]:
+    from . import _heavy_probe_steps, _precheck_reasons, _run_controls, _run_probe_steps
+
+    card = Scorecard(scores={task: {}}, reasons={task: _precheck_reasons(task, loaded_pack)})
+    ready = card.passing([task])
+    gate_job = await _run_controls(ready, harness, card, spec.attempts)
+    if card.reasons[task]:
+        mf = _commit_model_free(spec, hb, task, card, gate_job)
+        return _finish_verdict(task, spec, card, mf, _SolverOutcome())
+
+    sol = _SolverOutcome()
+    if spec.solver is not None:
+        sol = await _run_or_reuse_solver(task, spec, harness, arch, card)
+        if sol.busy:
+            release_claim(spec.ledger, hb)
+            return {"kept": False, "busy": True, "reason": sol.busy_reason, "job": ""}
+        if card.reasons[task]:
+            release_claim(spec.ledger, hb)
+            mf = _ModelFreeOutcome(
+                passed=True,
+                scores=dict(card.scores[task]),
+                gate_job=gate_job,
+                attempts=spec.attempts,
+            )
+            return _finish_verdict(task, spec, card, mf, sol)
+
+    heavy = _heavy_probe_steps(spec.attempts, spec.stress, spec.min_mutants)
+    await _run_probe_steps(ready, heavy, harness, card)
+    mf = _commit_model_free(spec, hb, task, card, gate_job)
+    return _finish_verdict(task, spec, card, mf, sol)
+
+
+async def _gate_one_probe_first(
+    task: Path,
+    spec: GateRunSpec,
+    loaded_pack: Pack | None,
+    harness: Harness,
+    arch: str,
+) -> dict[str, Any]:
+    claim = _claim_gate(task, spec, arch)
+    if claim.outcome == "already_done":
+        mf = _model_free_from_record(claim.record, spec.attempts)
+        return await _finish_from_model_free(task, spec, harness, arch, mf)
+    if claim.outcome == "busy":
+        return {
+            "kept": False,
+            "busy": True,
+            "reason": f"busy (claimed by {claim.record.owner})",
+            "job": "",
+        }
+    hb = LeaseHeartbeat(spec.ledger, claim).start()
+    try:
+        return await _run_probe_first_claimed(task, spec, loaded_pack, harness, arch, hb)
+    except BaseException:
+        release_claim(spec.ledger, hb)
+        raise
+
+
+async def _gate_one_task(
+    task: Path,
+    spec: GateRunSpec,
+    loaded_pack: Pack | None,
+    harness: Harness,
+    arch: str,
+) -> dict[str, Any]:
+    if spec.probe_first:
+        return await _gate_one_probe_first(task, spec, loaded_pack, harness, arch)
+    mf = await _run_or_reuse_model_free(task, spec, loaded_pack, harness, arch)
+    if mf.busy:
+        return {"kept": False, "busy": True, "reason": mf.reason, "job": ""}
+    return await _finish_from_model_free(task, spec, harness, arch, mf)
 
 
 async def gate_with_ledger(

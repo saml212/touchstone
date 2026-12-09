@@ -20,8 +20,12 @@ Start with the tiny code-shape example in [`examples/code-env/`](examples/code-e
     touchstone generate -e examples/code-env -o ./tasks -a claude-code -m <model> -n 2 --no-solver
 
 `--no-solver` skips the solver filter so your first run only needs credentials for your
-authoring agent. Without `--no-solver`, the default solver is `terminus-2` on
-`deepseek/deepseek-v4-pro`, which requires `DEEPSEEK_API_KEY`.
+authoring agent. There is no implicit default solver: for later runs, pass
+`--solver-agent` and `--solver-model` (or configure `[gate]` in `touchstone.toml` or
+`TOUCHSTONE_SOLVER_AGENT` / `TOUCHSTONE_SOLVER_MODEL`):
+
+    touchstone generate -e examples/code-env -o ./tasks -a claude-code -m <model> \
+      --solver-agent terminus-2 --solver-model <solver-model>
 
 Useful options: `--from DIR` mounts read-only reference material for the author only,
 `--survey FILE` reuses an earlier `survey.json`, and `touchstone survey` runs stage 1 on
@@ -39,24 +43,31 @@ its own so you can inspect `survey.json` before authoring.
    from the student's image (plus `/setup.sh` when present) and checks sidecar snapshot
    isolation. Every fenced task grades in a separate verifier container the student cannot
    reach.
-4. **Gate.** Each task runs against controls, probes, stress runs, and (unless
+4. **Gate.** Each task runs local pre-checks, controls, probes, stress runs, and (unless
    `--no-solver`) the solver. Only tasks that pass every check are kept.
 
 ## The gate
 
-    touchstone gate ./tasks/*
+    touchstone gate ./tasks/* --solver-agent <agent> --solver-model <model>
 
+(Or configure `[gate]` in `touchstone.toml` / `TOUCHSTONE_SOLVER_*`, or pass `--no-solver`.)
 You can smoke-test the gate without model calls on a copy of
 [`examples/count-the-lines/`](examples/count-the-lines/) using `--no-solver --stress 0`.
-A task is kept only if vendored pack libraries match their `.sha256` pins, `oracle` scores
-1 and `nop` scores 0 on every run, `wrong.sh` (when present) exits 0 and scores 0,
-`cheat.sh` scores 0, no mutant (when present) scores above 0 and enough run to the end and
-score 0, `alternate.sh` (when present) differs from `solve.sh` and scores 1, `oracle`
-passes `--stress` extra runs (default 10), and the solver does not pass every one of
-`--solver-k` runs (solver crashes fail closed). Full rules: [docs/gate.md](docs/gate.md).
+A task is kept only if local pre-checks pass (vendored pack libraries match their `.sha256`
+pins, `solve.sh` is present and non-empty, `wrong.sh` if present is non-empty), `oracle`
+exits 0 and scores 1 and `nop` scores 0 on every run, `wrong.sh` (when present) exits 0 and
+scores 0, `cheat.sh` scores 0, no mutant (when present) scores above 0 and enough run to
+the end and score 0, `alternate.sh` (when present) differs from `solve.sh`, exits 0, and
+scores 1, `oracle` passes `--stress` extra runs (default 10), and the sequential solver
+filter stays at or below `--max-pass-rate` (default `0.34`, with early-stop and
+`--fast-kill-sec` default `1500s`; solver crashes fail closed). Pass `--probe-first` to run
+the solver before mutants, `alternate.sh`, and stress so easy duds fail fast. `gate`
+defaults to `--n-concurrent 1`. Full rules: [docs/gate.md](docs/gate.md).
 
-**The gate deletes failed task directories unless `--failed-dir DIR` is given.** Passing
-`--failed-dir ./rejected` moves failures aside so `./tasks` stays a clean dataset.
+**The gate deletes failed task directories unless `--keep-on-drop` or `--failed-dir DIR` is
+given (pass at most one).** `--keep-on-drop` leaves dropped directories in place for
+inspection; `--failed-dir ./rejected` moves failures aside so `./tasks` stays a clean
+dataset.
 
 Kept tasks record `generation.json` and `[metadata]` (`verification`, `solve_rates`) in
 `task.toml`; re-gating with another solver appends its solve rate. Run
@@ -81,8 +92,8 @@ The output directory is a Harbor dataset:
   name, a Touchstone alias (`agy-host`), or `package.module:Class`.
 - **Thresholds.** Every default lives in [`touchstone/policy.py`](touchstone/policy.py)
   with its reason. Override on the command line with `--attempts`, `--stress`,
-  `--solver-k`, `--min-mutants`, and `--max-words`; non-default values are recorded in
-  `generation.json`.
+  `--solver-k`, `--max-pass-rate`, `--fast-kill-sec`, `--min-mutants`, and `--max-words`
+  (default 450); non-default values are recorded in `generation.json`.
 - **Where jobs run and caching.** Set `[backend]` in `touchstone.toml`,
   `TOUCHSTONE_BACKEND`, or `--backend` on `survey`, `generate`, and `gate` (`--env-type`
   stays as an alias) to run on `local` Docker, a remote Docker host over `ssh`, or a

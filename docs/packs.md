@@ -69,7 +69,7 @@ When `-e/--env` is not given to `touchstone generate --pack DIR` or
 
 A pack adds domain guidance and pinned grading helpers; it **cannot** change gate keep
 rules, disable probes, or override thresholds (`MIN_MUTANTS`, `MAX_WORDS`, `ATTEMPTS`,
-`STRESS`, `SOLVER_K`, `MIN_AGENT_SEC`). There is no `pack.toml`, and any extra config
+`STRESS`, `SOLVER_K`, `MAX_PASS_RATE`, `FAST_KILL_SEC`, `MIN_AGENT_SEC`). There is no `pack.toml`, and any extra config
 files placed in a pack directory are ignored. Non-default thresholds must be passed
 explicitly on the command line (and are recorded in `generation.json`).
 
@@ -80,11 +80,11 @@ explicitly on the command line (and are recorded in `generation.json`).
 touchstone survey --pack ./my-pack -a claude-code -o survey.json
 
 # Generate (uses my-pack/environment/, appends survey.md/author.md, mounts tools/, forwards --pack to gate)
-touchstone generate --pack ./my-pack -o ./tasks -a claude-code
+touchstone generate --pack ./my-pack -o ./tasks -a claude-code --no-solver
 
 # Override the environment while still using the pack's prompts, tools, and pins
-touchstone generate -e ./other-env --pack ./my-pack -o ./tasks -a claude-code
+touchstone generate -e ./other-env --pack ./my-pack -o ./tasks -a claude-code --no-solver
 
 # Gate existing tasks against the pack's tools/*.sha256 pins
-touchstone gate --pack ./my-pack ./tasks/*
+touchstone gate --pack ./my-pack --no-solver ./tasks/*
 ```

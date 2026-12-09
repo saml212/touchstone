@@ -10,6 +10,8 @@ from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any
 
+from ..policy import FAST_KILL_SEC, MAX_PASS_RATE
+
 SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv"})
 SKIP_FILES = frozenset({".DS_Store"})
 _GATE_METADATA_KEYS = ("verification", "solve_rates")
@@ -237,6 +239,7 @@ def gate_key(
     red_team_model: str = "",
     red_team_prompt: Path | None = None,
     thresholds: Mapping[str, Any] | None = None,
+    probe_first: bool = False,
 ) -> str:
     """Content key for a model-free gate record."""
     rt_enabled = bool(red_team)
@@ -256,6 +259,7 @@ def gate_key(
             "red_team_model": red_team_model if rt_enabled else "",
             "red_team_prompt_hash": rt_prompt_hash,
             "thresholds": dict(thresholds) if thresholds else {},
+            "probe_first": bool(probe_first),
         }
     )
 
@@ -266,8 +270,11 @@ def solver_key(
     arch: str,
     agent: str,
     model: str | None = None,
+    max_pass_rate: float = MAX_PASS_RATE,
+    fast_kill_sec: float | None = FAST_KILL_SEC,
 ) -> str:
     """Content key for a solver-filter record."""
+    fast_kill = float(fast_kill_sec) if fast_kill_sec else 0.0
     return _hash_obj(
         {
             "v": 1,
@@ -276,5 +283,7 @@ def solver_key(
             "arch": arch,
             "agent": agent,
             "model": model or "",
+            "max_pass_rate": float(max_pass_rate),
+            "fast_kill_sec": fast_kill,
         }
     )

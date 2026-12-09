@@ -17,8 +17,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import policy
-
 DEFAULT_BACKEND = "local"
 DEFAULT_LEDGER = "sqlite:///.touchstone/ledger.db"
 CONFIG_FILENAME = "touchstone.toml"
@@ -41,8 +39,8 @@ class LedgerSettings:
 class GateSettings:
     """Resolved ``[gate]`` solver defaults (never numeric thresholds)."""
 
-    solver_agent: str = policy.SOLVER.name or ""
-    solver_model: str | None = policy.SOLVER.model_name
+    solver_agent: str | None = None
+    solver_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -183,9 +181,11 @@ def _pick_first(*values: str | None, default: str) -> str:
 
 
 def _resolve_solver_model(
-    effective_agent: str,
+    effective_agent: str | None,
     candidates: tuple[tuple[str | None, str | None], ...],
 ) -> str | None:
+    if effective_agent is None:
+        return None
     for target_agent, model in candidates:
         if model is not None and (target_agent is None or target_agent == effective_agent):
             return model
@@ -201,22 +201,19 @@ def _resolve_gate_settings(
     file_agent: str | None,
     file_model: str | None,
 ) -> GateSettings:
-    policy_agent = policy.SOLVER.name or ""
-    policy_model = policy.SOLVER.model_name
     f_agent, f_model = _clean_opt(flag_agent), _clean_opt(flag_model)
     e_agent, e_model = _clean_opt(env_agent), _clean_opt(env_model)
     c_agent, c_model = _clean_opt(file_agent), _clean_opt(file_model)
 
-    effective_agent = _pick_first(f_agent, e_agent, c_agent, default=policy_agent)
-    env_target = e_agent or c_agent or policy_agent
-    file_target = c_agent or policy_agent
+    effective_agent = f_agent or e_agent or c_agent
+    env_target = e_agent or c_agent
+    file_target = c_agent
     effective_model = _resolve_solver_model(
         effective_agent,
         (
             (None, f_model),
             (env_target, e_model),
             (file_target, c_model),
-            (policy_agent, policy_model),
         ),
     )
     return GateSettings(solver_agent=effective_agent, solver_model=effective_model)

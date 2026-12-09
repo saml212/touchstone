@@ -702,14 +702,14 @@ class TestPublishedMeasurements:
         )
         controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
         solver = agent_config("agy-host", "m2")
-        create = _alias_solver_create(tmp_path, controls, [1.0, 1.0, 0.0])
+        create = _alias_solver_create(tmp_path, controls, [1.0, 0.0, 0.0])
         with patch.object(Job, "create", create):
             await gate([task], "docker", None, True, solver=solver)
         manifest = json.loads((task / "generation.json").read_text())
         assert manifest["survey_job"] == "s"
         assert manifest["solve_rates"] == [
             {"agent": "x", "model": "m1", "passes": 0, "runs": 3},
-            {"agent": "agy-host", "model": "m2", "passes": 2, "runs": 3},
+            {"agent": "agy-host", "model": "m2", "passes": 1, "runs": 3},
         ]
 
     @pytest.mark.asyncio
@@ -884,7 +884,7 @@ class TestFailedDirAndPolicyOverrides:
 
     @pytest.mark.asyncio
     async def test_gate_does_not_apply_word_count_rule_to_tasks(self, tmp_path):
-        task = _task(tmp_path, "handwritten", **{"instruction.md": "word " * 200})
+        task = _task(tmp_path, "handwritten", **{"instruction.md": "word " * 500})
         create, _ = _job(
             tmp_path, [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
         )
@@ -909,3 +909,336 @@ class TestFailedDirAndPolicyOverrides:
             (failed / name).mkdir(parents=True)
         with pytest.raises(ValueError, match="99 tasks named dup"):
             move_failed(task, failed)
+
+
+class TestGatePrecheck:
+    SOLVER = agent_config("terminus-2", "test-model")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_exit_file", [True, False])
+    async def test_wrong_nonzero_exit_under_harbor_028_fails_fast_before_solver(
+        self, tmp_path, with_exit_file
+    ):
+        task = _task(tmp_path, "t", **{"solution/wrong.sh": "curl -f bad\n"}, **_battery())
+        trial_dir = tmp_path / "jobs" / "w" / "t__oracle"
+        if with_exit_file:
+            (trial_dir / "agent").mkdir(parents=True)
+            (trial_dir / "agent" / "exit-code.txt").write_text("17\n")
+        seen = []
+
+        async def create(config):
+            seen.append(config)
+            path = config.tasks[0].path
+            if path == task:
+                trials = [_trial(path, "oracle", 1.0), _trial(path, "nop", 0.0)]
+            else:
+                bad = _trial(path, "oracle", None, trial_dir=trial_dir)
+                bad.exception_info = NS(
+                    exception_type="NonZeroAgentExitCodeError",
+                    exception_message="Oracle solution exited with code 17",
+                )
+                trials = [bad]
+            return NS(
+                job_dir=tmp_path / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials * config.n_samples)),
+            )
+
+        with patch.object(Job, "create", create):
+            verdicts = await gate(
+                [task], "docker", tmp_path / "jobs", True, solver=self.SOLVER, stress=5
+            )
+        assert not verdicts[task]["kept"]
+        assert verdicts[task]["reason"].startswith(
+            "wrong attempt exited 17 (wrong.sh must run to the end and exit 0)"
+        )
+        # Only controls and wrong.sh ran; cheat, mutants, alternate, stress and solver were skipped.
+        assert len(seen) == 2
+        assert all(a.name != self.SOLVER.name for c in seen for a in c.agents)
+        assert not task.exists()
+
+    @pytest.mark.asyncio
+    async def test_oracle_nonzero_exit_fails_fast_before_wrong_and_solver(self, tmp_path):
+        task = _task(tmp_path, "t", **{"solution/wrong.sh": "true\n"})
+        seen = []
+
+        async def create(config):
+            seen.append(config)
+            bad = _trial(task, "oracle", None)
+            bad.exception_info = NS(
+                exception_type="NonZeroAgentExitCodeError",
+                exception_message="Oracle solution exited with code 2",
+            )
+            trials = [bad, _trial(task, "nop", 0.0)] * config.n_samples
+            return NS(
+                job_dir=tmp_path / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(Job, "create", create):
+            verdicts = await gate(
+                [task], "docker", tmp_path / "jobs", True, solver=self.SOLVER
+            )
+        assert not verdicts[task]["kept"]
+        assert verdicts[task]["reason"] == (
+            "oracle exited 2 (solve.sh must run to the end and exit 0)"
+        )
+        assert len(seen) == 1
+        assert not task.exists()
+
+    @pytest.mark.asyncio
+    async def test_static_precheck_fails_fast_with_zero_harbor_jobs(self, tmp_path):
+        missing = _task(tmp_path, "missing")
+        (missing / "solution" / "solve.sh").unlink()
+        empty_solve = _task(
+            tmp_path, "empty-solve", **{"solution/solve.sh": "# only comment\n"}
+        )
+        empty_wrong = _task(
+            tmp_path, "empty-wrong", **{"solution/wrong.sh": "  \n# blank\n"}
+        )
+        pack = TestPackLibrary()._pack(tmp_path)
+        bad_pack = _task(
+            tmp_path,
+            "bad-pack",
+            **{"tests/pgops_grade.py": TestPackLibrary.LIB + "# edit\n"},
+        )
+        create = AsyncMock()
+        with patch.object(Job, "create", create):
+            verdicts = await gate(
+                [missing, empty_solve, empty_wrong, bad_pack],
+                "docker",
+                tmp_path / "jobs",
+                True,
+                solver=self.SOLVER,
+                pack=pack,
+            )
+        create.assert_not_called()
+        assert verdicts[missing]["reason"] == "solution/solve.sh is missing"
+        assert verdicts[empty_solve]["reason"] == "solution/solve.sh is empty"
+        assert verdicts[empty_wrong]["reason"] == "solution/wrong.sh is empty"
+        assert (
+            "tests/pgops_grade.py differs from the pack's library"
+            in verdicts[bad_pack]["reason"]
+        )
+        assert all(v["job"] is None for v in verdicts.values())
+
+    def test_report_omits_job_when_none(self, tmp_path):
+        task = _task(tmp_path, "t")
+        fake = AsyncMock(
+            return_value={
+                task: {"kept": False, "reason": "solution/wrong.sh is empty", "job": None}
+            }
+        )
+        with patch("touchstone.gate.gate", fake):
+            result = CliRunner().invoke(app, ["gate", str(task), "--no-solver"])
+        assert result.exit_code == 1
+        assert "Dropped: t: solution/wrong.sh is empty" in result.output
+        assert "(job:" not in result.output
+
+
+class TestProbeFirstKeepAndConcurrency:
+    SOLVER = agent_config("terminus-2", "test-model")
+
+    @pytest.mark.asyncio
+    async def test_probe_first_kills_fast_dud_in_six_trials_and_keeps_dir(self, tmp_path):
+        dud = _task(
+            tmp_path, "dud", **{"solution/wrong.sh": "echo wrong\n"}, **_battery()
+        )
+        seen = []
+        solver_queue = [(1.0, None, 400.0), (1.0, None, 500.0)]
+
+        async def create(config):
+            agent = config.agents[0]
+            first = config.tasks[0].path
+            if agent.name == self.SOLVER.name:
+                kind = "solver"
+                reward, err, dur = solver_queue.pop(0)
+                trials = [
+                    _trial(t.path, agent.name, reward, err, duration_sec=dur)
+                    for t in config.tasks
+                ]
+            elif first.parent != tmp_path:
+                kind = first.parent.name.split("-")[0]
+                trials = [
+                    _trial(t.path, "oracle", 0.0) for t in config.tasks
+                ] * config.n_samples
+            else:
+                kind = "controls" if len(config.agents) == 2 else "stress"
+                trials = [
+                    _trial(t.path, a.name, float(a.name == "oracle"))
+                    for t in config.tasks
+                    for a in config.agents
+                ] * config.n_samples
+            seen.append((kind, config, len(trials)))
+            return NS(
+                job_dir=tmp_path / "jobs" / kind,
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(Job, "create", create):
+            verdicts = await gate(
+                [dud],
+                "docker",
+                tmp_path / "jobs",
+                True,
+                attempts=1,
+                solver=self.SOLVER,
+                solver_k=5,
+                max_pass_rate=0.4,
+                fast_kill_sec=1500.0,
+                stress=10,
+                probe_first=True,
+                keep_on_drop=True,
+            )
+        assert [k for k, _, _ in seen] == [
+            "controls",
+            "wrong",
+            "cheat",
+            "solver",
+            "solver",
+        ]
+        total_trials = sum(n for _, _, n in seen)
+        assert total_trials == 6
+        assert all(c.n_concurrent_trials == 1 for _, c, _ in seen)
+        assert not verdicts[dud]["kept"]
+        assert "fast-kill" in verdicts[dud]["reason"]
+        assert dud.exists()
+        assert not (dud / "generation.json").exists()
+
+    @pytest.mark.asyncio
+    async def test_probe_first_runs_heavy_probes_after_solver_on_survivors_only(
+        self, tmp_path
+    ):
+        dud = _task(tmp_path, "dud", **{"solution/wrong.sh": "echo w\n"}, **_battery())
+        hard = _task(tmp_path, "hard", **{"solution/wrong.sh": "echo w\n"}, **_battery())
+        seen = []
+        queues = {
+            "dud": [(1.0, None, 200.0), (1.0, None, 200.0)],
+            "hard": [(0.0, None, 900.0), (0.0, None, 900.0), (0.0, None, 900.0)],
+        }
+
+        async def create(config):
+            agent = config.agents[0]
+            first = config.tasks[0].path
+            if agent.name == self.SOLVER.name:
+                kind = "solver"
+                trials = []
+                for t in config.tasks:
+                    r, err, dur = queues[t.path.name].pop(0)
+                    trials.append(_trial(t.path, agent.name, r, err, duration_sec=dur))
+            elif first.parent != tmp_path:
+                kind = first.parent.name.split("-")[0]
+                reward = 1.0 if kind == "alternate" else 0.0
+                trials = [
+                    _trial(t.path, "oracle", reward) for t in config.tasks
+                ] * config.n_samples
+            else:
+                kind = "controls" if len(config.agents) == 2 else "stress"
+                trials = [
+                    _trial(t.path, a.name, float(a.name == "oracle"))
+                    for t in config.tasks
+                    for a in config.agents
+                ] * config.n_samples
+            seen.append((kind, [t.path.name for t in config.tasks]))
+            return NS(
+                job_dir=tmp_path / "jobs" / kind,
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(Job, "create", create):
+            verdicts = await gate(
+                [dud, hard],
+                "docker",
+                tmp_path / "jobs",
+                True,
+                attempts=1,
+                solver=self.SOLVER,
+                solver_k=3,
+                stress=3,
+                probe_first=True,
+            )
+        assert [k for k, _ in seen] == [
+            "controls",
+            "wrong",
+            "cheat",
+            "solver",
+            "solver",
+            "solver",
+            "mutant",
+            "alternate",
+            "stress",
+        ]
+        # Heavy probes after solver only run on hard, never on the dropped dud.
+        assert all(name.startswith("hard") for name in seen[6][1])
+        assert seen[7][1] == ["hard"]
+        assert seen[8][1] == ["hard"]
+        assert not verdicts[dud]["kept"] and not dud.exists()
+        assert verdicts[hard]["kept"]
+        assert verdicts[hard]["rewards"]["mutants"]["killed"] == 10
+        assert verdicts[hard]["rewards"]["alternate"] == 1
+        assert verdicts[hard]["rewards"]["stress"] == {"runs": 3, "passed": 3}
+        assert verdicts[hard]["rewards"]["solver_passes"] == 0
+
+    @pytest.mark.asyncio
+    async def test_keep_on_drop_preserves_failed_tasks_across_checks(self, tmp_path):
+        precheck_fail = _task(tmp_path, "missing-solve")
+        (precheck_fail / "solution/solve.sh").unlink()
+        control_fail = _task(tmp_path, "bad-oracle")
+        controls = [_trial(control_fail, "oracle", 0.0), _trial(control_fail, "nop", 0.0)]
+        create, _ = _job(tmp_path, controls)
+        with patch.object(Job, "create", create):
+            verdicts = await gate(
+                [precheck_fail, control_fail],
+                "docker",
+                tmp_path / "jobs",
+                True,
+                keep_on_drop=True,
+            )
+        assert not verdicts[precheck_fail]["kept"] and precheck_fail.exists()
+        assert not verdicts[control_fail]["kept"] and control_fail.exists()
+
+    @pytest.mark.asyncio
+    async def test_gate_defaults_to_concurrency_one_and_accepts_override(self, tmp_path):
+        task = _task(tmp_path, "t")
+        seen = []
+
+        async def create(config):
+            seen.append(config.n_concurrent_trials)
+            trials = [
+                _trial(t.path, a.name, float(t.path == task and a.name == "oracle"))
+                for t in config.tasks
+                for a in config.agents
+            ] * config.n_samples
+            return NS(
+                job_dir=tmp_path / "jobs" / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(Job, "create", create):
+            await gate([task], "docker", tmp_path / "jobs", True, attempts=1)
+        assert seen and all(c == 1 for c in seen)
+
+        seen.clear()
+        with patch.object(Job, "create", create):
+            await gate([task], "docker", tmp_path / "jobs", True, concurrent=2, attempts=1)
+        assert seen and all(c == 2 for c in seen)
+
+        with pytest.raises(ValueError, match="concurrent"):
+            await gate([task], "docker", None, True, concurrent=0)
+
+    @pytest.mark.asyncio
+    async def test_keep_on_drop_and_failed_dir_are_mutually_exclusive(self, tmp_path):
+        task = _task(tmp_path, "t")
+        create = AsyncMock()
+        with (
+            patch.object(Job, "create", create),
+            pytest.raises(ValueError, match="not both"),
+        ):
+            await gate(
+                [task],
+                "docker",
+                tmp_path / "jobs",
+                True,
+                failed_dir=tmp_path / "rejected",
+                keep_on_drop=True,
+            )
+        create.assert_not_called()

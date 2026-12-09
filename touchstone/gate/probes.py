@@ -56,10 +56,10 @@ def _wrong_reason(task: Path, key: Key, runs: Runs, attempts: int) -> tuple[Any,
     """Score a wrong attempt; it must raise nothing, exit 0 every run and score 0."""
     score, why = _verdict(runs.rewards.get(key, []), 0, attempts)
     exits = runs.exit_codes.get(key)
-    if key in runs.errors:
-        return score, f"wrong attempt raised: {runs.errors[key]}"
     if exits:
         return score, (f"wrong attempt exited {exits[0]} (wrong.sh must run to the end and exit 0)")
+    if key in runs.errors:
+        return score, f"wrong attempt raised: {runs.errors[key]}"
     return score, f"wrong attempt {why}" if why else ""
 
 
@@ -91,10 +91,10 @@ def _alternate_reason(task: Path, key: Key, runs: Runs, attempts: int) -> tuple[
     score, why = _verdict(runs.rewards.get(key, []), 1, attempts)
     if same_script(task / ALTERNATE, task / "solution/solve.sh"):
         return score, "alternate.sh is solve.sh reformatted, not a different approach"
-    if key in runs.errors:
-        return score, f"alternate solution raised: {runs.errors[key]}"
     if runs.exit_codes.get(key):
         return score, f"alternate solution exited {runs.exit_codes[key][0]}"
+    if key in runs.errors:
+        return score, f"alternate solution raised: {runs.errors[key]}"
     reason = f"the test rejects a correct solution: alternate.sh {why}" if why else ""
     return score, reason
 

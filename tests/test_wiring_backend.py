@@ -260,7 +260,16 @@ class TestCliBackendSelectionAndPreflight:
             for argv in (
                 ["gate", str(task), "--no-solver"],
                 ["survey", "-e", str(env), "-a", "claude-code"],
-                ["generate", "-e", str(env), "-o", str(tmp_path / "out"), "-a", "claude-code"],
+                [
+                    "generate",
+                    "-e",
+                    str(env),
+                    "-o",
+                    str(tmp_path / "out"),
+                    "-a",
+                    "claude-code",
+                    "--no-solver",
+                ],
             ):
                 res = CliRunner().invoke(app, argv)
                 assert res.exit_code == 1, (argv, res.output)

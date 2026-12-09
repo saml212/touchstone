@@ -9,8 +9,10 @@ import pytest
 from fakes import _env, _survey_json, _task
 from typer.testing import CliRunner
 
+from touchstone import policy
+from touchstone.agents import agent_config
 from touchstone.cli import app
-from touchstone.policy import ATTEMPTS, SOLVER, SOLVER_K, STRESS
+from touchstone.policy import ATTEMPTS, FAST_KILL_SEC, MAX_PASS_RATE, MAX_WORDS, SOLVER_K, STRESS
 from touchstone.survey import check_survey
 
 
@@ -43,6 +45,7 @@ class TestCli:
                     str(tmp_path / "out"),
                     "-a",
                     "claude-code",
+                    "--no-solver",
                 ],
             )
         assert result.exit_code == 1
@@ -54,7 +57,7 @@ class TestCli:
             return_value={task: {"kept": False, "reason": "nop scored 1.0", "job": "j"}}
         )
         with patch("touchstone.gate.gate", fake):
-            result = CliRunner().invoke(app, ["gate", str(task)])
+            result = CliRunner().invoke(app, ["gate", str(task), "--no-solver"])
         assert result.exit_code == 1
         assert "Dropped: t: nop scored 1.0" in result.output
         assert fake.call_args.kwargs["attempts"] == ATTEMPTS
@@ -63,26 +66,84 @@ class TestCli:
         task = _task(tmp_path, "t")
         fake = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
         with patch("touchstone.gate.gate", fake):
-            result = CliRunner().invoke(app, ["gate", str(task), "--attempts", "3"])
+            result = CliRunner().invoke(
+                app, ["gate", str(task), "--no-solver", "--attempts", "3"]
+            )
         assert result.exit_code == 0, result.output
         assert fake.call_args.kwargs["attempts"] == 3
 
-    def test_gate_runs_the_default_solver_unless_told_not_to(self, tmp_path):
+    def test_gate_requires_explicit_solver_unless_no_solver(self, tmp_path):
         task = _task(tmp_path, "t")
         fake = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
+        assert not hasattr(policy, "SOLVER")
         with patch("touchstone.gate.gate", fake):
-            CliRunner().invoke(app, ["gate", str(task)])
-            default = fake.call_args.kwargs
-            CliRunner().invoke(
-                app, ["gate", str(task), "--solver-model", "m", "--solver-k", "5"]
+            missing = CliRunner().invoke(app, ["gate", str(task)])
+            no_model = CliRunner().invoke(
+                app, ["gate", str(task), "--solver-agent", "terminus-2"]
+            )
+            no_agent = CliRunner().invoke(
+                app, ["gate", str(task), "--solver-model", "m"]
+            )
+            assert missing.exit_code == 1 and "--solver-agent" in missing.output
+            assert no_model.exit_code == 1 and "--solver-model" in no_model.output
+            assert no_agent.exit_code == 1 and "--solver-agent" in no_agent.output
+            fake.assert_not_called()
+
+            ok = CliRunner().invoke(
+                app,
+                [
+                    "gate",
+                    str(task),
+                    "--solver-agent",
+                    "terminus-2",
+                    "--solver-model",
+                    "m",
+                    "--solver-k",
+                    "5",
+                    "--max-pass-rate",
+                    "0.4",
+                    "--fast-kill-sec",
+                    "900",
+                ],
             )
             custom = fake.call_args.kwargs
-            CliRunner().invoke(app, ["gate", str(task), "--no-solver"])
+            alias_res = CliRunner().invoke(
+                app, ["gate", str(task), "--solver-agent", "agy-host"]
+            )
+            alias_kw = fake.call_args.kwargs
+            skipped_res = CliRunner().invoke(app, ["gate", str(task), "--no-solver"])
             skipped = fake.call_args.kwargs
-        assert default["solver"] == SOLVER and default["solver_k"] == SOLVER_K
+        assert ok.exit_code == 0, ok.output
+        assert alias_res.exit_code == 0, alias_res.output
+        assert skipped_res.exit_code == 0, skipped_res.output
         assert custom["solver"].name == "terminus-2"
         assert custom["solver"].model_name == "m" and custom["solver_k"] == 5
+        assert custom["max_pass_rate"] == 0.4 and custom["fast_kill_sec"] == 900.0
+        assert alias_kw["solver"].import_path == "touchstone.agents.agy_host:AgyHost"
+        assert alias_kw["solver"].model_name is None
         assert skipped["solver"] is None
+        assert skipped["max_pass_rate"] == MAX_PASS_RATE
+        assert skipped["fast_kill_sec"] == FAST_KILL_SEC
+
+    def test_generate_requires_explicit_solver_before_surveying(self, tmp_path):
+        env = _env(tmp_path)
+        survey = AsyncMock()
+        with patch("touchstone.survey.survey", survey):
+            result = CliRunner().invoke(
+                app,
+                [
+                    "generate",
+                    "-e",
+                    str(env),
+                    "-o",
+                    str(tmp_path / "out"),
+                    "-a",
+                    "claude-code",
+                ],
+            )
+        assert result.exit_code == 1
+        assert "--solver-agent" in result.output
+        survey.assert_not_called()
 
 
 class TestGenerateWiring:
@@ -121,6 +182,7 @@ class TestGenerateWiring:
                     "2",
                     "--from",
                     str(material),
+                    "--no-solver",
                 ],
             )
         assert result.exit_code == 0, result.output
@@ -166,6 +228,10 @@ class TestGenerateWiring:
                 str(tmp_path / "out2"),
                 "-a",
                 "x",
+                "--solver-agent",
+                "agy-host",
+                "--solver-model",
+                "gemini-4-neon-xhigh",
             ]
             result = CliRunner().invoke(app, args + (["-n", str(n)] if n else []))
         assert result.exit_code == 0, result.output
@@ -177,7 +243,51 @@ class TestGenerateWiring:
         assert fenced.call_args.args[1:] == (want_internals, shape == "service")
         assert all(a.split("\n")[1] == f"Shape: {shape}" for a in addenda)
         assert gate.call_args.args[4]["survey"] == plan
-        assert gate.call_args.args[7:] == (SOLVER, SOLVER_K, STRESS)
+        assert gate.call_args.args[7:] == (
+            agent_config("agy-host", "gemini-4-neon-xhigh"),
+            SOLVER_K,
+            STRESS,
+        )
+        assert gate.call_args.kwargs["pack"] is None
+        assert gate.call_args.kwargs["max_pass_rate"] == MAX_PASS_RATE
+        assert gate.call_args.kwargs["fast_kill_sec"] == FAST_KILL_SEC
+
+    def test_generate_passes_pack_to_gate(self, tmp_path):
+        env = _env(tmp_path)
+        plan = check_survey(json.loads(_survey_json(shape="code")))
+        task = _task(tmp_path / "out", "job-0")
+        pack = tmp_path / "pack"
+        pack.mkdir()
+        gate = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
+        with (
+            patch(
+                "touchstone.survey.survey",
+                AsyncMock(return_value=(plan, tmp_path / "s")),
+            ),
+            patch(
+                "touchstone.author.author",
+                AsyncMock(return_value=([task], tmp_path / "j")),
+            ),
+            patch("touchstone.fence.fence"),
+            patch("touchstone.gate.gate", gate),
+        ):
+            result = CliRunner().invoke(
+                app,
+                [
+                    "generate",
+                    "-e",
+                    str(env),
+                    "-o",
+                    str(tmp_path / "out2"),
+                    "-a",
+                    "x",
+                    "--pack",
+                    str(pack),
+                    "--no-solver",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        assert gate.call_args.kwargs["pack"] == pack
 
 
 def test_version_prints_the_installed_version():
@@ -195,7 +305,8 @@ class TestNewFlagsAndOptions:
         params = list(inspect.signature(_run_generate).parameters.values())
         assert len(params) == 1
         opts = GenerateOptions(env=None, out=Path_placeholder(), agent="claude-code")
-        assert opts.min_mutants == 8 and opts.max_words == 120 and opts.no_gate is False
+        assert opts.min_mutants == 8 and opts.max_words == MAX_WORDS == 450
+        assert opts.no_gate is False and opts.probe_first is False and opts.keep_on_drop is False
 
     def test_stage_positional_signatures_and_gate_stress_default_stay(self):
         import inspect
@@ -319,7 +430,7 @@ class TestNewFlagsAndOptions:
         env = _env(tmp_path)
         plan = check_survey(json.loads(_survey_json()))
         good = _task(tmp_path / "authored", "job-0")
-        wordy = _task(tmp_path / "authored", "job-1", **{"instruction.md": "word " * 150})
+        wordy = _task(tmp_path / "authored", "job-1", **{"instruction.md": "word " * 500})
         failed = tmp_path / "rejected"
         gate_mock = AsyncMock(return_value={good: {"kept": True, "rewards": {}}})
         with (
@@ -342,12 +453,13 @@ class TestNewFlagsAndOptions:
                     "claude-code",
                     "-n",
                     "2",
+                    "--no-solver",
                     "--failed-dir",
                     str(failed),
                     "--min-mutants",
                     "5",
                     "--max-words",
-                    "120",
+                    str(MAX_WORDS),
                 ],
             )
         assert res.exit_code == 0, res.output
@@ -419,6 +531,123 @@ class TestNewFlagsAndOptions:
             "max_words": 200
         }
 
+    def test_cli_gate_wires_concurrency_probe_first_and_keep_on_drop(self, tmp_path):
+        task = _task(tmp_path, "t")
+        fake = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
+        with patch("touchstone.gate.gate", fake):
+            r1 = CliRunner().invoke(app, ["gate", str(task), "--no-solver"])
+            defaults = fake.call_args.kwargs
+            r2 = CliRunner().invoke(
+                app,
+                [
+                    "gate",
+                    str(task),
+                    "--no-solver",
+                    "--n-concurrent",
+                    "2",
+                    "--probe-first",
+                    "--keep-on-drop",
+                ],
+            )
+            custom = fake.call_args.kwargs
+        assert r1.exit_code == 0, r1.output
+        assert r2.exit_code == 0, r2.output
+        assert defaults["concurrent"] == 1
+        assert defaults["probe_first"] is False
+        assert defaults["keep_on_drop"] is False
+        assert custom["concurrent"] == 2
+        assert custom["probe_first"] is True
+        assert custom["keep_on_drop"] is True
+
+    def test_cli_generate_wires_probe_first_and_keep_on_drop(self, tmp_path):
+        env = _env(tmp_path)
+        plan = check_survey(json.loads(_survey_json(shape="code")))
+        good = _task(
+            tmp_path / "out",
+            "job-0",
+            **{
+                "task.toml": (
+                    'schema_version = "1.4"\nartifacts = ["/app"]\n'
+                    "metadata = { expert_time_estimate_hours = 2 }\n"
+                ),
+            },
+        )
+        bad = _task(tmp_path / "out", "job-1", **{"environment/test.sh": "x\n"})
+        gate = AsyncMock(return_value={good: {"kept": True, "rewards": {}}})
+        with (
+            patch(
+                "touchstone.survey.survey",
+                AsyncMock(return_value=(plan, tmp_path / "s")),
+            ),
+            patch(
+                "touchstone.author.author",
+                AsyncMock(return_value=([good, bad], tmp_path / "j")),
+            ),
+            patch("touchstone.gate.gate", gate),
+        ):
+            res = CliRunner().invoke(
+                app,
+                [
+                    "generate",
+                    "-e",
+                    str(env),
+                    "-o",
+                    str(tmp_path / "out2"),
+                    "-a",
+                    "x",
+                    "--no-solver",
+                    "--probe-first",
+                    "--keep-on-drop",
+                ],
+            )
+        assert res.exit_code == 0, res.output
+        assert gate.call_args.kwargs["probe_first"] is True
+        assert gate.call_args.kwargs["keep_on_drop"] is True
+        # Fence-dropped task directory is preserved when --keep-on-drop is set.
+        assert (tmp_path / "out2" / "job-1").exists()
+
+    def test_cli_rejects_both_keep_on_drop_and_failed_dir(self, tmp_path):
+        task = _task(tmp_path, "t")
+        env = _env(tmp_path)
+        failed = tmp_path / "rejected"
+        gate_mock = AsyncMock()
+        survey_mock = AsyncMock()
+        with (
+            patch("touchstone.gate.gate", gate_mock),
+            patch("touchstone.survey.survey", survey_mock),
+        ):
+            r_gate = CliRunner().invoke(
+                app,
+                [
+                    "gate",
+                    str(task),
+                    "--no-solver",
+                    "--keep-on-drop",
+                    "--failed-dir",
+                    str(failed),
+                ],
+            )
+            r_gen = CliRunner().invoke(
+                app,
+                [
+                    "generate",
+                    "-e",
+                    str(env),
+                    "-o",
+                    str(tmp_path / "out"),
+                    "-a",
+                    "x",
+                    "--no-solver",
+                    "--keep-on-drop",
+                    "--failed-dir",
+                    str(failed),
+                ],
+            )
+        assert r_gate.exit_code == 1 and "not both" in r_gate.output
+        assert r_gen.exit_code == 1 and "not both" in r_gen.output
+        gate_mock.assert_not_called()
+        survey_mock.assert_not_called()
+
 
 class TestSurveyCommand:
     def test_survey_writes_reusable_survey_json(self, tmp_path):
@@ -463,6 +692,7 @@ class TestSurveyCommand:
                     "claude-code",
                     "--survey",
                     str(out_file),
+                    "--no-solver",
                 ],
             )
         assert res2.exit_code == 1  # author produced nothing, but survey loaded cleanly
@@ -612,8 +842,12 @@ class TestCliHelp:
         res = CliRunner().invoke(app, ["gate", "--help"])
         assert res.exit_code == 0
         assert "docs/gate.md" in res.output
-        assert "oracle=1" in res.output
+        assert "oracle exits 0 and scores 1" in res.output
         assert "--failed-dir" in res.output
+        assert "--keep-on-drop" in res.output
+        assert "--probe-first" in res.output
+        assert "--max-pass-rate" in res.output
+        assert "--fast-kill-sec" in res.output
         assert "--n-concurrent" in res.output
         assert "--min-mutants" in res.output
         assert "--max-words" not in res.output
@@ -623,6 +857,10 @@ class TestCliHelp:
         gen_help = CliRunner().invoke(app, ["generate", "--help"])
         assert gen_help.exit_code == 0
         assert "--max-words" in gen_help.output
+        assert "--probe-first" in gen_help.output
+        assert "--keep-on-drop" in gen_help.output
+        assert "--max-pass-rate" in gen_help.output
+        assert "--fast-kill-sec" in gen_help.output
 
     @pytest.mark.parametrize("cmd", ["generate", "survey"])
     def test_env_type_uses_compact_type_metavar(self, cmd):
