@@ -1,5 +1,24 @@
-"""Host-side Harbor agents for Touchstone."""
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from Harbor's generator for Touchstone.
+"""Harbor agents Touchstone hosts, and how an agent name becomes an AgentConfig."""
 
-from .agy_host import AgyHost, AgyHostContaminationError
+from __future__ import annotations
 
-__all__ = ["AgyHost", "AgyHostContaminationError"]
+from harbor.models.trial.config import AgentConfig
+
+# Named Touchstone-hosted Harbor agents mapped to AgentConfig(import_path=...).
+AGENT_ALIASES: dict[str, str] = {
+    "agy-host": "touchstone.agents.agy_host:AgyHost",
+}
+
+
+def agent_config(agent: str, model: str | None = None) -> AgentConfig:
+    """Build a Harbor AgentConfig, resolving Touchstone aliases to import_path."""
+    if (import_path := AGENT_ALIASES.get(agent)) is not None:
+        return AgentConfig(import_path=import_path, model_name=model)
+    return AgentConfig(name=agent, model_name=model)
+
+
+from .agy_host import AgyHost, AgyHostContaminationError  # noqa: E402
+
+__all__ = ["AGENT_ALIASES", "AgyHost", "AgyHostContaminationError", "agent_config"]

@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from touchstone.generate.helpers import scigrade as sg
+from touchstone.helpers import scigrade as sg
 
 
 def test_close_uses_relative_and_absolute_tolerance_and_rejects_non_finite():

@@ -15,7 +15,13 @@ from pydantic import ValidationError
 from rich.console import Console
 from typer import Argument, Option
 
-from ..generate import generator as gen
+from .. import author as _author
+from .. import fence as _fence
+from .. import gate as _gate
+from .. import policy
+from .. import survey as _survey
+from ..agents import agent_config
+from ..harness import material_hashes
 from . import app
 
 console = Console()
@@ -61,11 +67,11 @@ def _solver(skip: bool, agent: str, model: str | None) -> AgentConfig | None:
     if skip:
         return None
     resolved_model = (
-        gen.SOLVER.model_name
-        if model is None and agent == gen.SOLVER.name
+        policy.SOLVER.model_name
+        if model is None and agent == policy.SOLVER.name
         else (model or None)
     )
-    return gen.agent_config(agent, resolved_model)
+    return agent_config(agent, resolved_model)
 
 
 RULE_LABEL = "Rule (for your test; see when it may appear in instruction.md)"
@@ -95,8 +101,8 @@ def _collect_and_fence_one(
 ) -> Path | None:
     task = None
     try:
-        (task,) = gen.collect([one], out, src)
-        gen.fence(task, internals, is_service)
+        (task,) = _author.collect([one], out, src)
+        _fence.fence(task, internals, is_service)
         return task
     except ValueError as e:
         if task is not None:
@@ -133,20 +139,20 @@ async def _run_generate(
     jobs_dir: Path | None,
     quiet: bool,
     concurrent: int | None,
-    attempts: int = gen.ATTEMPTS,
+    attempts: int = policy.ATTEMPTS,
     solver: AgentConfig | None = None,
-    solver_k: int = gen.SOLVER_K,
+    solver_k: int = policy.SOLVER_K,
     survey_file: Path | None = None,
-    stress: int = gen.STRESS,
+    stress: int = policy.STRESS,
 ) -> None:
     if survey_file is not None:
-        plan, survey_job = gen.load_survey(survey_file), survey_file
+        plan, survey_job = _survey.load_survey(survey_file), survey_file
     else:
-        plan, survey_job = await gen.survey(
+        plan, survey_job = await _survey.survey(
             env, agent, model, src, env_type, jobs_dir, quiet
         )
     addenda = _build_addenda(plan, n)
-    produced, author_job = await gen.author(
+    produced, author_job = await _author.author(
         env, agent, model, src, addenda, env_type, jobs_dir, quiet, concurrent
     )
     if not produced:
@@ -157,7 +163,7 @@ async def _run_generate(
     )
     record = {
         "environment": env.resolve().name,
-        "material": gen.material_hashes(src),
+        "material": material_hashes(src),
         "agent": agent,
         "model": model,
         "survey": plan,
@@ -165,7 +171,7 @@ async def _run_generate(
         "author_job": str(author_job),
     }
     _report(
-        await gen.gate(
+        await _gate.gate(
             tasks,
             env_type,
             jobs_dir,
@@ -223,12 +229,12 @@ def generate(
     attempts: Annotated[
         int,
         Option("--attempts", min=1, help="Times the gate runs each control."),
-    ] = gen.ATTEMPTS,
-    solver_agent: SolverAgent = gen.SOLVER.name or "",
+    ] = policy.ATTEMPTS,
+    solver_agent: SolverAgent = policy.SOLVER.name or "",
     solver_model: SolverModel = None,
-    solver_k: SolverK = gen.SOLVER_K,
+    solver_k: SolverK = policy.SOLVER_K,
     no_solver: NoSolver = False,
-    stress: Stress = gen.STRESS,
+    stress: Stress = policy.STRESS,
     survey_file: Annotated[
         Path | None,
         Option(
@@ -279,12 +285,12 @@ def gate(
     attempts: Annotated[
         int,
         Option("--attempts", min=1, help="Times the gate runs each control."),
-    ] = gen.ATTEMPTS,
-    solver_agent: SolverAgent = gen.SOLVER.name or "",
+    ] = policy.ATTEMPTS,
+    solver_agent: SolverAgent = policy.SOLVER.name or "",
     solver_model: SolverModel = None,
-    solver_k: SolverK = gen.SOLVER_K,
+    solver_k: SolverK = policy.SOLVER_K,
     no_solver: NoSolver = False,
-    stress: Stress = gen.STRESS,
+    stress: Stress = policy.STRESS,
     pack: Annotated[
         Path | None,
         Option("--pack", help="Pack directory; tests/ copies of its tools/ libraries must match."),
@@ -298,7 +304,7 @@ def gate(
     try:
         _report(
             run_async(
-                gen.gate(
+                _gate.gate(
                     tasks,
                     env_type,
                     jobs_dir,

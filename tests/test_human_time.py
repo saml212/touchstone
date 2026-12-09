@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from touchstone.generate import human_time as ht
+from touchstone import human_time as ht
 
 
 def _fixture_task(root):

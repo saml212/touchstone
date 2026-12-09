@@ -1,21 +1,5 @@
-"""Harbor task generator ported into Touchstone."""
+"""Compatibility: the pipeline used to live here. Import from the stage modules instead."""
 
-from .generator import (
-    author,
-    check_survey,
-    collect,
-    fence,
-    gate,
-    material_hashes,
-    survey,
-)
+from .generator import author, check_survey, collect, fence, gate, material_hashes, survey
 
-__all__ = [
-    "author",
-    "check_survey",
-    "collect",
-    "fence",
-    "gate",
-    "material_hashes",
-    "survey",
-]
+__all__ = ["author", "check_survey", "collect", "fence", "gate", "material_hashes", "survey"]

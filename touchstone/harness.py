@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from Harbor's generator for Touchstone.
+"""Run Harbor jobs and read what their trials showed."""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+import tempfile
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+from harbor.job import Job
+from harbor.models.job.config import JobConfig
+from harbor.models.trial.config import (
+    AgentConfig,
+    EnvironmentConfig,
+    ServiceVolumeConfig,
+    TaskConfig,
+)
+from harbor.models.trial.result import TrialResult
+
+SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv"}
+# Numeric grading helper the teacher copies into tests/ for a task with a numeric outcome.
+SCIGRADE = Path(__file__).parent / "helpers" / "scigrade.py"
+
+
+def _mkdir(jobs_dir: Path | None) -> Path:
+    path = Path(jobs_dir or "jobs")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _files(root: Path) -> list[Path]:
+    if root.is_file():
+        return [root]
+    return [
+        p
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and not p.is_symlink() and SKIP_DIRS.isdisjoint(p.relative_to(root).parts)
+    ]
+
+
+def material_hashes(root: Path | None) -> dict[str, str]:
+    if root is None:
+        return {}
+    root = root.resolve()
+    return {
+        (p.name if p == root else p.relative_to(root).as_posix()): hashlib.sha256(
+            p.read_bytes()
+        ).hexdigest()
+        for p in _files(root)
+    }
+
+
+# A trial is identified by the task directory it ran on and the agent that ran.
+Key = tuple[Path, str]
+
+
+def _trial_key(trial: TrialResult) -> Key:
+    # A Harbor package name can differ from the directory name, especially for copied tasks.
+    path = trial.config.task.path
+    if path is None:
+        raise ValueError(f"Harbor trial did not report a local path for {trial.task_name}")
+    return path.resolve(), trial.config.agent.name or ""
+
+
+def _trial_reward(trial: Any) -> float | None:
+    values = trial.verifier_result.rewards if trial.verifier_result else None
+    return (values or {}).get("reward")
+
+
+def _reward_runs(result: Any) -> dict[Key, list[float | None]]:
+    runs: dict[Key, list[float | None]] = {}
+    for trial in result.trial_results:
+        runs.setdefault(_trial_key(trial), []).append(_trial_reward(trial))
+    return runs
+
+
+def _verdict(runs: list[float | None], want: float, attempts: int) -> tuple[Any, str]:
+    """Return the score to record for a control and why it fails (empty if it passes).
+
+    Every attempt must score want; the recorded score is the first that did not."""
+    off = [r for r in runs if r != want]
+    score = off[0] if off else (want if runs else None)
+    if len(runs) < attempts:
+        return score, f"ran {len(runs)} of {attempts} times"
+    if off:
+        tally = f" in {len(off)} of {len(runs)} runs" if len(runs) > 1 else ""
+        return score, f"scored {off[0]}{tally}"
+    return score, ""
+
+
+def _trial_errors(result: Any) -> dict[tuple[Path, str], str]:
+    return {
+        _trial_key(trial): trial.exception_info.exception_message
+        for trial in result.trial_results
+        if trial.exception_info
+    }
+
+
+def _read_exit_code(path: Path) -> int | str | None:
+    raw = path.read_text(errors="replace").strip()
+    try:
+        code = int(raw)
+    except ValueError:
+        return raw or "<empty>"
+    return code or None
+
+
+def _exit_codes(result: Any) -> dict[tuple[Path, str], list[int | str]]:
+    """Non-zero exit codes of each trial's agent; Harbor's oracle writes
+    agent/exit-code.txt in the trial directory when solve.sh exits non-zero."""
+    codes: dict[tuple[Path, str], list[int | str]] = {}
+    for trial in result.trial_results:
+        path = Path(unquote(urlparse(trial.trial_uri).path)) / "agent" / "exit-code.txt"
+        if path.is_file() and (code := _read_exit_code(path)) is not None:
+            codes.setdefault(_trial_key(trial), []).append(code)
+    return codes
+
+
+def _mount(source: Path, target: str) -> ServiceVolumeConfig:
+    src = str(source.resolve())
+    return {"type": "bind", "source": src, "target": target, "read_only": True}
+
+
+def _job_name() -> str:
+    return f"{datetime.now():%Y-%m-%d__%H-%M-%S}-{uuid.uuid4().hex[:6]}"
+
+
+@dataclass(frozen=True)
+class Harness:
+    """Where Harbor jobs run and how: the settings every phase of one command shares."""
+
+    env_type: Any
+    jobs_dir: Path | None
+    quiet: bool
+    concurrent: int | None = None
+
+    async def run(
+        self,
+        tasks: list[Path],
+        agents: list[AgentConfig],
+        attempts: int = 1,
+        mounts: list[ServiceVolumeConfig] | None = None,
+    ) -> tuple[Any, Any]:
+        """Run agents on tasks as one Harbor job; return the job and its result."""
+        config = JobConfig(
+            job_name=_job_name(),
+            quiet=self.quiet,
+            jobs_dir=_mkdir(self.jobs_dir),
+            agents=agents,
+            environment=EnvironmentConfig(
+                type=self.env_type, **({"mounts": mounts} if mounts else {})
+            ),
+            tasks=[TaskConfig(path=t) for t in tasks],
+            n_samples=attempts,
+            **({"n_concurrent_trials": self.concurrent} if self.concurrent else {}),
+        )
+        job = await Job.create(config)
+        return job, await job.run()
+
+
+@dataclass(frozen=True)
+class Runs:
+    """What one job's trials showed, each keyed by task directory and agent."""
+
+    rewards: dict[Key, list[float | None]]
+    errors: dict[Key, str]
+    exit_codes: dict[Key, list[int | str]]
+
+    @classmethod
+    def of(cls, result: Any) -> Runs:
+        return cls(_reward_runs(result), _trial_errors(result), _exit_codes(result))
+
+
+def _build_template_tasks(
+    template: Path, env: Path, env_dir: Path, jobs_dir: Path | None, addenda: list[str]
+) -> list[Path]:
+    root = Path(tempfile.mkdtemp(prefix=f"{template.name}-", dir=_mkdir(jobs_dir)))
+    task_dirs: list[Path] = []
+    for i, addendum in enumerate(addenda):
+        task_dir = root / f"{env.resolve().name}-{i + 1}"
+        shutil.copytree(template, task_dir)
+        shutil.copytree(env_dir, task_dir / "environment")
+        if addendum:
+            with (task_dir / "instruction.md").open("a") as f:
+                f.write("\n" + addendum.rstrip() + "\n")
+        task_dirs.append(task_dir)
+    return task_dirs
+
+
+async def _run_template(
+    template: Path,
+    env: Path,
+    agent: AgentConfig,
+    material: Path | None,
+    harness: Harness,
+    addenda: list[str],
+) -> tuple[list[Path], Path, Any]:
+    """Run one template task per addendum in a privileged copy of env."""
+    env_dir = env / "environment" if (env / "environment").is_dir() else env
+    if not (env_dir / "Dockerfile").is_file():
+        raise ValueError(f"no Dockerfile under {env}")
+    task_dirs = _build_template_tasks(template, env, env_dir, harness.jobs_dir, addenda)
+    mounts = [
+        _mount(env_dir, "/privileged/environment"),
+        _mount(SCIGRADE, "/privileged/helpers/scigrade.py"),
+    ]
+    if material is not None:
+        mounts.append(_mount(material, "/privileged/material"))
+    job, result = await harness.run(task_dirs, [agent], mounts=mounts)
+    outs = [
+        Path(job.job_dir) / trial.trial_name / "artifacts" / "out" for trial in result.trial_results
+    ]
+    return outs, job.job_dir, result

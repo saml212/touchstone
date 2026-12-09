@@ -967,14 +967,14 @@ class TestCli:
         }
         with (
             patch(
-                "touchstone.generate.generator.survey",
+                "touchstone.survey.survey",
                 AsyncMock(return_value=(plan, tmp_path / "s")),
             ),
             patch(
-                "touchstone.generate.generator.author",
+                "touchstone.author.author",
                 AsyncMock(return_value=([], tmp_path / "j")),
             ),
-            patch("touchstone.generate.generator.gate", AsyncMock()),
+            patch("touchstone.gate.gate", AsyncMock()),
         ):
             result = CliRunner().invoke(
                 app,
@@ -996,7 +996,7 @@ class TestCli:
         fake = AsyncMock(
             return_value={task: {"kept": False, "reason": "nop scored 1.0", "job": "j"}}
         )
-        with patch("touchstone.generate.generator.gate", fake):
+        with patch("touchstone.gate.gate", fake):
             result = CliRunner().invoke(app, ["gate", str(task)])
         assert result.exit_code == 1
         assert "Dropped: t: nop scored 1.0" in result.output
@@ -1005,7 +1005,7 @@ class TestCli:
     def test_gate_passes_attempts(self, tmp_path):
         task = _task(tmp_path, "t")
         fake = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
-        with patch("touchstone.generate.generator.gate", fake):
+        with patch("touchstone.gate.gate", fake):
             result = CliRunner().invoke(app, ["gate", str(task), "--attempts", "3"])
         assert result.exit_code == 0, result.output
         assert fake.call_args.kwargs["attempts"] == 3
@@ -1013,7 +1013,7 @@ class TestCli:
     def test_gate_runs_the_default_solver_unless_told_not_to(self, tmp_path):
         task = _task(tmp_path, "t")
         fake = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
-        with patch("touchstone.generate.generator.gate", fake):
+        with patch("touchstone.gate.gate", fake):
             CliRunner().invoke(app, ["gate", str(task)])
             default = fake.call_args.kwargs
             CliRunner().invoke(
@@ -1749,14 +1749,14 @@ class TestGenerateWiring:
         gate = AsyncMock(return_value={good: {"kept": True, "rewards": {}}})
         with (
             patch(
-                "touchstone.generate.generator.survey",
+                "touchstone.survey.survey",
                 AsyncMock(return_value=(plan, tmp_path / "s")),
             ),
             patch(
-                "touchstone.generate.generator.author",
+                "touchstone.author.author",
                 AsyncMock(return_value=([leaky, good, bad], tmp_path / "j")),
             ),
-            patch("touchstone.generate.generator.gate", gate),
+            patch("touchstone.gate.gate", gate),
         ):
             result = CliRunner().invoke(
                 app,
@@ -1796,18 +1796,18 @@ class TestGenerateWiring:
         plan = g.check_survey(json.loads(_survey_json(shape=shape)))
         task = _task(tmp_path / "out", "job-0")
         author = AsyncMock(return_value=([task], tmp_path / "j"))
-        fence = patch("touchstone.generate.generator.fence")
+        fence = patch("touchstone.fence.fence")
         gate = AsyncMock(
             return_value={task: {"kept": True, "rewards": {"oracle": 1.0, "nop": 0.0}}}
         )
         with (
             patch(
-                "touchstone.generate.generator.survey",
+                "touchstone.survey.survey",
                 AsyncMock(return_value=(plan, tmp_path / "s")),
             ),
-            patch("touchstone.generate.generator.author", author),
+            patch("touchstone.author.author", author),
             fence as fenced,
-            patch("touchstone.generate.generator.gate", gate),
+            patch("touchstone.gate.gate", gate),
         ):
             args = [
                 "generate",
@@ -1845,8 +1845,8 @@ class TestSurveyReuse:
         survey = AsyncMock()
         author = AsyncMock(return_value=([], tmp_path / "j"))
         with (
-            patch("touchstone.generate.generator.survey", survey),
-            patch("touchstone.generate.generator.author", author),
+            patch("touchstone.survey.survey", survey),
+            patch("touchstone.author.author", author),
         ):
             result = CliRunner().invoke(
                 app,
@@ -1877,7 +1877,7 @@ class TestSurveyReuse:
         saved = tmp_path / "survey.json"
         saved.write_text(json.dumps({**self.PLAN, "jobs": []}))
         author = AsyncMock()
-        with patch("touchstone.generate.generator.author", author):
+        with patch("touchstone.author.author", author):
             result = CliRunner().invoke(
                 app,
                 [
@@ -2132,7 +2132,7 @@ class TestStress:
     def test_cli_gate_and_generate_pass_stress(self, tmp_path):
         task = _task(tmp_path, "t")
         fake = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
-        with patch("touchstone.generate.generator.gate", fake):
+        with patch("touchstone.gate.gate", fake):
             CliRunner().invoke(app, ["gate", str(task), "--no-solver"])
             default = fake.call_args.kwargs["stress"]
             CliRunner().invoke(app, ["gate", str(task), "--no-solver", "--stress", "100"])

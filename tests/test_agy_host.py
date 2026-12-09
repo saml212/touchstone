@@ -596,7 +596,7 @@ class TestAgentAliases:
         task = tmp_path / "t"
         task.mkdir()
         fake_gate = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
-        with patch("touchstone.generate.generator.gate", fake_gate):
+        with patch("touchstone.gate.gate", fake_gate):
             r1 = CliRunner().invoke(
                 app,
                 [
@@ -655,9 +655,9 @@ class TestAgentAliases:
         author = AsyncMock(return_value=([task], tmp_path / "a"))
         gate = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
         with (
-            patch("touchstone.generate.generator.survey", survey),
-            patch("touchstone.generate.generator.author", author),
-            patch("touchstone.generate.generator.gate", gate),
+            patch("touchstone.survey.survey", survey),
+            patch("touchstone.author.author", author),
+            patch("touchstone.gate.gate", gate),
         ):
             res = CliRunner().invoke(
                 app,
