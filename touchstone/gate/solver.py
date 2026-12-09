@@ -91,18 +91,18 @@ async def _filter_by_solver(
     survivors = card.passing(tasks)
     if not survivors:
         return {}
-    job, result = await harness.run(survivors, [solver], k)
-    _require_graded(result.trial_results, job.job_dir)
+    job_dir, result = await harness.run(survivors, [solver], k)
+    _require_graded(result.trial_results, job_dir)
     runs, errors = _solver_task_runs(result.trial_results)
     agent_id = solver.name or solver.import_path or ""
     label = f"{agent_id} {solver.model_name or ''}".strip()
     for task in survivors:
         key = (task.resolve(), solver.name or "")
-        passes, why = _solver_drop_reason(runs.get(key, []), errors.get(key), k, label, job.job_dir)
+        passes, why = _solver_drop_reason(runs.get(key, []), errors.get(key), k, label, job_dir)
         card.scores[task]["solver_passes"] = passes
         if why:
             card.reasons[task].append(why)
     return {
         "solver": {"agent": agent_id or None, "model": solver.model_name, "k": k},
-        "solver_job": str(job.job_dir),
+        "solver_job": str(job_dir),
     }

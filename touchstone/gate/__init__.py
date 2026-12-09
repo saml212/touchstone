@@ -11,6 +11,7 @@ from typing import Any
 
 from harbor.models.trial.config import AgentConfig
 
+from ..backends import Backend
 from ..harness import Harness, _reward_runs, _trial_errors, _verdict
 from ..packs import load_pack
 from ..policy import ATTEMPTS, MIN_MUTANTS, SOLVER_K, overrides
@@ -126,6 +127,7 @@ async def gate(
     *,
     failed_dir: Path | None = None,
     min_mutants: int = MIN_MUTANTS,
+    backend: Backend | None = None,
 ) -> dict[Path, dict[str, Any]]:
     """Keep each task only if any pack library it vendors under tests/ is unchanged (given
     a pack directory; see tools/<name>.sha256); in every one of `attempts` runs, oracle
@@ -139,8 +141,8 @@ async def gate(
     """
     _check_gate_args(tasks, attempts, solver_k, min_mutants, failed_dir)
     loaded_pack = load_pack(pack) if pack is not None else None
-    harness = Harness(env_type, jobs_dir, quiet, concurrent)
-    job, result = await harness.run(tasks, [ORACLE, NOP], attempts)
+    harness = Harness(env_type, jobs_dir, quiet, concurrent, backend=backend)
+    job_dir, result = await harness.run(tasks, [ORACLE, NOP], attempts)
     card = _judge_controls(tasks, result, attempts)
     for t in tasks if loaded_pack is not None else []:
         card.reasons[t] += loaded_pack.vendored_reasons(t)
@@ -150,7 +152,7 @@ async def gate(
         solved = await _filter_by_solver(tasks, solver, solver_k, harness, card)
     full_record = {
         **(record or {}),
-        "gate_job": str(job.job_dir),
+        "gate_job": str(job_dir),
         "attempts": attempts,
         **solved,
     }

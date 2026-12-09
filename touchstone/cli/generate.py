@@ -21,6 +21,7 @@ from .. import fence as _fence
 from .. import gate as _gate
 from .. import policy
 from .. import survey as _survey
+from ..backends import Backend
 from ..gate.record import move_failed
 from ..harness import material_hashes
 from ..packs import load_pack, resolve_env
@@ -28,6 +29,7 @@ from . import app
 from .common import (
     AgentOption,
     AttemptsOption,
+    BackendOption,
     ConcurrentOption,
     EnvOption,
     EnvTypeOption,
@@ -44,6 +46,8 @@ from .common import (
     SolverModel,
     Stress,
     console,
+    effective_env_type,
+    prepare_backend,
     resolve_solver,
 )
 
@@ -112,7 +116,7 @@ class GenerateOptions:
     model: str | None = None
     src: Path | None = None
     n: int | None = None
-    env_type: EnvironmentType = EnvironmentType.DOCKER
+    env_type: EnvironmentType | None = None
     jobs_dir: Path | None = None
     quiet: bool = False
     concurrent: int | None = None
@@ -126,6 +130,7 @@ class GenerateOptions:
     failed_dir: Path | None = None
     min_mutants: int = policy.MIN_MUTANTS
     max_words: int = policy.MAX_WORDS
+    backend: str | None = None
 
 
 def _dispose_fenced_failure(task: Path, failed_dir: Path | None) -> str:
@@ -169,7 +174,10 @@ def _collect_and_fence(
 
 
 async def _load_or_run_survey(
-    resolved_env: Path, opts: GenerateOptions
+    resolved_env: Path,
+    opts: GenerateOptions,
+    eff_env_type: EnvironmentType,
+    active_backend: Backend,
 ) -> tuple[dict[str, Any], Path]:
     if opts.survey_file is not None:
         return _survey.load_survey(opts.survey_file), opts.survey_file
@@ -178,10 +186,11 @@ async def _load_or_run_survey(
         opts.agent,
         opts.model,
         opts.src,
-        opts.env_type,
+        eff_env_type,
         opts.jobs_dir,
         opts.quiet,
         pack=opts.pack,
+        backend=active_backend,
     )
 
 
@@ -194,7 +203,11 @@ def _write_ungated(tasks: list[Path], record: dict[str, Any]) -> None:
 async def _run_generate(opts: GenerateOptions) -> None:
     loaded_pack = load_pack(opts.pack) if opts.pack is not None else None
     resolved_env = resolve_env(opts.env, loaded_pack)
-    plan, survey_job = await _load_or_run_survey(resolved_env, opts)
+    active_backend = prepare_backend(opts.backend, opts.env_type)
+    eff_env_type = effective_env_type(active_backend, opts.env_type)
+    plan, survey_job = await _load_or_run_survey(
+        resolved_env, opts, eff_env_type, active_backend
+    )
     addenda = _build_addenda(plan, opts.n)
     produced, author_job = await _author.author(
         resolved_env,
@@ -202,12 +215,13 @@ async def _run_generate(opts: GenerateOptions) -> None:
         opts.model,
         opts.src,
         addenda,
-        opts.env_type,
+        eff_env_type,
         opts.jobs_dir,
         opts.quiet,
         opts.concurrent,
         pack=opts.pack,
         min_mutants=opts.min_mutants,
+        backend=active_backend,
     )
     if not produced:
         console.print(f"[red]No task written (job: {author_job})[/red]")
@@ -230,7 +244,7 @@ async def _run_generate(opts: GenerateOptions) -> None:
         return
     verdicts = await _gate.gate(
         tasks,
-        opts.env_type,
+        eff_env_type,
         opts.jobs_dir,
         opts.quiet,
         record,
@@ -242,6 +256,7 @@ async def _run_generate(opts: GenerateOptions) -> None:
         pack=opts.pack,
         failed_dir=opts.failed_dir,
         min_mutants=opts.min_mutants,
+        backend=active_backend,
     )
     _report(verdicts)
 
@@ -257,7 +272,8 @@ def generate(
         int | None,
         Option("-n", help="Tasks to author, one per surveyed job (default: every job)."),
     ] = None,
-    env_type: EnvTypeOption = EnvironmentType.DOCKER,
+    backend: BackendOption = None,
+    env_type: EnvTypeOption = None,
     jobs_dir: JobsDirOption = None,
     quiet: QuietOption = False,
     concurrent: ConcurrentOption = None,
@@ -312,6 +328,7 @@ def generate(
         failed_dir=failed_dir,
         min_mutants=min_mutants,
         max_words=max_words,
+        backend=backend,
     )
     try:
         run_async(_run_generate(opts))
@@ -326,7 +343,8 @@ def generate(
 )
 def gate(
     tasks: Annotated[list[Path], Argument(help="Task directories to check.")],
-    env_type: EnvTypeOption = EnvironmentType.DOCKER,
+    backend: BackendOption = None,
+    env_type: EnvTypeOption = None,
     jobs_dir: JobsDirOption = None,
     quiet: QuietOption = False,
     concurrent: ConcurrentOption = None,
@@ -340,13 +358,15 @@ def gate(
     failed_dir: FailedDirOption = None,
     min_mutants: MinMutantsOption = policy.MIN_MUTANTS,
 ) -> None:
-    solver = resolve_solver(no_solver, solver_agent, solver_model)
     try:
+        solver = resolve_solver(no_solver, solver_agent, solver_model)
+        active_backend = prepare_backend(backend, env_type)
+        eff_env_type = effective_env_type(active_backend, env_type)
         _report(
             run_async(
                 _gate.gate(
                     tasks,
-                    env_type,
+                    eff_env_type,
                     jobs_dir,
                     quiet,
                     concurrent=concurrent,
@@ -357,6 +377,7 @@ def gate(
                     pack=pack,
                     failed_dir=failed_dir,
                     min_mutants=min_mutants,
+                    backend=active_backend,
                 )
             )
         )

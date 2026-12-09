@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Annotated
 
 from harbor.cli.utils import run_async
-from harbor.models.environment_type import EnvironmentType
 from pydantic import ValidationError
 from typer import Option
 
@@ -17,6 +16,7 @@ from ..packs import load_pack, resolve_env
 from . import app
 from .common import (
     AgentOption,
+    BackendOption,
     EnvOption,
     EnvTypeOption,
     FromOption,
@@ -25,6 +25,8 @@ from .common import (
     PackOption,
     QuietOption,
     console,
+    effective_env_type,
+    prepare_backend,
 )
 
 
@@ -43,7 +45,8 @@ def survey(
     model: ModelOption = None,
     src: FromOption = None,
     pack: PackOption = None,
-    env_type: EnvTypeOption = EnvironmentType.DOCKER,
+    backend: BackendOption = None,
+    env_type: EnvTypeOption = None,
     jobs_dir: JobsDirOption = None,
     quiet: QuietOption = False,
 ) -> None:
@@ -51,16 +54,19 @@ def survey(
     try:
         loaded_pack = load_pack(pack) if pack is not None else None
         resolved_env = resolve_env(env, loaded_pack)
+        active_backend = prepare_backend(backend, env_type)
+        eff_env_type = effective_env_type(active_backend, env_type)
         plan, job_dir = run_async(
             _survey.survey(
                 resolved_env,
                 agent,
                 model,
                 src,
-                env_type,
+                eff_env_type,
                 jobs_dir,
                 quiet,
                 pack=pack,
+                backend=active_backend,
             )
         )
         target = _survey_output_path(out)

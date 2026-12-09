@@ -31,7 +31,7 @@ class LocalBackend:
         self,
         options: Mapping[str, Any] | None = None,
         *,
-        runner: CommandRunner = run_subprocess,
+        runner: CommandRunner | None = None,
     ) -> None:
         opts = dict(options or {})
         self.docker_host: str | None = opts.pop("docker_host", None)
@@ -39,11 +39,12 @@ class LocalBackend:
         raw_arch = opts.pop("arch", None)
         self._arch: str | None = normalize_arch(raw_arch) if raw_arch else None
         self._env_kwargs: dict[str, Any] = opts
-        self._runner = runner
+        self._runner: CommandRunner | None = runner
 
     def _detect_arch(self) -> str:
         env = env_with_docker_host(self.docker_host)
-        res = self._runner(
+        runner = run_subprocess if self._runner is None else self._runner
+        res = runner(
             ["docker", "info", "--format", "{{.OSType}}/{{.Architecture}}"],
             env=env,
             timeout=10,

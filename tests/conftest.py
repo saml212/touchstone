@@ -1,0 +1,32 @@
+"""Shared pytest fixtures keeping unit tests offline and Docker-free."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+
+import pytest
+
+from touchstone.backends.base import CommandResult
+
+
+def _fake_local_docker(
+    cmd: list[str],
+    *,
+    stdin: str | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+) -> CommandResult:
+    return CommandResult(returncode=0, stdout="linux/amd64\n")
+
+
+@pytest.fixture(autouse=True)
+def _offline_local_docker_preflight(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if (
+        request.path.name == "test_backend_docker.py"
+        or os.environ.get("TOUCHSTONE_DOCKER_TESTS") == "1"
+    ):
+        return
+    monkeypatch.setattr("touchstone.backends.local.run_subprocess", _fake_local_docker)

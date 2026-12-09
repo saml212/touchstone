@@ -28,10 +28,21 @@ __all__ = [
     "LocalBackend",
     "PrivilegedUploadEnvironment",
     "RemoteSSHBackend",
+    "backend_name_for_env_type",
     "load_backend",
     "normalize_arch",
     "run_subprocess",
 ]
+
+
+def backend_name_for_env_type(env_type: Any) -> str | None:
+    """Map a Harbor ``EnvironmentType`` (or string) onto a Touchstone backend name."""
+    if env_type is None:
+        return None
+    raw = str(getattr(env_type, "value", env_type)).strip().lower()
+    if not raw:
+        return None
+    return "local" if raw == "docker" else raw
 
 
 def load_backend(
@@ -39,7 +50,7 @@ def load_backend(
     *,
     settings: Settings | None = None,
     extra_kwargs: Mapping[str, Any] | None = None,
-    runner: CommandRunner = run_subprocess,
+    runner: CommandRunner | None = None,
 ) -> Backend:
     """Build the active ``Backend`` from settings and an optional name override."""
     resolved = load_settings(backend=name) if settings is None else settings
@@ -50,12 +61,13 @@ def load_backend(
 
     if active == "local":
         return LocalBackend(options, runner=runner)
+    resolved_runner = run_subprocess if runner is None else runner
     if active == "ssh":
-        return RemoteSSHBackend(options, runner=runner)
+        return RemoteSSHBackend(options, runner=resolved_runner)
     try:
         env_type = EnvironmentType(active)
     except ValueError:
         raise ValueError(
             f"Unknown backend {active!r}. Expected 'local', 'ssh', or a Harbor environment type."
         ) from None
-    return HarborBackend(env_type, options, runner=runner)
+    return HarborBackend(env_type, options, runner=resolved_runner)

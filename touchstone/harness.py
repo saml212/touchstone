@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from harbor.job import Job
+from harbor.models.environment_type import EnvironmentType
 from harbor.models.job.config import JobConfig
 from harbor.models.trial.config import (
     AgentConfig,
@@ -23,6 +23,8 @@ from harbor.models.trial.config import (
     TaskConfig,
 )
 from harbor.models.trial.result import TrialResult
+
+from .backends import Backend, backend_name_for_env_type, load_backend
 
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv"}
 # Prefixes of the temporary directories that hold copies of tasks: the survey and author
@@ -152,6 +154,13 @@ class Harness:
     jobs_dir: Path | None
     quiet: bool
     concurrent: int | None = None
+    backend: Backend | None = None
+
+    def active_backend(self) -> Backend:
+        """Return the configured execution backend, resolving it on demand if needed."""
+        if self.backend is not None:
+            return self.backend
+        return load_backend(backend_name_for_env_type(self.env_type))
 
     async def run(
         self,
@@ -159,22 +168,22 @@ class Harness:
         agents: list[AgentConfig],
         attempts: int = 1,
         mounts: list[ServiceVolumeConfig] | None = None,
-    ) -> tuple[Any, Any]:
-        """Run agents on tasks as one Harbor job; return the job and its result."""
+    ) -> tuple[Path, Any]:
+        """Run agents on tasks through the active backend; return job_dir and result."""
+        env_cfg_type = self.env_type or EnvironmentType.DOCKER
         config = JobConfig(
             job_name=_job_name(),
             quiet=self.quiet,
             jobs_dir=_mkdir(self.jobs_dir),
             agents=agents,
             environment=EnvironmentConfig(
-                type=self.env_type, **({"mounts": mounts} if mounts else {})
+                type=env_cfg_type, **({"mounts": mounts} if mounts else {})
             ),
             tasks=[TaskConfig(path=t) for t in tasks],
             n_samples=attempts,
             **({"n_concurrent_trials": self.concurrent} if self.concurrent else {}),
         )
-        job = await Job.create(config)
-        return job, await job.run()
+        return await self.active_backend().run(config)
 
 
 @dataclass(frozen=True)
@@ -228,8 +237,8 @@ async def _run_template(
         mounts.append(_mount(material, "/privileged/material"))
     if extra_mounts:
         mounts.extend(extra_mounts)
-    job, result = await harness.run(task_dirs, [agent], mounts=mounts)
+    job_dir, result = await harness.run(task_dirs, [agent], mounts=mounts)
     outs = [
-        Path(job.job_dir) / trial.trial_name / "artifacts" / "out" for trial in result.trial_results
+        Path(job_dir) / trial.trial_name / "artifacts" / "out" for trial in result.trial_results
     ]
-    return outs, job.job_dir, result
+    return outs, job_dir, result
