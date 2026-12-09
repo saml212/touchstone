@@ -202,7 +202,7 @@ class TestLoadBackend:
             backend="local",
             backend_options={
                 "local": {"docker_host": "unix:///colima.sock"},
-                "ssh": {"host": "sam@mac-mini"},
+                "ssh": {"host": "user@docker-host.example"},
                 "ec2": {"region": "us-west-2", "ami_id": "ami-123"},
             },
         )
@@ -212,7 +212,7 @@ class TestLoadBackend:
 
         ssh = load_backend("ssh", settings=settings)
         assert isinstance(ssh, RemoteSSHBackend)
-        assert ssh.name == "ssh:sam@mac-mini"
+        assert ssh.name == "ssh:user@docker-host.example"
 
         ec2 = load_backend("ec2", settings=settings, extra_kwargs={"instance_type": "c7g.large"})
         assert isinstance(ec2, HarborBackend)
@@ -860,7 +860,7 @@ class _FakeSSHHandler:
     def _handle_ssh(self, cmd: list[str], stdin: str | None) -> CommandResult:
         script = cmd[-1]
         if "ARCH=" in script:
-            return CommandResult(0, stdout="HOME=/Users/sam\nARCH=linux/aarch64\n")
+            return CommandResult(0, stdout="HOME=/home/runner\nARCH=linux/aarch64\n")
         if script.startswith("cat > "):
             assert stdin is not None
             self._uploaded["raw"] = stdin
@@ -873,12 +873,12 @@ class _FakeSSHHandler:
 
     def _handle_rsync(self, cmd: list[str]) -> CommandResult:
         src, dst = cmd[-2], cmd[-1]
-        if not (src.startswith("sam@mac-mini:") and "/jobs/" in src):
+        if not (src.startswith("user@docker-host.example:") and "/jobs/" in src):
             return CommandResult(0)
         local_dest = Path(dst.rstrip("/"))
         local_dest.mkdir(parents=True, exist_ok=True)
         remote_task = Path(self._uploaded["data"]["tasks"][0]["path"])
-        remote_trial_dir = Path("/Users/sam/touchstone-runs/runs/j-ssh/jobs/j-ssh/my-task__abc")
+        remote_trial_dir = Path("/home/runner/touchstone-runs/runs/j-ssh/jobs/j-ssh/my-task__abc")
         trial = _fake_trial_result(remote_task, remote_trial_dir, reward=1.0)
         trial_local = local_dest / trial.trial_name
         trial_local.mkdir(parents=True, exist_ok=True)
@@ -996,7 +996,7 @@ class TestRemoteSSHBackend:
 
     def test_preflight_extracts_home_arch_and_exports_docker_host(self) -> None:
         spy = _SpyRunner(
-            lambda cmd, **kw: CommandResult(0, stdout="HOME=/Users/dev\nARCH=linux/aarch64\n")
+            lambda cmd, **kw: CommandResult(0, stdout="HOME=/home/dev\nARCH=linux/aarch64\n")
         )
         backend = RemoteSSHBackend(
             {
@@ -1038,7 +1038,7 @@ class TestRemoteSSHBackend:
         spy = _SpyRunner(_FakeSSHHandler(uploaded_config, run_call))
         backend = RemoteSSHBackend(
             {
-                "host": "sam@mac-mini",
+                "host": "user@docker-host.example",
                 "remote_root": "~/touchstone-runs",
                 "docker_host": "unix:///path/to/.colima/default/docker.sock",
             },
@@ -1075,15 +1075,15 @@ class TestRemoteSSHBackend:
 
         # Remote paths are absolute (expanded ~), preserve task basename, and hold no secrets.
         assert "sk-ant-topsecret" not in uploaded_config["raw"]
-        assert uploaded_config["data"]["jobs_dir"] == "/Users/sam/touchstone-runs/runs/j-ssh/jobs"
+        assert uploaded_config["data"]["jobs_dir"] == "/home/runner/touchstone-runs/runs/j-ssh/jobs"
         assert (
             uploaded_config["data"]["tasks"][0]["path"]
-            == "/Users/sam/touchstone-runs/runs/j-ssh/inputs/tasks/my-task"
+            == "/home/runner/touchstone-runs/runs/j-ssh/inputs/tasks/my-task"
         )
         mounts = uploaded_config["data"]["environment"]["mounts"]
         assert (
             mounts[0]["source"]
-            == "/Users/sam/touchstone-runs/runs/j-ssh/inputs/mounts/000/material"
+            == "/home/runner/touchstone-runs/runs/j-ssh/inputs/mounts/000/material"
         )
         assert mounts[1]["source"].endswith("/scigrade.py")
 
@@ -1107,7 +1107,7 @@ class TestRemoteSSHBackend:
 
         # Remote cleanup ran at the end.
         assert spy.calls[-1]["cmd"][0] == "ssh"
-        assert "rm -rf /Users/sam/touchstone-runs/runs/j-ssh" in spy.calls[-1]["cmd"][-1]
+        assert "rm -rf /home/runner/touchstone-runs/runs/j-ssh" in spy.calls[-1]["cmd"][-1]
 
     async def test_stage_tasks_batches_unique_twins_and_preserves_dot_and_duplicates(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

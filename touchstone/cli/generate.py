@@ -90,7 +90,7 @@ Keep rules (every applicable check must pass):
   - Red-team (opt-in --red-team AGENT[:MODEL]): runs after model-free probes
     with an adversarial prompt; any task it passes (> 0) is dropped. Crashed
     or ungraded trials are recorded without dropping the task.
-  - Solver (explicit --solver-agent / [gate] / TOUCHSTONE_SOLVER_AGENT, or
+  - Solver (explicit --solver-agent / \\[gate] / TOUCHSTONE_SOLVER_AGENT, or
     --no-solver): runs sequentially up to --solver-k times, early-stopping on
     2/2 clean passes under --fast-kill-sec (default 1500s) or passes exceeding
     floor(solver_k * --max-pass-rate) (default 0.34); fails closed on errors.
@@ -215,7 +215,10 @@ def _collect_and_fence_one(
             if task is not None
             else ""
         )
-        console.print(f"[red]Dropped:[/red] {one.name}: {e}{moved}")
+        console.print(
+            f"[red]Dropped:[/red] {_escape_markup(one.name)}: "
+            f"{_escape_markup(str(e))}{_escape_markup(moved)}"
+        )
         return None
 
 
@@ -456,7 +459,7 @@ def generate(
         )
         run_async(_run_generate(opts))
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {_escape_markup(str(e))}[/red]")
         raise SystemExit(1) from None
 
 
@@ -532,5 +535,5 @@ def gate(
                 active_ledger.close()
         _report(verdicts)
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {_escape_markup(str(e))}[/red]")
         raise SystemExit(1) from None

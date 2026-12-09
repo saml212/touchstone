@@ -30,7 +30,7 @@ def test_reads_touchstone_toml_in_cwd(tmp_path: Path) -> None:
 active = "ssh"
 
 [backend.ssh]
-host = "sam@mac-mini"
+host = "user@docker-host.example"
 remote_root = "~/runs"
 
 [ledger]
@@ -42,7 +42,10 @@ aws_profile = "touchstone"
     settings = load_settings(env={}, cwd=tmp_path)
     assert settings.backend == "ssh"
     assert settings.config_path == cfg
-    assert settings.options_for("ssh") == {"host": "sam@mac-mini", "remote_root": "~/runs"}
+    assert settings.options_for("ssh") == {
+        "host": "user@docker-host.example",
+        "remote_root": "~/runs",
+    }
     assert settings.ledger.url == "s3://my-bucket/ledger"
     assert settings.ledger.aws_region == "us-west-2"
     assert settings.ledger.aws_profile == "touchstone"

@@ -90,7 +90,7 @@ SolverAgent = Annotated[
         "--solver-agent",
         help=(
             "Agent for the solver filter (name, alias, or module.path:ClassName). "
-            "Required unless configured in [gate] / TOUCHSTONE_SOLVER_AGENT or --no-solver."
+            "Required unless configured in \\[gate] / TOUCHSTONE_SOLVER_AGENT or --no-solver."
         ),
     ),
 ]
@@ -100,7 +100,7 @@ SolverModel = Annotated[
         "--solver-model",
         help=(
             "Model for the solver filter. "
-            "Overrides TOUCHSTONE_SOLVER_MODEL and [gate].solver_model."
+            "Overrides TOUCHSTONE_SOLVER_MODEL and \\[gate].solver_model."
         ),
     ),
 ]

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import typer
+from rich.markup import escape as _escape_markup
 from rich.table import Table
 from typer import Argument, Option
 
@@ -157,7 +158,7 @@ def inspect(
     try:
         rows = [inspect_task(task) for task in discover_tasks(paths)]
     except (OSError, ValueError) as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {_escape_markup(str(e))}[/red]")
         raise SystemExit(1) from None
     if as_json:
         typer.echo(json.dumps(rows, indent=2))

@@ -9,6 +9,7 @@ from typing import Annotated
 
 from harbor.cli.utils import run_async
 from pydantic import ValidationError
+from rich.markup import escape as _escape_markup
 from typer import Option
 
 from .. import survey as _survey
@@ -77,5 +78,5 @@ def survey(
             f"({len(plan['jobs'])} jobs, shape: {plan['shape']}; job: {job_dir})"
         )
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {_escape_markup(str(e))}[/red]")
         raise SystemExit(1) from None
