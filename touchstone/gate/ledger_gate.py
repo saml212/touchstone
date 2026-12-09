@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from harbor.lint.rules import RuleSpec
 from harbor.models.trial.config import AgentConfig
 
 from ..backends import Backend
@@ -26,7 +27,7 @@ from ..ledger import (
 )
 from ..packs import Pack
 from ..policy import FAST_KILL_SEC, MAX_PASS_RATE, overrides
-from .probes import CHEAT
+from .probes import CHEAT, RED_TEAM_PROMPT
 from .record import Scorecard, _apply_gate_verdicts
 from .solver import _filter_by_solver, _max_solver_passes
 
@@ -50,6 +51,8 @@ class GateRunSpec:
     fast_kill_sec: float | None = FAST_KILL_SEC
     probe_first: bool = False
     keep_on_drop: bool = False
+    lint_rules: tuple[RuleSpec, ...] = ()
+    red_team: AgentConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,7 @@ class _ModelFreeOutcome:
     gate_job: str | None = None
     attempts: int = 0
     reason: str = ""
+    red_team_meta: dict[str, Any] = field(default_factory=dict)
     ledger_hit: bool = False
     busy: bool = False
 
@@ -75,6 +79,15 @@ def _solver_agent_id(solver: AgentConfig) -> str:
     return solver.name or solver.import_path or ""
 
 
+def _extract_red_team_meta(payload: dict[str, Any]) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    if "red_team" in payload:
+        meta["red_team"] = payload["red_team"]
+    if "red_team_job" in payload:
+        meta["red_team_job"] = payload["red_team_job"]
+    return meta
+
+
 def _model_free_from_record(record: LedgerRecord, default_attempts: int) -> _ModelFreeOutcome:
     payload = record.payload
     kept = record.status == "done" and payload.get("kept") is True
@@ -86,16 +99,22 @@ def _model_free_from_record(record: LedgerRecord, default_attempts: int) -> _Mod
         gate_job=gate_job,
         attempts=int(payload.get("attempts", default_attempts)),
         reason=reason,
+        red_team_meta=_extract_red_team_meta(payload),
         ledger_hit=True,
     )
 
 
 def _claim_gate(task: Path, spec: GateRunSpec, arch: str) -> ClaimResult:
+    rt = spec.red_team
     g_key = gate_key(
         task,
         arch=arch,
         cheat=CHEAT,
         pack=spec.pack,
+        red_team=rt is not None,
+        red_team_agent=_solver_agent_id(rt) if rt is not None else "",
+        red_team_model=(rt.model_name or "") if rt is not None else "",
+        red_team_prompt=RED_TEAM_PROMPT if rt is not None else None,
         thresholds=overrides(min_mutants=spec.min_mutants),
         probe_first=spec.probe_first,
     )
@@ -112,32 +131,46 @@ def _claim_gate(task: Path, spec: GateRunSpec, arch: str) -> ClaimResult:
     )
 
 
+def _red_team_incomplete(why: str, scores: dict[str, Any]) -> bool:
+    if why:
+        return False
+    entry = scores.get("red_team")
+    return isinstance(entry, dict) and entry.get("status") in {"error", "ungraded"}
+
+
 def _commit_model_free(
     spec: GateRunSpec,
     hb: LeaseHeartbeat,
     task: Path,
     card: Scorecard,
     gate_job: str | None,
+    red_team_meta: dict[str, Any] | None = None,
 ) -> _ModelFreeOutcome:
     why = "; ".join(card.reasons[task])
     scores = {k: v for k, v in card.scores[task].items() if k != "solver_passes"}
-    payload: dict[str, Any] = {
-        "kept": not why,
-        "attempts": spec.attempts,
-        "stress": spec.stress,
-        "rewards": scores,
-        "gate_job": gate_job,
-        "probe_first": spec.probe_first,
-    }
-    if why:
-        payload["reason"] = why
-    commit_claim(spec.ledger, hb, status="failed" if why else "done", payload=payload)
+    rt_meta = dict(red_team_meta or {})
+    if _red_team_incomplete(why, scores):
+        release_claim(spec.ledger, hb)
+    else:
+        payload: dict[str, Any] = {
+            "kept": not why,
+            "attempts": spec.attempts,
+            "stress": spec.stress,
+            "rewards": scores,
+            "gate_job": gate_job,
+            "probe_first": spec.probe_first,
+            **rt_meta,
+        }
+        if why:
+            payload["reason"] = why
+        commit_claim(spec.ledger, hb, status="failed" if why else "done", payload=payload)
     return _ModelFreeOutcome(
         passed=not why,
         scores=scores,
         gate_job=gate_job,
         attempts=spec.attempts,
         reason=why,
+        red_team_meta=rt_meta,
     )
 
 
@@ -146,15 +179,18 @@ async def _execute_model_free(
     spec: GateRunSpec,
     loaded_pack: Pack | None,
     harness: Harness,
-) -> tuple[Scorecard, str | None]:
-    from . import _heavy_probe_steps, _precheck_reasons, _run_controls, _run_probe_steps
+) -> tuple[Scorecard, str | None, dict[str, Any]]:
+    from . import _heavy_probe_steps, _precheck_reasons, _run_controls, _run_heavy_and_red_team
 
-    card = Scorecard(scores={task: {}}, reasons={task: _precheck_reasons(task, loaded_pack)})
+    card = Scorecard(
+        scores={task: {}},
+        reasons={task: _precheck_reasons(task, loaded_pack, spec.lint_rules)},
+    )
     ready = card.passing([task])
     gate_job = await _run_controls(ready, harness, card, spec.attempts)
     heavy = _heavy_probe_steps(spec.attempts, spec.stress, spec.min_mutants)
-    await _run_probe_steps(ready, heavy, harness, card)
-    return card, gate_job
+    rt_meta = await _run_heavy_and_red_team(ready, heavy, spec.red_team, harness, card)
+    return card, gate_job, rt_meta
 
 
 async def _run_or_reuse_model_free(
@@ -176,12 +212,12 @@ async def _run_or_reuse_model_free(
 
     hb = LeaseHeartbeat(spec.ledger, claim).start()
     try:
-        card, gate_job = await _execute_model_free(task, spec, loaded_pack, harness)
+        card, gate_job, rt_meta = await _execute_model_free(task, spec, loaded_pack, harness)
     except BaseException:
         release_claim(spec.ledger, hb)
         raise
 
-    return _commit_model_free(spec, hb, task, card, gate_job)
+    return _commit_model_free(spec, hb, task, card, gate_job, rt_meta)
 
 
 def _apply_cached_solver(
@@ -336,6 +372,7 @@ def _finish_verdict(
         **spec.record,
         "gate_job": mf.gate_job,
         "attempts": mf.attempts,
+        **mf.red_team_meta,
         **sol.solved,
     }
     verdict = _apply_gate_verdicts(
@@ -376,9 +413,12 @@ async def _run_probe_first_claimed(
     arch: str,
     hb: LeaseHeartbeat,
 ) -> dict[str, Any]:
-    from . import _heavy_probe_steps, _precheck_reasons, _run_controls, _run_probe_steps
+    from . import _heavy_probe_steps, _precheck_reasons, _run_controls, _run_heavy_and_red_team
 
-    card = Scorecard(scores={task: {}}, reasons={task: _precheck_reasons(task, loaded_pack)})
+    card = Scorecard(
+        scores={task: {}},
+        reasons={task: _precheck_reasons(task, loaded_pack, spec.lint_rules)},
+    )
     ready = card.passing([task])
     gate_job = await _run_controls(ready, harness, card, spec.attempts)
     if card.reasons[task]:
@@ -402,8 +442,8 @@ async def _run_probe_first_claimed(
             return _finish_verdict(task, spec, card, mf, sol)
 
     heavy = _heavy_probe_steps(spec.attempts, spec.stress, spec.min_mutants)
-    await _run_probe_steps(ready, heavy, harness, card)
-    mf = _commit_model_free(spec, hb, task, card, gate_job)
+    rt_meta = await _run_heavy_and_red_team(ready, heavy, spec.red_team, harness, card)
+    mf = _commit_model_free(spec, hb, task, card, gate_job, rt_meta)
     return _finish_verdict(task, spec, card, mf, sol)
 
 

@@ -1,8 +1,8 @@
 # Packs
 
 A pack bundles domain context for a family of environments: an optional default
-environment, prompt overlays for the survey and author stages, and read-only grading
-libraries that the gate verifies by hash.
+environment, prompt overlays for the survey and author stages, read-only grading
+libraries that the gate verifies by hash, and optional static lint rules.
 
 Packs are passed with `--pack DIR` to `touchstone survey`, `touchstone generate`, and
 `touchstone gate`. `generate --pack DIR` applies the pack to survey and author and
@@ -20,6 +20,9 @@ my-pack/
   tools/                    mounted read-only for the author at /privileged/pack/tools
     my_grade.py             grading library the author copies into tests/ unchanged
     my_grade.py.sha256      SHA-256 pin checked by the gate against tests/my_grade.py
+  lint/                     optional directory of Harbor @rule Python modules (*.py; _*.py ignored)
+    no_todo.py              example static lint rule run in gate pre-checks
+  lint.py                   optional single-file alternative (or complement) to lint/
 ```
 
 ## How each piece works
@@ -65,13 +68,63 @@ When `-e/--env` is not given to `touchstone generate --pack DIR` or
   (cd my-pack/tools && shasum -a 256 my_grade.py > my_grade.py.sha256)
   ```
 
+### `lint/` and `lint.py` (static gate lint rules)
+
+A pack may include static lint rules in `DIR/lint/*.py` (files starting with `_` are
+treated as helper modules and not scanned directly) and/or `DIR/lint.py`, using Harbor's
+`harbor.lint.rules` `@rule` API:
+
+```python
+from pathlib import Path
+
+from harbor.lint.rules import Finding, Location, rule
+
+
+@rule(
+    name="my-pack/no-todo",
+    description="Fail when instruction.md contains TODO placeholders.",
+)
+def no_todo(task: Path) -> list[Finding]:
+    instruction = task / "instruction.md"
+    if not instruction.is_file():
+        return []
+    return [
+        Finding(
+            message="TODO left in instruction.md.",
+            location=Location(file="instruction.md", line=n),
+        )
+        for n, line in enumerate(instruction.read_text(encoding="utf-8").splitlines(), 1)
+        if "TODO" in line
+    ]
+```
+
+- **Rule contract:** Every rule name must include a namespace (for example
+  `my-pack/no-todo`) and be unique across the pack. Rules receive the resolved task
+  directory and return a sequence of `Finding` objects or plain strings. Rules with
+  `enabled=False` are loaded but skipped.
+- **When they run:** Pack lint rules run locally during the gate's pre-checks, before
+  any container starts. Only the pack's own enabled rules run here (Harbor's built-in
+  rules are not injected automatically). Any finding drops the task immediately with a
+  reason such as `lint [my-pack/no-todo] instruction.md:3: TODO left in instruction.md.`
+  and zero Harbor jobs.
+- **Trust & errors:** Passing `--pack DIR` to `touchstone gate` or `touchstone generate`
+  imports and executes Python code from `DIR/lint/` and `DIR/lint.py` on the local
+  machine; use only packs you trust. Invalid rule files (import errors, unnamespaced or
+  duplicate rule names, or exceptions raised inside a rule) abort the gate run before
+  deleting tasks.
+- **Ledger caching:** Both `DIR/lint/` and `DIR/lint.py` are hashed into the gate ledger
+  key, so adding or editing a rule automatically re-runs gating.
+- See [`examples/pack-minimal/lint/no_todo.py`](../examples/pack-minimal/lint/no_todo.py)
+  for a working example.
+
 ## What a pack cannot do
 
-A pack adds domain guidance and pinned grading helpers; it **cannot** change gate keep
-rules, disable probes, or override thresholds (`MIN_MUTANTS`, `MAX_WORDS`, `ATTEMPTS`,
-`STRESS`, `SOLVER_K`, `MAX_PASS_RATE`, `FAST_KILL_SEC`, `MIN_AGENT_SEC`). There is no `pack.toml`, and any extra config
-files placed in a pack directory are ignored. Non-default thresholds must be passed
-explicitly on the command line (and are recorded in `generation.json`).
+A pack adds domain guidance, pinned grading helpers, and additive static lint rules; it
+**cannot** loosen gate keep rules, disable probes, or override thresholds (`MIN_MUTANTS`,
+`MAX_WORDS`, `ATTEMPTS`, `STRESS`, `SOLVER_K`, `MAX_PASS_RATE`, `FAST_KILL_SEC`,
+`MIN_AGENT_SEC`). There is no `pack.toml`, and any extra config files placed in a pack
+directory are ignored. Non-default thresholds must be passed explicitly on the command
+line (and are recorded in `generation.json`).
 
 ## Usage
 

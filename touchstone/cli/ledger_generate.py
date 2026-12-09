@@ -306,6 +306,7 @@ async def _finish_claimed_unit(
         fast_kill_sec=opts.fast_kill_sec,
         probe_first=opts.probe_first,
         keep_on_drop=opts.keep_on_drop,
+        red_team=opts.red_team,
         backend=ctx.backend,
         ledger=ctx.ledger,
         owner=ctx.owner,

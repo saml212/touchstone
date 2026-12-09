@@ -14,6 +14,7 @@ from harbor.cli.utils import run_async
 from harbor.models.environment_type import EnvironmentType
 from harbor.models.trial.config import AgentConfig
 from pydantic import ValidationError
+from rich.markup import escape as _escape_markup
 from typer import Argument, Option
 
 from .. import author as _author
@@ -48,6 +49,7 @@ from .common import (
     PackOption,
     ProbeFirstOption,
     QuietOption,
+    RedTeamOption,
     SolverAgent,
     SolverK,
     SolverModel,
@@ -57,6 +59,7 @@ from .common import (
     load_cli_settings,
     open_settings_ledger,
     prepare_backend,
+    resolve_red_team,
     resolve_solver,
     validate_drop_disposition,
 )
@@ -73,7 +76,8 @@ Verify tasks and keep only those that pass every gate rule (see docs/gate.md).
 \b
 Keep rules (every applicable check must pass):
   - Pre-checks (local, before any container): vendored --pack libraries match
-    tools/<name>.sha256, solution/solve.sh exists and is non-empty, and
+    tools/<name>.sha256, any --pack lint rules (lint/ or lint.py) report no
+    findings, solution/solve.sh exists and is non-empty, and
     solution/wrong.sh (if present) is non-empty.
   - Controls (--attempts runs): oracle exits 0 and scores 1, nop scores 0,
     nothing raises.
@@ -83,14 +87,17 @@ Keep rules (every applicable check must pass):
     --min-mutants (default 8) run to the end and score 0.
   - Alternate (solution/alternate.sh, if present): distinct, exits 0, scores 1.
   - Stress (--stress runs, CLI default 10): reference scores 1 every run.
+  - Red-team (opt-in --red-team AGENT[:MODEL]): runs after model-free probes
+    with an adversarial prompt; any task it passes (> 0) is dropped. Crashed
+    or ungraded trials are recorded without dropping the task.
   - Solver (explicit --solver-agent / [gate] / TOUCHSTONE_SOLVER_AGENT, or
     --no-solver): runs sequentially up to --solver-k times, early-stopping on
     2/2 clean passes under --fast-kill-sec (default 1500s) or passes exceeding
     floor(solver_k * --max-pass-rate) (default 0.34); fails closed on errors.
 
-With --probe-first, the solver runs before mutants, alternate.sh, and stress.
-Failed task directories are deleted unless --keep-on-drop or --failed-dir DIR
-is given (pass at most one).
+With --probe-first, the solver runs before mutants, alternate.sh, stress, and
+red-team. Failed task directories are deleted unless --keep-on-drop or
+--failed-dir DIR is given (pass at most one).
 """
 
 
@@ -106,15 +113,20 @@ def _ledger_note(verdict: dict[str, Any]) -> str:
 def _format_verdict(task: Path, verdict: dict[str, Any]) -> str:
     note = _ledger_note(verdict)
     if verdict["kept"]:
-        return f"[blue]Kept{note}:[/blue] {task}"
+        return f"[blue]Kept{note}:[/blue] {_escape_markup(str(task))}"
     if verdict.get("busy"):
-        return f"[yellow]Skipped (busy):[/yellow] {task.name}: {verdict['reason']}"
+        return (
+            f"[yellow]Skipped (busy):[/yellow] {_escape_markup(task.name)}: "
+            f"{_escape_markup(str(verdict['reason']))}"
+        )
     details = [
         *(f"job: {verdict['job']}" for _ in (1,) if verdict.get("job")),
         *(f"moved to {verdict['moved_to']}" for _ in (1,) if verdict.get("moved_to")),
     ]
     suffix = f" ({'; '.join(details)})" if details else ""
-    return f"[red]Dropped{note}:[/red] {task.name}: {verdict['reason']}{suffix}"
+    name = _escape_markup(task.name)
+    reason = _escape_markup(str(verdict["reason"]))
+    return f"[red]Dropped{note}:[/red] {name}: {reason}{_escape_markup(suffix)}"
 
 
 def _report(verdicts: dict[Path, dict[str, Any]]) -> None:
@@ -165,6 +177,7 @@ class GenerateOptions:
     pack: Path | None = None
     probe_first: bool = False
     keep_on_drop: bool = False
+    red_team: AgentConfig | None = None
     no_gate: bool = False
     failed_dir: Path | None = None
     min_mutants: int = policy.MIN_MUTANTS
@@ -311,6 +324,7 @@ async def _run_generate_direct(
         fast_kill_sec=opts.fast_kill_sec,
         probe_first=opts.probe_first,
         keep_on_drop=opts.keep_on_drop,
+        red_team=opts.red_team,
         backend=active_backend,
     )
     _report(verdicts)
@@ -375,6 +389,7 @@ def generate(
     pack: PackOption = None,
     probe_first: ProbeFirstOption = False,
     keep_on_drop: KeepOnDropOption = False,
+    red_team: RedTeamOption = None,
     no_gate: Annotated[
         bool,
         Option("--no-gate", help="Stop after collect and fence without running the gate."),
@@ -408,6 +423,7 @@ def generate(
             if no_gate
             else resolve_solver(no_solver, solver_agent, solver_model, settings=settings)
         )
+        red_team_cfg = resolve_red_team(red_team)
         opts = GenerateOptions(
             env=env,
             out=out,
@@ -429,6 +445,7 @@ def generate(
             pack=pack,
             probe_first=probe_first,
             keep_on_drop=keep_on_drop,
+            red_team=red_team_cfg,
             no_gate=no_gate,
             failed_dir=failed_dir,
             min_mutants=min_mutants,
@@ -465,6 +482,7 @@ def gate(
     pack: PackOption = None,
     probe_first: ProbeFirstOption = False,
     keep_on_drop: KeepOnDropOption = False,
+    red_team: RedTeamOption = None,
     failed_dir: FailedDirOption = None,
     min_mutants: MinMutantsOption = policy.MIN_MUTANTS,
     ledger: LedgerOption = None,
@@ -481,6 +499,7 @@ def gate(
             solver_model=solver_model,
         )
         solver = resolve_solver(no_solver, solver_agent, solver_model, settings=settings)
+        red_team_cfg = resolve_red_team(red_team)
         active_backend = prepare_backend(backend, env_type, settings=settings)
         eff_env_type = effective_env_type(active_backend, env_type)
         active_ledger = open_settings_ledger(settings)
@@ -503,6 +522,7 @@ def gate(
                     fast_kill_sec=fast_kill_sec,
                     probe_first=probe_first,
                     keep_on_drop=keep_on_drop,
+                    red_team=red_team_cfg,
                     backend=active_backend,
                     ledger=active_ledger,
                 )

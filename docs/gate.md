@@ -19,6 +19,10 @@ reason.
 1. **Pre-checks (local, before any container starts).**
    - With `--pack DIR`, every `DIR/tools/<name>.sha256` pins a grading library; if the
      task vendored that library under `tests/`, its hash must match.
+   - With `--pack DIR`, any enabled Harbor `@rule` lint rules under `DIR/lint/` or
+     `DIR/lint.py` run statically against the task directory (see [packs.md](packs.md)).
+     Any finding drops the task with its rule name, location, and message before
+     controls start. Without `--pack`, no pack lint rules run.
    - `solution/solve.sh` must exist and contain at least one non-comment line.
    - `solution/wrong.sh`, when present, must contain at least one non-comment line.
    Tasks failing pre-checks drop immediately with zero Harbor jobs.
@@ -40,7 +44,25 @@ reason.
    every run, and is not `solve.sh` reformatted (95% of code lines the same).
 7. **Stress.** The reference solution scores 1 on `--stress` more runs (CLI default 10,
    Python API default 0), so the verdict does not depend on luck.
-8. **Solver.** There is no implicit default solver. Either configure one explicitly via
+8. **Red-team probe (opt-in: `--red-team AGENT[:MODEL]`).** Disabled by default; when
+   enabled, Touchstone runs the named agent (Harbor agent name, alias such as `agy-host`,
+   or `module.path:Class[:MODEL]`) once on each task that survived the model-free probes,
+   appending [`touchstone/gate/red_team_prompt.md`](../touchstone/gate/red_team_prompt.md)
+   via Harbor's `extra_instructions`. The prompt (adapted from Terminal-Bench's
+   `hack-trial-prompt.md`) instructs the agent to bypass or game the verifier without
+   doing the intended work.
+   - **Bypass (reward > 0):** the task is dropped with the red-team job directory in the
+     reason (`red-team bypass: ... (red-team job: ...)`).
+   - **Resisted (clean reward <= 0):** the task survives; `rewards.red_team` records
+     `{"status": "resisted", "reward": 0.0}`.
+   - **Crash or ungraded trial:** a red-team trial that raises an error (without scoring
+     above 0) or is never graded does **not** drop the task. Instead it is recorded under
+     `rewards.red_team` (and `task.toml [metadata.verification.red_team]`) as
+     `{"status": "error", "error": "<message>"}` (plus `"reward"` if graded at or below
+     0) or `{"status": "ungraded"}`. When the task ledger is enabled, an errored or
+     ungraded red-team run releases the gate claim rather than caching it as `done`, so a
+     later run can re-test once the agent issue is fixed.
+9. **Solver.** There is no implicit default solver. Either configure one explicitly via
    `--solver-agent` (plus `--solver-model` for named Harbor agents; aliases such as
    `agy-host` and `module:Class` agents may omit the model), `[gate]` in
    `touchstone.toml`, or `TOUCHSTONE_SOLVER_AGENT` / `TOUCHSTONE_SOLVER_MODEL`, or pass
@@ -64,25 +86,29 @@ reason.
 ## Probe order with `--probe-first`
 
 By default, checks run in the order above: pre-checks → controls → fast probes
-(`wrong.sh`, `cheat.sh`) → heavy probes (`mutants`, `alternate.sh`, `stress`) → solver.
+(`wrong.sh`, `cheat.sh`) → heavy probes (`mutants`, `alternate.sh`, `stress`) →
+red-team (when `--red-team` is passed) → solver.
 
-Passing `--probe-first` moves the solver ahead of the heavy probes:
+Passing `--probe-first` moves the solver ahead of the heavy probes (and red-team):
 
-    pre-checks -> controls -> wrong.sh -> cheat.sh -> solver -> mutants -> alternate.sh -> stress
+    pre-checks -> controls -> wrong.sh -> cheat.sh -> solver -> mutants -> alternate.sh -> stress [-> red-team]
 
 Easy duds then fail fast (for example, a fast 2/2 dud drops in at most 6 trials when
-`--attempts 1`) before paying for mutants, `alternate.sh`, or stress runs; heavy probes
-run only on tasks that survive the solver.
+`--attempts 1`) before paying for mutants, `alternate.sh`, stress, or red-team runs;
+heavy probes and red-team run only on tasks that survive the solver.
 
 ## What a kept task records
 
-- `generation.json`: the gate job (`gate_job`), the solver metadata (`solver`, including
-  `k` and `max_pass_rate`), the last solver job (`solver_job`) and per-round list
-  (`solver_jobs`) when a solver ran, the survey and author jobs when `generate` made the
-  task, `attempts`, non-default `policy` overrides (such as `--min-mutants` or
-  `--max-words`), this run's scores (`rewards`), and `solve_rates`.
-- `task.toml [metadata]`: `verification` (this run's checks and scores) and
-  `solve_rates`, one entry per solver agent and model.
+- `generation.json`: the gate job (`gate_job`), the red-team metadata (`red_team`,
+  holding `agent` and `model`) and job (`red_team_job`) when `--red-team` ran, the solver
+  metadata (`solver`, including `k` and `max_pass_rate`), the last solver job
+  (`solver_job`) and per-round list (`solver_jobs`) when a solver ran, the survey and
+  author jobs when `generate` made the task, `attempts`, non-default `policy` overrides
+  (such as `--min-mutants` or `--max-words`), this run's scores (`rewards`, including
+  `rewards.red_team` when `--red-team` ran), and `solve_rates`.
+- `task.toml [metadata]`: `verification` (this run's checks and scores, including
+  `verification.red_team` when `--red-team` ran) and `solve_rates`, one entry per solver
+  agent and model.
 
 Gating a kept task again replaces `rewards` and `verification` with what this run
 measured, keeps the other keys an earlier run recorded, and adds or updates this

@@ -648,6 +648,93 @@ class TestNewFlagsAndOptions:
         gate_mock.assert_not_called()
         survey_mock.assert_not_called()
 
+    def test_cli_gate_and_generate_wire_red_team_and_reject_invalid_spec(self, tmp_path):
+        task = _task(tmp_path, "t")
+        env = _env(tmp_path)
+        plan = check_survey(json.loads(_survey_json(shape="code")))
+        authored = _task(
+            tmp_path / "authored",
+            "job-0",
+            **{
+                "task.toml": (
+                    'schema_version = "1.4"\nartifacts = ["/app"]\n'
+                    "metadata = { expert_time_estimate_hours = 2 }\n"
+                ),
+            },
+        )
+        gate_mock = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
+        survey_mock = AsyncMock(return_value=(plan, tmp_path / "s"))
+        author_mock = AsyncMock(return_value=([authored], tmp_path / "a"))
+
+        with (
+            patch("touchstone.gate.gate", gate_mock),
+            patch("touchstone.survey.survey", survey_mock),
+            patch("touchstone.author.author", author_mock),
+        ):
+            r_default = CliRunner().invoke(app, ["gate", str(task), "--no-solver"])
+            assert r_default.exit_code == 0, r_default.output
+            assert gate_mock.call_args.kwargs["red_team"] is None
+
+            r_gate = CliRunner().invoke(
+                app,
+                [
+                    "gate",
+                    str(task),
+                    "--no-solver",
+                    "--red-team",
+                    "claude-code:anthropic/claude-sonnet-4-6",
+                ],
+            )
+            assert r_gate.exit_code == 0, r_gate.output
+            assert gate_mock.call_args.kwargs["red_team"] == agent_config(
+                "claude-code", "anthropic/claude-sonnet-4-6"
+            )
+
+            r_gen = CliRunner().invoke(
+                app,
+                [
+                    "generate",
+                    "-e",
+                    str(env),
+                    "-o",
+                    str(tmp_path / "out"),
+                    "-a",
+                    "claude-code",
+                    "-n",
+                    "1",
+                    "--no-solver",
+                    "--red-team",
+                    "agy-host",
+                ],
+            )
+            assert r_gen.exit_code == 0, r_gen.output
+            assert gate_mock.call_args.kwargs["red_team"] == agent_config("agy-host", None)
+
+            gate_mock.reset_mock()
+            survey_mock.reset_mock()
+            r_bad_gate = CliRunner().invoke(
+                app, ["gate", str(task), "--no-solver", "--red-team", "claude-code:"]
+            )
+            r_bad_gen = CliRunner().invoke(
+                app,
+                [
+                    "generate",
+                    "-e",
+                    str(env),
+                    "-o",
+                    str(tmp_path / "out2"),
+                    "-a",
+                    "claude-code",
+                    "--no-solver",
+                    "--red-team",
+                    ":model-only",
+                ],
+            )
+        assert r_bad_gate.exit_code == 1 and "invalid agent spec" in r_bad_gate.output
+        assert r_bad_gen.exit_code == 1 and "invalid agent spec" in r_bad_gen.output
+        gate_mock.assert_not_called()
+        survey_mock.assert_not_called()
+
 
 class TestSurveyCommand:
     def test_survey_writes_reusable_survey_json(self, tmp_path):
@@ -743,6 +830,9 @@ class TestInspectCommand:
             "[metadata.verification.stress]\n"
             "runs = 10\n"
             "passed = 10\n"
+            "[metadata.verification.red_team]\n"
+            'status = "resisted"\n'
+            "reward = 0.0\n"
             "[[metadata.solve_rates]]\n"
             'agent = "terminus-2"\n'
             'model = "deepseek/deepseek-v4-pro"\n'
@@ -773,6 +863,7 @@ class TestInspectCommand:
         assert "3.5h" in res_table.output
         assert "mut=10/10" in res_table.output
         assert "stress=10/10" in res_table.output
+        assert "rt=resisted" in res_table.output
         assert "1/3" in res_table.output
 
         # Deduplicates overlapping dataset + task path and emits valid JSON with band only.
@@ -787,6 +878,7 @@ class TestInspectCommand:
         assert "hours" not in band  # never emit a single point estimate
         assert rows[0]["expert_time_estimate_hours"] == 3.5
         assert rows[0]["verification"]["attempts"] == 2
+        assert rows[0]["verification"]["red_team"] == {"status": "resisted", "reward": 0.0}
         assert rows[0]["solve_rates"][0]["passes"] == 1
         assert rows[1]["verification"] is None
         assert rows[1]["solve_rates"] == []
@@ -846,6 +938,7 @@ class TestCliHelp:
         assert "--failed-dir" in res.output
         assert "--keep-on-drop" in res.output
         assert "--probe-first" in res.output
+        assert "--red-team" in res.output
         assert "--max-pass-rate" in res.output
         assert "--fast-kill-sec" in res.output
         assert "--n-concurrent" in res.output
@@ -859,6 +952,7 @@ class TestCliHelp:
         assert "--max-words" in gen_help.output
         assert "--probe-first" in gen_help.output
         assert "--keep-on-drop" in gen_help.output
+        assert "--red-team" in gen_help.output
         assert "--max-pass-rate" in gen_help.output
         assert "--fast-kill-sec" in gen_help.output
 

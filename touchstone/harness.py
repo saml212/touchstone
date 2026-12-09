@@ -185,6 +185,8 @@ class Harness:
         agents: list[AgentConfig],
         attempts: int = 1,
         mounts: list[ServiceVolumeConfig] | None = None,
+        *,
+        extra_instructions: list[str] | None = None,
     ) -> tuple[Path, Any]:
         """Run agents on tasks through the active backend; return job_dir and result."""
         env_cfg_type = self.env_type or EnvironmentType.DOCKER
@@ -199,6 +201,7 @@ class Harness:
             tasks=[TaskConfig(path=t) for t in tasks],
             n_samples=attempts,
             **({"n_concurrent_trials": self.concurrent} if self.concurrent else {}),
+            **({"extra_instructions": extra_instructions} if extra_instructions else {}),
         )
         return await self.active_backend().run(config)
 
