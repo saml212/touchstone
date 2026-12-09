@@ -8,7 +8,15 @@ from typing import Any
 
 import pytest
 
-from touchstone.backends.base import CommandResult
+# CLI help assertions need plain, unwrapped text. Typer and Rich read these at import,
+# and CI (GITHUB_ACTIONS) otherwise forces color and an 80-column width.
+for _var in ("GITHUB_ACTIONS", "FORCE_COLOR", "PY_COLORS"):
+    os.environ.pop(_var, None)
+os.environ.update(
+    NO_COLOR="1", COLUMNS="200", TERMINAL_WIDTH="200", _TYPER_FORCE_DISABLE_TERMINAL="1"
+)
+
+from touchstone.backends.base import CommandResult  # noqa: E402
 
 
 def _fake_local_docker(
