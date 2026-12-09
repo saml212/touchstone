@@ -1318,35 +1318,62 @@ def _earlier_manifest(task: Path) -> dict[str, Any]:
     return earlier if isinstance(earlier, dict) else {}
 
 
+def _keep_task(
+    task: Path, scores: dict[str, Any], record: dict[str, Any]
+) -> dict[str, Any]:
+    earlier = _earlier_manifest(task)
+    rates = _solve_rates(earlier.get("solve_rates") or [], record, scores)
+    manifest = {**earlier, **record, "rewards": scores}
+    if rates:
+        manifest["solve_rates"] = rates
+    (task / "generation.json").write_text(json.dumps(manifest, indent=2))
+    _publish(task, record["attempts"], scores, rates)
+    return {"kept": True, "rewards": scores}
+
+
 def _apply_gate_verdicts(
     tasks: list[Path],
     reasons: dict[Path, list[str]],
     scores: dict[Path, dict[str, Any]],
     record: dict[str, Any],
+    keep_on_drop: bool = False,
 ) -> dict[Path, dict[str, Any]]:
-    """Delete failed tasks. For a kept one, write generation.json (what an earlier gate
-    run recorded stays unless this run measured it again) and publish the checks and
-    solve rates in task.toml."""
+    """Delete failed tasks unless keep_on_drop is True. For a kept one, write
+    generation.json (what an earlier gate run recorded stays unless this run measured
+    it again) and publish the checks and solve rates in task.toml."""
     verdicts: dict[Path, dict[str, Any]] = {}
     for task in tasks:
         why = "; ".join(reasons[task])
-        if why:
-            shutil.rmtree(task)
-            verdicts[task] = {"kept": False, "reason": why, "job": record["gate_job"]}
+        if not why:
+            verdicts[task] = _keep_task(task, scores[task], record)
             continue
-        earlier = _earlier_manifest(task)
-        rates = _solve_rates(earlier.get("solve_rates") or [], record, scores[task])
-        manifest = {**earlier, **record, "rewards": scores[task]}
-        if rates:
-            manifest["solve_rates"] = rates
-        (task / "generation.json").write_text(json.dumps(manifest, indent=2))
-        _publish(task, record["attempts"], scores[task], rates)
-        verdicts[task] = {"kept": True, "rewards": scores[task]}
+        if not keep_on_drop:
+            shutil.rmtree(task)
+        verdicts[task] = {"kept": False, "reason": why, "job": record["gate_job"]}
     return verdicts
 
 
-async def _run_probes(
+def _fast_probe_steps(attempts: int) -> list[tuple[Any, Any, tuple[int, ...]]]:
+    return [
+        # A wrong attempt is the oracle run on a copy whose solve.sh is wrong.sh.
+        (_probe_wrong_attempts, lambda t: (t / "solution/wrong.sh").is_file(), (attempts,)),
+        (_probe_cheats, lambda t: True, (attempts,)),
+    ]
+
+
+def _heavy_probe_steps(
+    attempts: int, stress: int
+) -> list[tuple[Any, Any, tuple[int, ...]]]:
+    return [
+        (_probe_mutants, mutants, ()),
+        (_probe_alternates, lambda t: (t / ALTERNATE).is_file(), (attempts,)),
+        (_stress, lambda t: stress > 0, (stress,)),
+    ]
+
+
+async def _run_probe_steps(
     tasks: list[Path],
+    steps: list[tuple[Any, Any, tuple[int, ...]]],
     oracle: AgentConfig,
     environment: EnvironmentConfig,
     jobs_dir: Path | None,
@@ -1354,20 +1381,10 @@ async def _run_probes(
     concurrent: int | None,
     scores: dict[Path, dict[str, Any]],
     reasons: dict[Path, list[str]],
-    attempts: int,
-    stress: int,
 ) -> None:
-    """Run the model-free probes in order, each only on tasks no earlier check failed and
-    that have what the probe needs."""
+    """Run probe steps in order, each only on tasks no earlier check failed and that
+    have what the probe needs."""
     shared = (oracle, environment, jobs_dir, quiet, concurrent, scores, reasons)
-    steps: list[tuple[Any, Any, tuple[int, ...]]] = [
-        # A wrong attempt is the oracle run on a copy whose solve.sh is wrong.sh.
-        (_probe_wrong_attempts, lambda t: (t / "solution/wrong.sh").is_file(), (attempts,)),
-        (_probe_cheats, lambda t: True, (attempts,)),
-        (_probe_mutants, mutants, ()),
-        (_probe_alternates, lambda t: (t / ALTERNATE).is_file(), (attempts,)),
-        (_stress, lambda t: stress > 0, (stress,)),
-    ]
     for probe, applies, extra in steps:
         probed = [t for t in tasks if not reasons[t] and applies(t)]
         if probed:
@@ -1381,12 +1398,11 @@ async def _run_controls(
     quiet: bool,
     concurrent: int | None,
     attempts: int,
-    stress: int,
     scores: dict[Path, dict[str, Any]],
     reasons: dict[Path, list[str]],
 ) -> str | None:
-    """Run controls (oracle, nop) and model-free probes (wrong.sh, cheat, mutants,
-    alternate, stress) on tasks that passed static pre-checks."""
+    """Run controls (oracle, nop) and fast model-free probes (wrong.sh, cheat.sh) on
+    tasks that passed static pre-checks."""
     if not ready:
         return None
     agents = [AgentConfig(name=name) for name in ("oracle", "nop")]
@@ -1403,8 +1419,9 @@ async def _run_controls(
     scores.update(ctrl_scores)
     for t, why in ctrl_reasons.items():
         reasons[t] += why
-    await _run_probes(
+    await _run_probe_steps(
         ready,
+        _fast_probe_steps(attempts),
         agents[0],
         environment,
         jobs_dir,
@@ -1412,10 +1429,14 @@ async def _run_controls(
         concurrent,
         scores,
         reasons,
-        attempts,
-        stress,
     )
     return str(job.job_dir)
+
+
+def _check_unique_names(tasks: list[Path]) -> None:
+    names = [t.resolve().name for t in tasks]
+    if any(not name for name in names) or len(set(names)) != len(tasks):
+        raise ValueError("task names must be unique within one gate run")
 
 
 def _validate_gate_args(
@@ -1424,16 +1445,17 @@ def _validate_gate_args(
     solver_k: int,
     max_pass_rate: float,
     fast_kill_sec: float | None,
+    concurrent: int | None,
 ) -> None:
-    names = [t.resolve().name for t in tasks]
-    if any(not name for name in names) or len(set(names)) != len(tasks):
-        raise ValueError("task names must be unique within one gate run")
+    _check_unique_names(tasks)
     if min(attempts, solver_k) < 1:
         raise ValueError("attempts and solver_k must be at least 1")
     if not 0.0 <= max_pass_rate <= 1.0:
         raise ValueError("max_pass_rate must be between 0 and 1")
     if fast_kill_sec is not None and fast_kill_sec < 0:
         raise ValueError("fast_kill_sec must be non-negative")
+    if concurrent is not None and concurrent < 1:
+        raise ValueError("concurrent must be at least 1")
 
 
 async def gate(
@@ -1442,7 +1464,7 @@ async def gate(
     jobs_dir: Path | None,
     quiet: bool,
     record: dict[str, Any] | None = None,
-    concurrent: int | None = None,
+    concurrent: int | None = 1,
     attempts: int = ATTEMPTS,
     solver: AgentConfig | None = None,
     solver_k: int = SOLVER_K,
@@ -1450,6 +1472,8 @@ async def gate(
     pack: Path | None = None,
     max_pass_rate: float = MAX_PASS_RATE,
     fast_kill_sec: float | None = FAST_KILL_SEC,
+    probe_first: bool = False,
+    keep_on_drop: bool = False,
 ) -> dict[Path, dict[str, Any]]:
     """Keep each task only if any pack library it vendors under tests/ is unchanged (given
     a pack directory; see tools/<name>.sha256); in every one of `attempts` runs, oracle
@@ -1458,22 +1482,31 @@ async def gate(
     (cheat.sh) scores 0; no mutant (solution/mutants/*.sh, when present) scores above 0
     and at least MIN_MUTANTS run to the end; the alternate solution
     (solution/alternate.sh, when present) scores 1; and the reference solution scores 1
-    on `stress` further runs. Then, when a solver is given, run it sequentially up to
-    `solver_k` times, early-stopping and dropping any task that passes 2/2 cleanly under
-    `fast_kill_sec` seconds or exceeds `floor(solver_k * max_pass_rate)` passes. Write
-    generation.json for each kept task.
+    on `stress` further runs. When a solver is given, run it sequentially up to `solver_k`
+    times, early-stopping and dropping any task that passes 2/2 cleanly under
+    `fast_kill_sec` seconds or exceeds `floor(solver_k * max_pass_rate)` passes. With
+    `probe_first`, run the solver before mutants, alternate.sh, and stress so easy duds
+    fail fast. With `keep_on_drop`, leave dropped task directories on disk instead of
+    deleting them. Write generation.json for each kept task.
     """
-    _validate_gate_args(tasks, attempts, solver_k, max_pass_rate, fast_kill_sec)
+    _validate_gate_args(
+        tasks, attempts, solver_k, max_pass_rate, fast_kill_sec, concurrent
+    )
     environment = EnvironmentConfig(type=env_type)
     scores: dict[Path, dict[str, Any]] = {t: {} for t in tasks}
     reasons: dict[Path, list[str]] = {t: _precheck_reasons(t, pack) for t in tasks}
     ready = [t for t in tasks if not reasons[t]]
     gate_job = await _run_controls(
-        ready, environment, jobs_dir, quiet, concurrent, attempts, stress, scores, reasons
+        ready, environment, jobs_dir, quiet, concurrent, attempts, scores, reasons
     )
-    solved = {}
-    if solver:
-        solved = await _filter_by_solver(
+    heavy = _heavy_probe_steps(attempts, stress)
+    oracle = AgentConfig(name="oracle")
+    if not probe_first:
+        await _run_probe_steps(
+            ready, heavy, oracle, environment, jobs_dir, quiet, concurrent, scores, reasons
+        )
+    solved = (
+        await _filter_by_solver(
             tasks,
             solver,
             solver_k,
@@ -1486,10 +1519,19 @@ async def gate(
             max_pass_rate=max_pass_rate,
             fast_kill_sec=fast_kill_sec,
         )
+        if solver
+        else {}
+    )
+    if probe_first:
+        await _run_probe_steps(
+            ready, heavy, oracle, environment, jobs_dir, quiet, concurrent, scores, reasons
+        )
     full_record = {
         **(record or {}),
         "gate_job": gate_job,
         "attempts": attempts,
         **solved,
     }
-    return _apply_gate_verdicts(tasks, reasons, scores, full_record)
+    return _apply_gate_verdicts(
+        tasks, reasons, scores, full_record, keep_on_drop=keep_on_drop
+    )

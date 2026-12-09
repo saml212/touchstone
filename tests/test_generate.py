@@ -2686,3 +2686,268 @@ class TestGatePrecheck:
         assert result.exit_code == 1
         assert "Dropped: t: solution/wrong.sh is empty" in result.output
         assert "(job:" not in result.output
+
+
+class TestProbeFirstKeepAndConcurrency:
+    @pytest.mark.asyncio
+    async def test_probe_first_kills_fast_dud_in_six_trials_and_keeps_dir(
+        self, tmp_path
+    ):
+        dud = _task(
+            tmp_path, "dud", **{"solution/wrong.sh": "echo wrong\n"}, **_battery()
+        )
+        seen = []
+        solver_queue = [(1.0, None, 400.0), (1.0, None, 500.0)]
+
+        async def create(config):
+            agent = config.agents[0]
+            first = config.tasks[0].path
+            if agent.name == SOLVER.name:
+                kind = "solver"
+                reward, err, dur = solver_queue.pop(0)
+                trials = [
+                    _trial(t.path, agent.name, reward, err, duration_sec=dur)
+                    for t in config.tasks
+                ]
+            elif first.parent != tmp_path:
+                kind = first.parent.name.split("-")[0]
+                trials = [
+                    _trial(t.path, "oracle", 0.0) for t in config.tasks
+                ] * config.n_samples
+            else:
+                kind = "controls" if len(config.agents) == 2 else "stress"
+                trials = [
+                    _trial(t.path, a.name, float(a.name == "oracle"))
+                    for t in config.tasks
+                    for a in config.agents
+                ] * config.n_samples
+            seen.append((kind, config, len(trials)))
+            return NS(
+                job_dir=tmp_path / "jobs" / kind,
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate(
+                [dud],
+                "docker",
+                tmp_path / "jobs",
+                True,
+                attempts=1,
+                solver=SOLVER,
+                solver_k=5,
+                max_pass_rate=0.4,
+                fast_kill_sec=1500.0,
+                stress=10,
+                probe_first=True,
+                keep_on_drop=True,
+            )
+        assert [k for k, _, _ in seen] == [
+            "controls",
+            "wrong",
+            "cheat",
+            "solver",
+            "solver",
+        ]
+        total_trials = sum(n for _, _, n in seen)
+        assert total_trials == 6
+        assert all(c.n_concurrent_trials == 1 for _, c, _ in seen)
+        assert not verdicts[dud]["kept"]
+        assert "fast-kill" in verdicts[dud]["reason"]
+        assert dud.exists()
+        assert not (dud / "generation.json").exists()
+
+    @pytest.mark.asyncio
+    async def test_probe_first_runs_heavy_probes_after_solver_on_survivors_only(
+        self, tmp_path
+    ):
+        dud = _task(
+            tmp_path, "dud", **{"solution/wrong.sh": "echo w\n"}, **_battery()
+        )
+        hard = _task(
+            tmp_path, "hard", **{"solution/wrong.sh": "echo w\n"}, **_battery()
+        )
+        seen = []
+        queues = {
+            "dud": [(1.0, None, 200.0), (1.0, None, 200.0)],
+            "hard": [(0.0, None, 900.0), (0.0, None, 900.0), (0.0, None, 900.0)],
+        }
+
+        async def create(config):
+            agent = config.agents[0]
+            first = config.tasks[0].path
+            if agent.name == SOLVER.name:
+                kind = "solver"
+                trials = []
+                for t in config.tasks:
+                    r, err, dur = queues[t.path.name].pop(0)
+                    trials.append(_trial(t.path, agent.name, r, err, duration_sec=dur))
+            elif first.parent != tmp_path:
+                kind = first.parent.name.split("-")[0]
+                reward = 1.0 if kind == "alternate" else 0.0
+                trials = [
+                    _trial(t.path, "oracle", reward) for t in config.tasks
+                ] * config.n_samples
+            else:
+                kind = "controls" if len(config.agents) == 2 else "stress"
+                trials = [
+                    _trial(t.path, a.name, float(a.name == "oracle"))
+                    for t in config.tasks
+                    for a in config.agents
+                ] * config.n_samples
+            seen.append((kind, [t.path.name for t in config.tasks]))
+            return NS(
+                job_dir=tmp_path / "jobs" / kind,
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate(
+                [dud, hard],
+                "docker",
+                tmp_path / "jobs",
+                True,
+                attempts=1,
+                solver=SOLVER,
+                solver_k=3,
+                stress=3,
+                probe_first=True,
+            )
+        assert [k for k, _ in seen] == [
+            "controls",
+            "wrong",
+            "cheat",
+            "solver",
+            "solver",
+            "solver",
+            "mutant",
+            "alternate",
+            "stress",
+        ]
+        # Heavy probes after solver only run on hard, never on the dropped dud.
+        assert all(name.startswith("hard") for name in seen[6][1])
+        assert seen[7][1] == ["hard"]
+        assert seen[8][1] == ["hard"]
+        assert not verdicts[dud]["kept"] and not dud.exists()
+        assert verdicts[hard]["kept"]
+        assert verdicts[hard]["rewards"]["mutants"]["killed"] == 10
+        assert verdicts[hard]["rewards"]["alternate"] == 1
+        assert verdicts[hard]["rewards"]["stress"] == {"runs": 3, "passed": 3}
+        assert verdicts[hard]["rewards"]["solver_passes"] == 0
+
+    @pytest.mark.asyncio
+    async def test_keep_on_drop_preserves_failed_tasks_across_checks(self, tmp_path):
+        precheck_fail = _task(tmp_path, "missing-solve")
+        (precheck_fail / "solution/solve.sh").unlink()
+        control_fail = _task(tmp_path, "bad-oracle")
+        controls = [_trial(control_fail, "oracle", 0.0), _trial(control_fail, "nop", 0.0)]
+        create, _ = _job(tmp_path, controls)
+        with patch.object(g.Job, "create", create):
+            verdicts = await g.gate(
+                [precheck_fail, control_fail],
+                "docker",
+                tmp_path / "jobs",
+                True,
+                keep_on_drop=True,
+            )
+        assert not verdicts[precheck_fail]["kept"] and precheck_fail.exists()
+        assert not verdicts[control_fail]["kept"] and control_fail.exists()
+
+    @pytest.mark.asyncio
+    async def test_gate_defaults_to_concurrency_one_and_accepts_override(
+        self, tmp_path
+    ):
+        task = _task(tmp_path, "t")
+        seen = []
+
+        async def create(config):
+            seen.append(config.n_concurrent_trials)
+            trials = [
+                _trial(t.path, a.name, float(t.path == task and a.name == "oracle"))
+                for t in config.tasks
+                for a in config.agents
+            ] * config.n_samples
+            return NS(
+                job_dir=tmp_path / "jobs" / "j",
+                run=AsyncMock(return_value=NS(trial_results=trials)),
+            )
+
+        with patch.object(g.Job, "create", create):
+            await g.gate([task], "docker", tmp_path / "jobs", True, attempts=1)
+        assert seen and all(c == 1 for c in seen)
+
+        seen.clear()
+        with patch.object(g.Job, "create", create):
+            await g.gate(
+                [task], "docker", tmp_path / "jobs", True, concurrent=2, attempts=1
+            )
+        assert seen and all(c == 2 for c in seen)
+
+        with pytest.raises(ValueError, match="concurrent"):
+            await g.gate([task], "docker", None, True, concurrent=0)
+
+    def test_cli_gate_wires_concurrency_probe_first_and_keep_on_drop(self, tmp_path):
+        task = _task(tmp_path, "t")
+        fake = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
+        with patch("touchstone.generate.generator.gate", fake):
+            r1 = CliRunner().invoke(app, ["gate", str(task), "--no-solver"])
+            defaults = fake.call_args.kwargs
+            r2 = CliRunner().invoke(
+                app,
+                [
+                    "gate",
+                    str(task),
+                    "--no-solver",
+                    "--n-concurrent",
+                    "2",
+                    "--probe-first",
+                    "--keep-on-drop",
+                ],
+            )
+            custom = fake.call_args.kwargs
+        assert r1.exit_code == 0, r1.output
+        assert r2.exit_code == 0, r2.output
+        assert defaults["concurrent"] == 1
+        assert defaults["probe_first"] is False
+        assert defaults["keep_on_drop"] is False
+        assert custom["concurrent"] == 2
+        assert custom["probe_first"] is True
+        assert custom["keep_on_drop"] is True
+
+    def test_cli_generate_wires_probe_first_and_keep_on_drop(self, tmp_path):
+        env = _env(tmp_path)
+        plan = g.check_survey(json.loads(_survey_json(shape="code")))
+        good = _task(tmp_path / "out", "job-0")
+        bad = _task(tmp_path / "out", "job-1", **{"environment/test.sh": "x\n"})
+        gate = AsyncMock(return_value={good: {"kept": True, "rewards": {}}})
+        with (
+            patch(
+                "touchstone.generate.generator.survey",
+                AsyncMock(return_value=(plan, tmp_path / "s")),
+            ),
+            patch(
+                "touchstone.generate.generator.author",
+                AsyncMock(return_value=([good, bad], tmp_path / "j")),
+            ),
+            patch("touchstone.generate.generator.gate", gate),
+        ):
+            res = CliRunner().invoke(
+                app,
+                [
+                    "generate",
+                    "-e",
+                    str(env),
+                    "-o",
+                    str(tmp_path / "out2"),
+                    "-a",
+                    "x",
+                    "--no-solver",
+                    "--probe-first",
+                    "--keep-on-drop",
+                ],
+            )
+        assert res.exit_code == 0, res.output
+        assert gate.call_args.kwargs["probe_first"] is True
+        assert gate.call_args.kwargs["keep_on_drop"] is True
+        # Fence-dropped task directory is preserved when --keep-on-drop is set.
+        assert (tmp_path / "out2" / "job-1").exists()

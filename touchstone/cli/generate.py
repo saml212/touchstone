@@ -86,6 +86,23 @@ Pack = Annotated[
         help="Pack directory; tests/ copies of its tools/ libraries must match.",
     ),
 ]
+ProbeFirst = Annotated[
+    bool,
+    Option(
+        "--probe-first",
+        help=(
+            "Run controls, wrong.sh, cheat.sh, and the solver before mutants, "
+            "alternate.sh, and stress."
+        ),
+    ),
+]
+KeepOnDrop = Annotated[
+    bool,
+    Option(
+        "--keep-on-drop",
+        help="Keep dropped task directories on disk instead of deleting them.",
+    ),
+]
 
 
 def _solver(
@@ -127,7 +144,12 @@ def _build_addenda(plan: dict[str, Any], n: int | None) -> list[str]:
 
 
 def _collect_and_fence_one(
-    one: Path, out: Path, src: Path | None, internals: list[str], is_service: bool
+    one: Path,
+    out: Path,
+    src: Path | None,
+    internals: list[str],
+    is_service: bool,
+    keep_on_drop: bool = False,
 ) -> Path | None:
     task = None
     try:
@@ -135,7 +157,7 @@ def _collect_and_fence_one(
         gen.fence(task, internals, is_service)
         return task
     except ValueError as e:
-        if task is not None:
+        if task is not None and not keep_on_drop:
             shutil.rmtree(task)
         console.print(f"[red]Dropped:[/red] {one.name}: {e}")
         return None
@@ -147,11 +169,17 @@ def _collect_and_fence(
     src: Path | None,
     internals: list[str],
     is_service: bool,
+    keep_on_drop: bool = False,
 ) -> list[Path]:
     tasks = [
         task
         for one in produced
-        if (task := _collect_and_fence_one(one, out, src, internals, is_service)) is not None
+        if (
+            task := _collect_and_fence_one(
+                one, out, src, internals, is_service, keep_on_drop
+            )
+        )
+        is not None
     ]
     if not tasks:
         raise SystemExit(1)
@@ -177,6 +205,8 @@ async def _run_generate(
     pack: Path | None = None,
     max_pass_rate: float = gen.MAX_PASS_RATE,
     fast_kill_sec: float | None = gen.FAST_KILL_SEC,
+    probe_first: bool = False,
+    keep_on_drop: bool = False,
 ) -> None:
     if survey_file is not None:
         plan, survey_job = gen.load_survey(survey_file), survey_file
@@ -192,7 +222,7 @@ async def _run_generate(
         console.print(f"[red]No task written (job: {author_job})[/red]")
         raise SystemExit(1)
     tasks = _collect_and_fence(
-        produced, out, src, plan["internals"], plan["shape"] == "service"
+        produced, out, src, plan["internals"], plan["shape"] == "service", keep_on_drop
     )
     record = {
         "environment": env.resolve().name,
@@ -218,6 +248,8 @@ async def _run_generate(
             pack=pack,
             max_pass_rate=max_pass_rate,
             fast_kill_sec=fast_kill_sec,
+            probe_first=probe_first,
+            keep_on_drop=keep_on_drop,
         )
     )
 
@@ -281,6 +313,8 @@ def generate(
         ),
     ] = None,
     pack: Pack = None,
+    probe_first: ProbeFirst = False,
+    keep_on_drop: KeepOnDrop = False,
 ) -> None:
     """Survey ENV, author one task per job in a privileged copy of it, fence, then gate."""
     try:
@@ -304,6 +338,8 @@ def generate(
                 pack,
                 max_pass_rate,
                 fast_kill_sec,
+                probe_first,
+                keep_on_drop,
             )
         )
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
@@ -324,6 +360,14 @@ def gate(
     quiet: Annotated[
         bool, Option("-q", "--quiet", help="Suppress trial progress.")
     ] = False,
+    concurrent: Annotated[
+        int,
+        Option(
+            "--n-concurrent",
+            min=1,
+            help="Trials to run at once in each gate phase (default: 1).",
+        ),
+    ] = 1,
     attempts: Annotated[
         int,
         Option("--attempts", min=1, help="Times the gate runs each control."),
@@ -336,11 +380,13 @@ def gate(
     no_solver: NoSolver = False,
     stress: Stress = gen.STRESS,
     pack: Pack = None,
+    probe_first: ProbeFirst = False,
+    keep_on_drop: KeepOnDrop = False,
 ) -> None:
     """Keep each task only if, in every run, oracle scores 1, nop scores 0, the wrong
     attempt and every mutant exit 0 and score 0, the generic cheat scores 0, the
     alternate solution scores 1, the reference solution passes the stress runs, and the
-    solver does not exceed the pass bar; delete the rest."""
+    solver does not exceed the pass bar; delete dropped tasks unless --keep-on-drop."""
     try:
         solver = _solver(no_solver, solver_agent, solver_model)
         _report(
@@ -350,6 +396,7 @@ def gate(
                     env_type,
                     jobs_dir,
                     quiet,
+                    concurrent=concurrent,
                     attempts=attempts,
                     solver=solver,
                     solver_k=solver_k,
@@ -357,6 +404,8 @@ def gate(
                     pack=pack,
                     max_pass_rate=max_pass_rate,
                     fast_kill_sec=fast_kill_sec,
+                    probe_first=probe_first,
+                    keep_on_drop=keep_on_drop,
                 )
             )
         )
