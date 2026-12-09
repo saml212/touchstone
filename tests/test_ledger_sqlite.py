@@ -5,6 +5,7 @@ from __future__ import annotations
 import multiprocessing
 import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -12,7 +13,14 @@ from typing import Any
 
 import pytest
 
-from touchstone.ledger import LedgerRecord, SqliteLedgerStore, open_ledger
+from touchstone.ledger import (
+    LeaseHeartbeat,
+    LedgerRecord,
+    SqliteLedgerStore,
+    gate_satisfies,
+    open_ledger,
+    solver_satisfies,
+)
 
 
 def _proc_worker_entry(
@@ -184,3 +192,135 @@ def test_multiprocess_claim_race(tmp_path: Path) -> None:
     outcomes = [queue.get(timeout=5) for _ in range(8)]
     assert outcomes.count("claimed") == 1
     assert outcomes.count("busy") == 7
+
+
+def test_sqlite_renew_release_heartbeat_and_strength_upgrade(tmp_path: Path) -> None:
+    store = SqliteLedgerStore(tmp_path / "lease.db")
+    try:
+        key = "sha256:" + "d" * 64
+        claim = store.try_claim("author", key, owner="w1", ttl_sec=30)
+        assert claim.outcome == "claimed" and claim.etag is not None
+
+        # Renew extends lease, updates payload, and rotates etag; stale etag fails.
+        staged = replace(claim.record, payload={"staged_task": "task-1", "host": "box-a"})
+        renewed = store.renew(staged, ttl_sec=60, expected_etag=claim.etag)
+        assert renewed is not None and renewed.etag is not None
+        assert renewed.etag != claim.etag
+        assert store.renew(staged, ttl_sec=60, expected_etag=claim.etag) is None
+        current = store.get("author", key)
+        assert current is not None and current.payload == {
+            "staged_task": "task-1",
+            "host": "box-a",
+        }
+
+        # Release immediately frees the lease for another worker; stale release returns False.
+        assert store.release(renewed.record, expected_etag=claim.etag) is False
+        assert store.release(renewed.record, expected_etag=renewed.etag) is True
+        taken = store.try_claim("author", key, owner="w2", ttl_sec=30)
+        assert taken.outcome == "claimed" and taken.record.owner == "w2"
+
+        # LeaseHeartbeat renews on a background thread and exposes fresh etag for final put().
+        hb_key = "sha256:" + "e" * 64
+        hb_claim = store.try_claim("author", hb_key, owner="w-hb", ttl_sec=5)
+        assert hb_claim.outcome == "claimed" and hb_claim.etag is not None
+        with LeaseHeartbeat(store, hb_claim, ttl_sec=5, interval_sec=0.05) as hb:
+            deadline = time.monotonic() + 2.0
+            while hb.renewals < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert hb.renewals >= 2
+            assert hb.lost is False
+            assert hb.etag != hb_claim.etag
+            assert hb.renew_once(payload={"staged_task": "t-hb"}) is True
+        done = replace(hb.record, status="done", lease_until=None, payload={"task_name": "t-hb"})
+        assert store.put(done, expected_etag=hb.etag) is True
+
+        # Strength-aware claim: stress=0 done record can be upgraded by stress=10, not vice versa.
+        g_key = "sha256:" + "f" * 64
+        weak_claim = store.try_claim("gate", g_key, owner="fast", ttl_sec=30)
+        assert weak_claim.outcome == "claimed" and weak_claim.etag is not None
+        weak_done = replace(
+            weak_claim.record,
+            status="done",
+            lease_until=None,
+            payload={"kept": True, "attempts": 2, "stress": 0},
+        )
+        assert store.put(weak_done, expected_etag=weak_claim.etag) is True
+
+        # Another stress=0 caller gets already_done.
+        hit = store.try_claim(
+            "gate",
+            g_key,
+            owner="weak2",
+            ttl_sec=30,
+            satisfies=lambda r: gate_satisfies(r, attempts=2, stress=0),
+        )
+        assert hit.outcome == "already_done"
+
+        # A stress=10 caller atomically takes over the weaker record.
+        strong_claim = store.try_claim(
+            "gate",
+            g_key,
+            owner="strong",
+            ttl_sec=30,
+            satisfies=lambda r: gate_satisfies(r, attempts=2, stress=10),
+        )
+        assert strong_claim.outcome == "claimed" and strong_claim.etag is not None
+        strong_done = replace(
+            strong_claim.record,
+            status="done",
+            lease_until=None,
+            payload={"kept": True, "attempts": 2, "stress": 10},
+        )
+        assert store.put(strong_done, expected_etag=strong_claim.etag) is True
+
+        # Now stress=0 is satisfied and cannot overwrite stress=10.
+        assert (
+            store.try_claim(
+                "gate",
+                g_key,
+                owner="late-weak",
+                ttl_sec=30,
+                satisfies=lambda r: gate_satisfies(r, attempts=2, stress=0),
+            ).outcome
+            == "already_done"
+        )
+        assert store.put(weak_done, expected_etag=weak_claim.etag) is False
+
+        # Same check for solver_satisfies (k=3 -> k=5).
+        s_key = "sha256:" + "1" * 64
+        sc1 = store.try_claim("solver", s_key, owner="s1", ttl_sec=30)
+        assert sc1.outcome == "claimed" and sc1.etag is not None
+        assert (
+            store.put(
+                replace(
+                    sc1.record,
+                    status="done",
+                    lease_until=None,
+                    payload={"k": 3, "error": None},
+                ),
+                expected_etag=sc1.etag,
+            )
+            is True
+        )
+        assert (
+            store.try_claim(
+                "solver",
+                s_key,
+                owner="s2",
+                ttl_sec=30,
+                satisfies=lambda r: solver_satisfies(r, solver_k=3),
+            ).outcome
+            == "already_done"
+        )
+        assert (
+            store.try_claim(
+                "solver",
+                s_key,
+                owner="s3",
+                ttl_sec=30,
+                satisfies=lambda r: solver_satisfies(r, solver_k=5),
+            ).outcome
+            == "claimed"
+        )
+    finally:
+        store.close()

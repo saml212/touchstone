@@ -10,13 +10,14 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from touchstone.ledger.models import (
     ClaimResult,
     LedgerRecord,
     RecordKind,
+    SatisfiesFn,
     format_utc,
     is_lease_active,
     utc_now,
@@ -62,6 +63,10 @@ def _retry_locked[T](fn: Callable[[], T], attempts: int = 12) -> T:
                 raise
             time.sleep(0.01 * (attempt + 1) + random.uniform(0.0, 0.01))
     raise RuntimeError("Unreachable retry exhaustion")
+
+
+def _done_satisfies(existing: LedgerRecord, satisfies: SatisfiesFn | None) -> bool:
+    return satisfies is None or satisfies(existing)
 
 
 def _row_to_record(row: tuple) -> tuple[LedgerRecord, str]:
@@ -193,12 +198,13 @@ class SqliteLedgerStore:
         self,
         existing: LedgerRecord,
         etag: str,
-        now_dt: object,
+        now_dt: datetime,
         retry_failed: bool,
+        satisfies: SatisfiesFn | None,
     ) -> ClaimResult | None:
-        if existing.status == "done":
+        if existing.status == "done" and _done_satisfies(existing, satisfies):
             return ClaimResult("already_done", existing, etag=etag)
-        if existing.status == "claimed" and is_lease_active(existing.lease_until, now_dt):  # type: ignore[arg-type]
+        if existing.status == "claimed" and is_lease_active(existing.lease_until, now_dt):
             return ClaimResult("busy", existing, etag=etag)
         if existing.status == "failed" and not retry_failed:
             return ClaimResult("already_done", existing, etag=etag)
@@ -214,6 +220,7 @@ class SqliteLedgerStore:
         arch: str = "",
         backend: str = "",
         retry_failed: bool = False,
+        satisfies: SatisfiesFn | None = None,
     ) -> ClaimResult:
         def _txn(cur: sqlite3.Cursor) -> ClaimResult:
             now_dt = utc_now()
@@ -237,7 +244,9 @@ class SqliteLedgerStore:
                 return ClaimResult("claimed", record, etag=new_etag)
 
             existing, existing_etag = found
-            blocked = self._evaluate_existing(existing, existing_etag, now_dt, retry_failed)
+            blocked = self._evaluate_existing(
+                existing, existing_etag, now_dt, retry_failed, satisfies
+            )
             if blocked is not None:
                 return blocked
 
@@ -254,6 +263,76 @@ class SqliteLedgerStore:
             )
             self._update_claim(cur, takeover, new_etag)
             return ClaimResult("claimed", takeover, etag=new_etag)
+
+        return self._run_immediate(_txn)
+
+    def renew(
+        self,
+        record: LedgerRecord,
+        ttl_sec: int,
+        *,
+        expected_etag: str,
+    ) -> ClaimResult | None:
+        if record.status != "claimed":
+            raise ValueError("Only 'claimed' ledger records can be renewed")
+        now_dt = utc_now()
+        now_str = format_utc(now_dt)
+        renewed = replace(
+            record,
+            lease_until=format_utc(now_dt + timedelta(seconds=ttl_sec)),
+            updated_at=now_str,
+        )
+        new_etag = uuid.uuid4().hex
+        payload_json = json.dumps(renewed.payload, sort_keys=True, separators=(",", ":"))
+
+        def _txn(cur: sqlite3.Cursor) -> bool:
+            cur.execute(
+                """
+                UPDATE ledger_records
+                SET payload = ?, lease_until = ?, updated_at = ?, etag = ?
+                WHERE kind = ? AND key = ? AND etag = ? AND status = 'claimed' AND owner = ?
+                """,
+                (
+                    payload_json,
+                    renewed.lease_until,
+                    renewed.updated_at,
+                    new_etag,
+                    renewed.kind,
+                    renewed.key,
+                    expected_etag,
+                    renewed.owner,
+                ),
+            )
+            return cur.rowcount == 1
+
+        return ClaimResult("claimed", renewed, etag=new_etag) if self._run_immediate(_txn) else None
+
+    def release(self, record: LedgerRecord, *, expected_etag: str) -> bool:
+        if record.status != "claimed":
+            raise ValueError("Only 'claimed' ledger records can be released")
+        now_dt = utc_now()
+        now_str = format_utc(now_dt)
+        expired_lease = format_utc(now_dt - timedelta(seconds=1))
+        new_etag = uuid.uuid4().hex
+
+        def _txn(cur: sqlite3.Cursor) -> bool:
+            cur.execute(
+                """
+                UPDATE ledger_records
+                SET lease_until = ?, updated_at = ?, etag = ?
+                WHERE kind = ? AND key = ? AND etag = ? AND status = 'claimed' AND owner = ?
+                """,
+                (
+                    expired_lease,
+                    now_str,
+                    new_etag,
+                    record.kind,
+                    record.key,
+                    expected_etag,
+                    record.owner,
+                ),
+            )
+            return cur.rowcount == 1
 
         return self._run_immediate(_txn)
 

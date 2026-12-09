@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlparse
 
+from touchstone.ledger.heartbeat import LeaseHeartbeat
 from touchstone.ledger.keys import (
     author_key,
     canonical_job_key,
@@ -17,16 +18,20 @@ from touchstone.ledger.keys import (
     tree_hash,
 )
 from touchstone.ledger.models import (
+    DEFAULT_LEASE_TTL_SEC,
     ClaimOutcome,
     ClaimResult,
     LedgerRecord,
     LedgerStore,
     RecordKind,
     RecordStatus,
+    SatisfiesFn,
     format_utc,
+    gate_satisfies,
     is_lease_active,
     make_owner,
     parse_utc,
+    solver_satisfies,
     utc_now,
 )
 from touchstone.ledger.s3_store import S3LedgerStore
@@ -34,25 +39,30 @@ from touchstone.ledger.sqlite_store import SqliteLedgerStore
 from touchstone.settings import load_settings
 
 __all__ = [
+    "DEFAULT_LEASE_TTL_SEC",
     "ClaimOutcome",
     "ClaimResult",
+    "LeaseHeartbeat",
     "LedgerRecord",
     "LedgerStore",
     "RecordKind",
     "RecordStatus",
     "S3LedgerStore",
+    "SatisfiesFn",
     "SqliteLedgerStore",
     "author_key",
     "canonical_job_key",
     "file_sha256",
     "format_utc",
     "gate_key",
+    "gate_satisfies",
     "is_lease_active",
     "make_owner",
     "open_ledger",
     "pack_hash",
     "parse_utc",
     "solver_key",
+    "solver_satisfies",
     "survey_key",
     "task_content_hash",
     "tree_hash",

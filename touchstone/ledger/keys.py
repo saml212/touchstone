@@ -119,18 +119,42 @@ def task_content_hash(task_dir: Path) -> str:
     return "sha256:" + digest.hexdigest()
 
 
-def pack_hash(pack: Path | None) -> str:
-    """Hash pinned tool digests under ``<pack>/tools/*.sha256``, or ``""``."""
-    if pack is None:
-        return ""
-    tools_dir = Path(pack) / "tools"
+def _optional_file_sha256(path: Path) -> str:
+    return file_sha256(path) if path.is_file() else ""
+
+
+def _optional_tree_hash(path: Path) -> str:
+    return tree_hash(path) if path.is_dir() else ""
+
+
+def _pack_tool_pins(pack: Path) -> list[list[str]]:
+    tools_dir = pack / "tools"
     if not tools_dir.is_dir():
-        return ""
-    pins = [
+        return []
+    return [
         [sha_file.name, sha_file.read_text(encoding="utf-8").strip()]
         for sha_file in sorted(tools_dir.glob("*.sha256"))
     ]
-    return _hash_obj({"v": 1, "pins": pins}) if pins else ""
+
+
+def pack_hash(pack: Path | None) -> str:
+    """Hash gate-relevant pack inputs (``tools/*.sha256`` pins and ``lint`` rules), or ``""``."""
+    if pack is None:
+        return ""
+    pack_dir = Path(pack)
+    pins = _pack_tool_pins(pack_dir)
+    lint_dir_hash = _optional_tree_hash(pack_dir / "lint")
+    lint_file_hash = _optional_file_sha256(pack_dir / "lint.py")
+    if not pins and not lint_dir_hash and not lint_file_hash:
+        return ""
+    return _hash_obj(
+        {
+            "v": 1,
+            "pins": pins,
+            "lint_dir_hash": lint_dir_hash,
+            "lint_file_hash": lint_file_hash,
+        }
+    )
 
 
 def canonical_job_key(job: Mapping[str, Any]) -> tuple[str, ...]:
@@ -147,8 +171,10 @@ def survey_key(
     *,
     survey_template: Path,
     material: Path | None = None,
+    pack: Path | None = None,
 ) -> str:
     """Content key for a stage-1 survey record."""
+    pack_overlay = _optional_file_sha256(Path(pack) / "survey.md") if pack is not None else ""
     return _hash_obj(
         {
             "v": 1,
@@ -156,6 +182,7 @@ def survey_key(
             "env_hash": tree_hash(env_dir),
             "material_hash": tree_hash(material),
             "survey_template_hash": tree_hash(survey_template),
+            "pack_survey_overlay_hash": pack_overlay,
         }
     )
 
@@ -167,18 +194,34 @@ def author_key(
     author_template: Path,
     scigrade: Path,
     addendum: str = "",
+    env_dir: Path | None = None,
+    material: Path | None = None,
+    pack: Path | None = None,
+    occurrence: int = 0,
 ) -> str:
     """Content key for a stage-2 author record."""
+    if occurrence < 0:
+        raise ValueError(f"author_key occurrence must be >= 0, got {occurrence}")
+    pack_dir = Path(pack) if pack is not None else None
     return _hash_obj(
         {
             "v": 1,
             "kind": "author",
             "survey_key": survey_key_id,
+            "env_hash": tree_hash(env_dir),
+            "material_hash": tree_hash(material),
             "job_key": list(canonical_job_key(job)),
             "job_name": str(job["name"]),
+            "occurrence": occurrence,
             "addendum_hash": _text_sha256(addendum),
             "author_template_hash": tree_hash(author_template),
             "scigrade_hash": file_sha256(scigrade),
+            "pack_author_overlay_hash": (
+                _optional_file_sha256(pack_dir / "author.md") if pack_dir is not None else ""
+            ),
+            "pack_tools_hash": (
+                _optional_tree_hash(pack_dir / "tools") if pack_dir is not None else ""
+            ),
         }
     )
 
@@ -189,8 +232,17 @@ def gate_key(
     arch: str,
     cheat: Path,
     pack: Path | None = None,
+    red_team: bool = False,
+    red_team_agent: str = "",
+    red_team_model: str = "",
+    red_team_prompt: Path | None = None,
+    thresholds: Mapping[str, Any] | None = None,
 ) -> str:
     """Content key for a model-free gate record."""
+    rt_enabled = bool(red_team)
+    rt_prompt_hash = (
+        file_sha256(red_team_prompt) if rt_enabled and red_team_prompt is not None else ""
+    )
     return _hash_obj(
         {
             "v": 1,
@@ -199,6 +251,11 @@ def gate_key(
             "arch": arch,
             "cheat_hash": file_sha256(cheat),
             "pack_hash": pack_hash(pack),
+            "red_team": rt_enabled,
+            "red_team_agent": red_team_agent if rt_enabled else "",
+            "red_team_model": red_team_model if rt_enabled else "",
+            "red_team_prompt_hash": rt_prompt_hash,
+            "thresholds": dict(thresholds) if thresholds else {},
         }
     )
 

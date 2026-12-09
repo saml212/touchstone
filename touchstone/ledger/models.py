@@ -6,7 +6,7 @@ import json
 import os
 import socket
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
@@ -14,6 +14,7 @@ from typing import Any, Literal, Protocol
 RecordKind = Literal["survey", "author", "gate", "solver"]
 RecordStatus = Literal["claimed", "done", "failed"]
 ClaimOutcome = Literal["claimed", "already_done", "busy"]
+DEFAULT_LEASE_TTL_SEC = 300
 
 _ISO_UTC_FMT = "%Y-%m-%dT%H:%M:%S.%fZ"
 
@@ -118,6 +119,25 @@ class ClaimResult:
     etag: str | None = None
 
 
+SatisfiesFn = Callable[[LedgerRecord], bool]
+
+
+def gate_satisfies(record: LedgerRecord, *, attempts: int, stress: int) -> bool:
+    """Return True if a completed gate record satisfies the requested strength."""
+    if record.status != "done" or record.payload.get("kept") is not True:
+        return False
+    rec_attempts = int(record.payload.get("attempts", 0))
+    rec_stress = int(record.payload.get("stress", 0))
+    return rec_attempts >= attempts and rec_stress >= stress
+
+
+def solver_satisfies(record: LedgerRecord, *, solver_k: int) -> bool:
+    """Return True if a completed solver record satisfies the requested ``solver_k``."""
+    if record.status != "done" or record.payload.get("error") is not None:
+        return False
+    return int(record.payload.get("k", 0)) >= solver_k
+
+
 class LedgerStore(Protocol):
     """Storage backend for Touchstone ledger records."""
 
@@ -133,7 +153,23 @@ class LedgerStore(Protocol):
         arch: str = "",
         backend: str = "",
         retry_failed: bool = False,
+        satisfies: SatisfiesFn | None = None,
     ) -> ClaimResult: ...
+
+    def renew(
+        self,
+        record: LedgerRecord,
+        ttl_sec: int,
+        *,
+        expected_etag: str,
+    ) -> ClaimResult | None: ...
+
+    def release(
+        self,
+        record: LedgerRecord,
+        *,
+        expected_etag: str,
+    ) -> bool: ...
 
     def put(self, record: LedgerRecord, *, expected_etag: str | None = None) -> bool: ...
 

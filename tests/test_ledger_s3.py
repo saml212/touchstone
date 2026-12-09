@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
@@ -14,7 +15,14 @@ import pytest
 from botocore.exceptions import ClientError
 from botocore.stub import ANY, Stubber
 
-from touchstone.ledger import LedgerRecord, S3LedgerStore, open_ledger
+from touchstone.ledger import (
+    LeaseHeartbeat,
+    LedgerRecord,
+    S3LedgerStore,
+    gate_satisfies,
+    open_ledger,
+    solver_satisfies,
+)
 
 
 def _client_error(code: str, status: int, op: str) -> ClientError:
@@ -251,3 +259,105 @@ def test_s3_wire_parameters_verified_with_botocore_stubber() -> None:
         stubber.assert_no_pending_responses()
     finally:
         stubber.deactivate()
+
+
+def test_s3_renew_release_heartbeat_and_strength_upgrade() -> None:
+    fake = _FakeS3Client()
+    store = S3LedgerStore("lease-bucket", "ledger", client=fake)
+    key = "sha256:" + "d" * 64
+
+    c1 = store.try_claim("author", key, owner="w1", ttl_sec=30)
+    assert c1.outcome == "claimed" and c1.etag is not None
+
+    # Renew uses IfMatch and rotates ETag; stale renew returns None.
+    r1 = store.renew(replace(c1.record, payload={"staged_task": "t1"}), 60, expected_etag=c1.etag)
+    assert r1 is not None and r1.etag is not None and r1.etag != c1.etag
+    assert store.renew(c1.record, 60, expected_etag=c1.etag) is None
+
+    # Release expires the lease via conditional PutObject (no DeleteObject permission needed).
+    assert store.release(r1.record, expected_etag=c1.etag) is False
+    assert store.release(r1.record, expected_etag=r1.etag) is True
+    c2 = store.try_claim("author", key, owner="w2", ttl_sec=60)
+    assert c2.outcome == "claimed" and c2.record.owner == "w2"
+
+    # LeaseHeartbeat detects lease theft cleanly and marks lost=True.
+    steal_key = "sha256:" + "e" * 64
+    short_claim = store.try_claim("author", steal_key, owner="slow", ttl_sec=-5)
+    assert short_claim.outcome == "claimed" and short_claim.etag is not None
+    with LeaseHeartbeat(store, short_claim, ttl_sec=30, interval_sec=0.05) as hb:
+        # Another worker steals the expired lease before heartbeat ticks or next renew.
+        thief = store.try_claim("author", steal_key, owner="thief", ttl_sec=60)
+        assert thief.outcome == "claimed"
+        deadline = time.monotonic() + 2.0
+        while not hb.lost and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert hb.lost is True
+
+    # Strength-aware claim on S3 prevents weaker overwrite via CAS.
+    g_key = "sha256:" + "7" * 64
+    weak = store.try_claim("gate", g_key, owner="w-weak", ttl_sec=30)
+    assert weak.outcome == "claimed" and weak.etag is not None
+    assert (
+        store.put(
+            replace(
+                weak.record,
+                status="done",
+                lease_until=None,
+                payload={"kept": True, "attempts": 2, "stress": 0},
+            ),
+            expected_etag=weak.etag,
+        )
+        is True
+    )
+    strong = store.try_claim(
+        "gate",
+        g_key,
+        owner="w-strong",
+        ttl_sec=30,
+        satisfies=lambda r: gate_satisfies(r, attempts=2, stress=10),
+    )
+    assert strong.outcome == "claimed" and strong.etag is not None
+    assert (
+        store.put(
+            replace(
+                strong.record,
+                status="done",
+                lease_until=None,
+                payload={"kept": True, "attempts": 2, "stress": 10},
+            ),
+            expected_etag=strong.etag,
+        )
+        is True
+    )
+    assert (
+        store.try_claim(
+            "gate",
+            g_key,
+            owner="w-weak2",
+            ttl_sec=30,
+            satisfies=lambda r: gate_satisfies(r, attempts=2, stress=0),
+        ).outcome
+        == "already_done"
+    )
+
+    # Solver strength predicate upgrades k=3 -> k=5.
+    s_key = "sha256:" + "8" * 64
+    sc = store.try_claim("solver", s_key, owner="s1", ttl_sec=30)
+    assert sc.outcome == "claimed" and sc.etag is not None
+    assert (
+        store.put(
+            replace(sc.record, status="done", lease_until=None, payload={"k": 3, "error": None}),
+            expected_etag=sc.etag,
+        )
+        is True
+    )
+    assert (
+        store.try_claim(
+            "solver",
+            s_key,
+            owner="s2",
+            ttl_sec=30,
+            satisfies=lambda r: solver_satisfies(r, solver_k=5),
+        ).outcome
+        == "claimed"
+    )
