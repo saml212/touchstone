@@ -46,7 +46,7 @@ def _create_s3_client(
         import boto3
     except ImportError as exc:
         raise ImportError(
-            "S3 ledger requires boto3 (install with 'harbor[ec2]' or 'boto3')."
+            "S3 ledger requires boto3 (install with 'touchstone-bench[aws]' or 'boto3')."
         ) from exc
     return boto3.Session(profile_name=profile, region_name=region).client(
         "s3", endpoint_url=endpoint_url

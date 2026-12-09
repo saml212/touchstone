@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-aws = ["harbor[ec2]==0.28.0"]
+aws = ["harbor[ec2]"]
 
 [project.scripts]
 touchstone = "touchstone.cli:app"

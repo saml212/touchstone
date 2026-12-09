@@ -2731,7 +2731,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "harbor", specifier = "==0.28.0" },
-    { name = "harbor", extras = ["ec2"], marker = "extra == 'aws'", specifier = "==0.28.0" },
+    { name = "harbor", extras = ["ec2"], marker = "extra == 'aws'" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "rich", specifier = ">=13.0" },
