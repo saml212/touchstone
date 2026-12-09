@@ -11,7 +11,6 @@ from harbor.models.trial.config import AgentConfig
 from rich.console import Console
 from typer import Option
 
-from .. import policy
 from ..agents import agent_config
 from ..backends import Backend, HarborBackend, backend_name_for_env_type, load_backend
 from ..ledger import LedgerStore, open_ledger
@@ -78,15 +77,24 @@ AttemptsOption = Annotated[
     Option("--attempts", min=1, help="Times the gate runs each control."),
 ]
 SolverAgent = Annotated[
-    str,
+    str | None,
     Option(
         "--solver-agent",
-        help="Agent for the cheap-solver filter (name, alias, or module.path:ClassName).",
+        help=(
+            "Agent for the cheap-solver filter (name, alias, or module.path:ClassName). "
+            "Overrides TOUCHSTONE_SOLVER_AGENT, [gate].solver_agent, and policy.SOLVER."
+        ),
     ),
 ]
 SolverModel = Annotated[
     str | None,
-    Option("--solver-model", help="Model for the cheap-solver filter."),
+    Option(
+        "--solver-model",
+        help=(
+            "Model for the cheap-solver filter. "
+            "Overrides TOUCHSTONE_SOLVER_MODEL, [gate].solver_model, and policy.SOLVER."
+        ),
+    ),
 ]
 SolverK = Annotated[
     int,
@@ -153,11 +161,15 @@ def load_cli_settings(
     env_type: EnvironmentType | None = None,
     ledger: str | None = None,
     no_ledger: bool = False,
+    solver_agent: str | None = None,
+    solver_model: str | None = None,
 ) -> Settings:
-    """Resolve Touchstone settings from CLI backend/env_type and ledger flags."""
+    """Resolve Touchstone settings from CLI backend/env_type, ledger, and solver flags."""
     return load_settings(
         backend=resolve_backend_name(backend, env_type),
         ledger=resolve_ledger_override(ledger, no_ledger),
+        solver_agent=solver_agent,
+        solver_model=solver_model,
     )
 
 
@@ -200,12 +212,18 @@ def effective_env_type(
     return EnvironmentType.DOCKER
 
 
-def resolve_solver(skip: bool, agent: str, model: str | None) -> AgentConfig | None:
+def resolve_solver(
+    skip: bool,
+    agent: str | None,
+    model: str | None,
+    *,
+    settings: Settings | None = None,
+) -> AgentConfig | None:
     if skip:
         return None
-    resolved_model = (
-        policy.SOLVER.model_name
-        if model is None and agent == policy.SOLVER.name
-        else (model or None)
+    gate_cfg = (
+        settings.gate
+        if settings is not None
+        else load_settings(solver_agent=agent, solver_model=model).gate
     )
-    return agent_config(agent, resolved_model)
+    return agent_config(gate_cfg.solver_agent, gate_cfg.solver_model)

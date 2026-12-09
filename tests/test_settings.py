@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from fakes import _task
+from harbor.models.trial.config import AgentConfig
+from typer.testing import CliRunner
 
+from touchstone import policy
+from touchstone.cli import app
 from touchstone.settings import DEFAULT_BACKEND, DEFAULT_LEDGER, load_settings
 
 
@@ -89,11 +95,144 @@ def test_missing_touchstone_config_raises(tmp_path: Path) -> None:
         load_settings(env={"TOUCHSTONE_CONFIG": str(missing)}, cwd=tmp_path)
 
 
-@pytest.mark.parametrize("section", ["gate", "policy", "thresholds", "keep"])
-def test_rejects_non_backend_ledger_sections(tmp_path: Path, section: str) -> None:
+@pytest.mark.parametrize("section", ["policy", "thresholds", "keep"])
+def test_rejects_unsupported_sections(tmp_path: Path, section: str) -> None:
     (tmp_path / "touchstone.toml").write_text(f"[{section}]\nmin_mutants = 1\n")
-    with pytest.raises(ValueError, match="Only \\[backend\\] and \\[ledger\\]"):
+    with pytest.raises(ValueError, match="Only \\[backend\\], \\[ledger\\], and \\[gate\\]"):
         load_settings(env={}, cwd=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "bad_key, value",
+    [
+        ("attempts", "1"),
+        ("stress", "0"),
+        ("solver_k", "1"),
+        ("min_mutants", "2"),
+        ("max_words", "500"),
+        ("min_agent_sec", "60"),
+        ("same_script", "0.5"),
+    ],
+)
+def test_gate_section_rejects_numeric_thresholds(
+    tmp_path: Path, bad_key: str, value: str
+) -> None:
+    (tmp_path / "touchstone.toml").write_text(f"[gate]\n{bad_key} = {value}\n")
+    with pytest.raises(ValueError, match="policy\\.py.*CLI flags"):
+        load_settings(env={}, cwd=tmp_path)
+
+
+def test_solver_precedence_and_mismatch_guard(tmp_path: Path) -> None:
+    # Default falls back to policy.SOLVER.
+    s_default = load_settings(env={}, cwd=tmp_path)
+    assert s_default.gate.solver_agent == policy.SOLVER.name
+    assert s_default.gate.solver_model == policy.SOLVER.model_name
+
+    # [gate] in touchstone.toml sets solver_agent and solver_model.
+    (tmp_path / "touchstone.toml").write_text(
+        '[gate]\nsolver_agent = "codex"\nsolver_model = "openai/o4-mini"\n'
+    )
+    s_file = load_settings(env={}, cwd=tmp_path)
+    assert (s_file.gate.solver_agent, s_file.gate.solver_model) == ("codex", "openai/o4-mini")
+
+    # Guardrail: overriding only --solver-agent NEVER pairs with file model for another agent.
+    s_cli_other = load_settings(solver_agent="claude-code", env={}, cwd=tmp_path)
+    assert (s_cli_other.gate.solver_agent, s_cli_other.gate.solver_model) == ("claude-code", None)
+
+    # Same-agent CLI flag keeps file model; explicit --solver-model overrides file model.
+    s_cli_same = load_settings(solver_agent="codex", env={}, cwd=tmp_path)
+    assert (s_cli_same.gate.solver_agent, s_cli_same.gate.solver_model) == (
+        "codex",
+        "openai/o4-mini",
+    )
+    s_cli_model = load_settings(solver_model="openai/gpt-5", env={}, cwd=tmp_path)
+    assert (s_cli_model.gate.solver_agent, s_cli_model.gate.solver_model) == (
+        "codex",
+        "openai/gpt-5",
+    )
+
+    # CLI --solver-agent terminus-2 skips file's codex model and uses policy.SOLVER's model.
+    s_cli_policy = load_settings(solver_agent=policy.SOLVER.name, env={}, cwd=tmp_path)
+    assert (s_cli_policy.gate.solver_agent, s_cli_policy.gate.solver_model) == (
+        policy.SOLVER.name,
+        policy.SOLVER.model_name,
+    )
+
+    # Env overrides file; changing only TOUCHSTONE_SOLVER_AGENT never pairs with file model.
+    s_env_agent = load_settings(env={"TOUCHSTONE_SOLVER_AGENT": "claude-code"}, cwd=tmp_path)
+    assert (s_env_agent.gate.solver_agent, s_env_agent.gate.solver_model) == ("claude-code", None)
+
+    s_env_model = load_settings(env={"TOUCHSTONE_SOLVER_MODEL": "openai/o3"}, cwd=tmp_path)
+    assert (s_env_model.gate.solver_agent, s_env_model.gate.solver_model) == (
+        "codex",
+        "openai/o3",
+    )
+
+    # CLI --solver-agent never pairs with TOUCHSTONE_SOLVER_MODEL set for another env agent.
+    env_both = {
+        "TOUCHSTONE_SOLVER_AGENT": "codex",
+        "TOUCHSTONE_SOLVER_MODEL": "openai/o3",
+    }
+    s_flag_beats_env = load_settings(solver_agent="claude-code", env=env_both, cwd=tmp_path)
+    assert (s_flag_beats_env.gate.solver_agent, s_flag_beats_env.gate.solver_model) == (
+        "claude-code",
+        None,
+    )
+    s_flag_both = load_settings(
+        solver_agent="claude-code",
+        solver_model="anthropic/claude-sonnet-4-6",
+        env=env_both,
+        cwd=tmp_path,
+    )
+    assert (s_flag_both.gate.solver_agent, s_flag_both.gate.solver_model) == (
+        "claude-code",
+        "anthropic/claude-sonnet-4-6",
+    )
+
+
+def test_cli_gate_applies_gate_section_env_mismatch_guard_and_rejects_thresholds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TOUCHSTONE_LEDGER", "off")
+    monkeypatch.delenv("TOUCHSTONE_SOLVER_AGENT", raising=False)
+    monkeypatch.delenv("TOUCHSTONE_SOLVER_MODEL", raising=False)
+    task = _task(tmp_path, "t")
+    (tmp_path / "touchstone.toml").write_text(
+        '[gate]\nsolver_agent = "codex"\nsolver_model = "openai/o4-mini"\n'
+    )
+    fake_gate = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
+    with patch("touchstone.gate.gate", fake_gate):
+        r1 = CliRunner().invoke(app, ["gate", str(task)])
+        assert r1.exit_code == 0, r1.output
+        assert fake_gate.call_args.kwargs["solver"] == AgentConfig(
+            name="codex", model_name="openai/o4-mini"
+        )
+
+        # CLI --solver-agent must NOT inherit codex's model from touchstone.toml.
+        r2 = CliRunner().invoke(app, ["gate", str(task), "--solver-agent", "claude-code"])
+        assert r2.exit_code == 0, r2.output
+        assert fake_gate.call_args.kwargs["solver"] == AgentConfig(
+            name="claude-code", model_name=None
+        )
+
+        # Env overrides file.
+        monkeypatch.setenv("TOUCHSTONE_SOLVER_AGENT", "agy-host")
+        monkeypatch.setenv("TOUCHSTONE_SOLVER_MODEL", "gemini-4-neon-low")
+        r3 = CliRunner().invoke(app, ["gate", str(task)])
+        assert r3.exit_code == 0, r3.output
+        assert fake_gate.call_args.kwargs["solver"] == AgentConfig(
+            import_path="touchstone.agents.agy_host:AgyHost",
+            model_name="gemini-4-neon-low",
+        )
+
+    # Numeric threshold in [gate] produces clean Error + exit 1 (no traceback).
+    (tmp_path / "touchstone.toml").write_text("[gate]\nstress = 0\n")
+    r_bad = CliRunner().invoke(app, ["gate", str(task)])
+    assert r_bad.exit_code == 1
+    assert "Error:" in r_bad.output
+    assert "policy.py" in r_bad.output
+    assert "Traceback" not in r_bad.output
 
 
 def test_rejects_unknown_backend_scalar_key(tmp_path: Path) -> None:

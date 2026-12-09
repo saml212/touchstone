@@ -32,3 +32,6 @@ def _offline_local_docker_preflight(
     monkeypatch.setattr("touchstone.backends.local.run_subprocess", _fake_local_docker)
     if request.path.name not in {"test_settings.py", "test_wiring_ledger.py"}:
         monkeypatch.setenv("TOUCHSTONE_LEDGER", "off")
+    if request.path.name != "test_settings.py":
+        monkeypatch.delenv("TOUCHSTONE_SOLVER_AGENT", raising=False)
+        monkeypatch.delenv("TOUCHSTONE_SOLVER_MODEL", raising=False)

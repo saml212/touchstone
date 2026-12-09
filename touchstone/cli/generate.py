@@ -327,7 +327,7 @@ def generate(
     quiet: QuietOption = False,
     concurrent: ConcurrentOption = None,
     attempts: AttemptsOption = policy.ATTEMPTS,
-    solver_agent: SolverAgent = policy.SOLVER.name or "",
+    solver_agent: SolverAgent = None,
     solver_model: SolverModel = None,
     solver_k: SolverK = policy.SOLVER_K,
     no_solver: NoSolver = False,
@@ -358,32 +358,40 @@ def generate(
     no_ledger: NoLedgerOption = False,
 ) -> None:
     """Survey ENV, author one task per job in a privileged copy of it, fence, then gate."""
-    opts = GenerateOptions(
-        env=env,
-        out=out,
-        agent=agent,
-        model=model,
-        src=src,
-        n=n,
-        env_type=env_type,
-        jobs_dir=jobs_dir,
-        quiet=quiet,
-        concurrent=concurrent,
-        attempts=attempts,
-        solver=resolve_solver(no_solver, solver_agent, solver_model),
-        solver_k=solver_k,
-        survey_file=survey_file,
-        stress=stress,
-        pack=pack,
-        no_gate=no_gate,
-        failed_dir=failed_dir,
-        min_mutants=min_mutants,
-        max_words=max_words,
-        backend=backend,
-        ledger=ledger,
-        no_ledger=no_ledger,
-    )
     try:
+        settings = load_cli_settings(
+            backend=backend,
+            env_type=env_type,
+            ledger=ledger,
+            no_ledger=no_ledger,
+            solver_agent=solver_agent,
+            solver_model=solver_model,
+        )
+        opts = GenerateOptions(
+            env=env,
+            out=out,
+            agent=agent,
+            model=model,
+            src=src,
+            n=n,
+            env_type=env_type,
+            jobs_dir=jobs_dir,
+            quiet=quiet,
+            concurrent=concurrent,
+            attempts=attempts,
+            solver=resolve_solver(no_solver, solver_agent, solver_model, settings=settings),
+            solver_k=solver_k,
+            survey_file=survey_file,
+            stress=stress,
+            pack=pack,
+            no_gate=no_gate,
+            failed_dir=failed_dir,
+            min_mutants=min_mutants,
+            max_words=max_words,
+            backend=backend,
+            ledger=ledger,
+            no_ledger=no_ledger,
+        )
         run_async(_run_generate(opts))
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
         console.print(f"[red]Error: {e}[/red]")
@@ -402,7 +410,7 @@ def gate(
     quiet: QuietOption = False,
     concurrent: ConcurrentOption = None,
     attempts: AttemptsOption = policy.ATTEMPTS,
-    solver_agent: SolverAgent = policy.SOLVER.name or "",
+    solver_agent: SolverAgent = None,
     solver_model: SolverModel = None,
     solver_k: SolverK = policy.SOLVER_K,
     no_solver: NoSolver = False,
@@ -414,13 +422,15 @@ def gate(
     no_ledger: NoLedgerOption = False,
 ) -> None:
     try:
-        solver = resolve_solver(no_solver, solver_agent, solver_model)
         settings = load_cli_settings(
             backend=backend,
             env_type=env_type,
             ledger=ledger,
             no_ledger=no_ledger,
+            solver_agent=solver_agent,
+            solver_model=solver_model,
         )
+        solver = resolve_solver(no_solver, solver_agent, solver_model, settings=settings)
         active_backend = prepare_backend(backend, env_type, settings=settings)
         eff_env_type = effective_env_type(active_backend, env_type)
         active_ledger = open_settings_ledger(settings)
