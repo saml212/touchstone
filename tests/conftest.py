@@ -33,5 +33,9 @@ def _offline_local_docker_preflight(
     if request.path.name not in {"test_settings.py", "test_wiring_ledger.py"}:
         monkeypatch.setenv("TOUCHSTONE_LEDGER", "off")
     if request.path.name != "test_settings.py":
+        # Never read a touchstone.toml from the directory the tests run in.
+        empty = request.getfixturevalue("tmp_path_factory").mktemp("cfg") / "touchstone.toml"
+        empty.write_text("")
+        monkeypatch.setenv("TOUCHSTONE_CONFIG", str(empty))
         monkeypatch.delenv("TOUCHSTONE_SOLVER_AGENT", raising=False)
         monkeypatch.delenv("TOUCHSTONE_SOLVER_MODEL", raising=False)

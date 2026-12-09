@@ -1354,6 +1354,7 @@ class TestBackendCheck:
     ) -> None:
         from touchstone.backends.check import _parse_args, _select_backend
 
+        monkeypatch.delenv("TOUCHSTONE_CONFIG", raising=False)
         monkeypatch.chdir(tmp_path)
         (tmp_path / "touchstone.toml").write_text(
             '[backend.ssh]\nhosts = ["a@h1", "a@h2"]\nremote_root = "~/custom"\n'
