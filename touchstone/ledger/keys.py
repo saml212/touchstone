@@ -191,14 +191,9 @@ def gate_key(
     arch: str,
     cheat: Path,
     pack: Path | None = None,
-    red_team: bool = False,
-    red_team_agent: str = "",
-    red_team_model: str = "",
-    red_team_prompt: Path | None = None,
     thresholds: Mapping[str, Any] | None = None,
 ) -> str:
     """Content key for a model-free gate record."""
-    rt = bool(red_team)
     return _hash_obj(
         {
             "v": 1,
@@ -207,10 +202,6 @@ def gate_key(
             "arch": arch,
             "cheat_hash": file_sha256(cheat),
             "pack_hash": pack_hash(pack),
-            "red_team": rt,
-            "red_team_agent": red_team_agent if rt else "",
-            "red_team_model": red_team_model if rt else "",
-            "red_team_prompt_hash": file_sha256(red_team_prompt) if rt and red_team_prompt else "",
             "thresholds": dict(thresholds) if thresholds else {},
         }
     )

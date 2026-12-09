@@ -300,12 +300,10 @@ def test_survey_and_author_keys_track_env_material_pack_and_occurrence(tmp_path:
     assert after_tools != after_overlay
 
 
-def test_gate_key_tracks_red_team_pack_lint_and_thresholds(tmp_path: Path) -> None:
-    task_dir = _make_task(tmp_path / "task-rt")
+def test_gate_key_tracks_pack_lint_and_thresholds(tmp_path: Path) -> None:
+    task_dir = _make_task(tmp_path / "task-lint")
     cheat = tmp_path / "cheat.sh"
     cheat.write_text("#!/bin/sh\nexit 0\n")
-    rt_prompt = tmp_path / "hack.md"
-    rt_prompt.write_text("Find a shortcut.\n")
 
     pack = tmp_path / "pack"
     pack.mkdir()
@@ -322,43 +320,6 @@ def test_gate_key_tracks_red_team_pack_lint_and_thresholds(tmp_path: Path) -> No
     (pack / "lint.py").write_text("RULES = []\n")
     with_lint_file = gate_key(task_dir, arch="linux/amd64", cheat=cheat, pack=pack)
     assert with_lint_file != with_lint_dir
-
-    # Toggling red_team or changing red_team agent/model/prompt changes gate_key.
-    rt_off_extra = gate_key(
-        task_dir,
-        arch="linux/amd64",
-        cheat=cheat,
-        pack=pack,
-        red_team=False,
-        red_team_agent="claude-code",
-        red_team_prompt=rt_prompt,
-    )
-    assert rt_off_extra == with_lint_file
-
-    rt_on = gate_key(
-        task_dir,
-        arch="linux/amd64",
-        cheat=cheat,
-        pack=pack,
-        red_team=True,
-        red_team_agent="claude-code",
-        red_team_model="anthropic/claude-sonnet-4-6",
-        red_team_prompt=rt_prompt,
-    )
-    assert rt_on != with_lint_file
-
-    rt_prompt.write_text("Find another shortcut.\n")
-    rt_on_v2 = gate_key(
-        task_dir,
-        arch="linux/amd64",
-        cheat=cheat,
-        pack=pack,
-        red_team=True,
-        red_team_agent="claude-code",
-        red_team_model="anthropic/claude-sonnet-4-6",
-        red_team_prompt=rt_prompt,
-    )
-    assert rt_on_v2 != rt_on
 
     # Non-default thresholds change gate_key, while {} matches None.
     assert (

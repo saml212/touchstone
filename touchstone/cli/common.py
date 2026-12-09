@@ -11,7 +11,7 @@ from harbor.models.trial.config import AgentConfig
 from rich.console import Console
 from typer import Option
 
-from ..agents import agent_config, parse_agent_spec
+from ..agents import agent_config
 from ..backends import Backend, HarborBackend, backend_name_for_env_type, load_backend
 from ..ledger import LedgerStore, open_ledger
 from ..settings import Settings, load_settings
@@ -182,17 +182,6 @@ NoLedgerOption = Annotated[
     bool,
     Option("--no-ledger", help="Disable the task ledger for this run."),
 ]
-RedTeamOption = Annotated[
-    str | None,
-    Option(
-        "--red-team",
-        metavar="AGENT[:MODEL]",
-        help=(
-            "Opt-in adversarial probe run after model-free probes: drop any task "
-            "this agent passes via shortcut/bypass."
-        ),
-    ),
-]
 
 
 def resolve_ledger_override(ledger: str | None, no_ledger: bool) -> str | None:
@@ -269,13 +258,6 @@ def validate_drop_disposition(failed_dir: Path | None, keep_on_drop: bool) -> No
     """Reject passing both --keep-on-drop and --failed-dir."""
     if keep_on_drop and failed_dir is not None:
         raise ValueError("Pass either --keep-on-drop or --failed-dir, not both.")
-
-
-def resolve_red_team(spec: str | None) -> AgentConfig | None:
-    """Parse --red-team AGENT[:MODEL] (or return None when disabled)."""
-    if spec is None:
-        return None
-    return parse_agent_spec(spec)
 
 
 def resolve_solver(

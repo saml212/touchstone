@@ -26,7 +26,6 @@ from .probes import (
     WRONG_PROBE,
     _code_lines,
     _probe_mutants,
-    _probe_red_team,
     _stress,
     mutants,
     require_no_infra_error,
@@ -134,19 +133,6 @@ async def _run_probe_steps(
             await probe(probed, harness, card)
 
 
-async def _run_heavy_and_red_team(
-    ready: list[Path],
-    heavy: list[ProbeStep],
-    red_team: AgentConfig | None,
-    harness: Harness,
-    card: Scorecard,
-) -> dict[str, Any]:
-    await _run_probe_steps(ready, heavy, harness, card)
-    if red_team is None:
-        return {}
-    return await _probe_red_team(ready, red_team, harness, card)
-
-
 async def _run_controls(
     ready: list[Path], harness: Harness, card: Scorecard, attempts: int
 ) -> str | None:
@@ -250,15 +236,13 @@ async def _finish_heavy(
     to_commit: list[Path],
     to_probe: list[Path],
     heavy: list[ProbeStep],
-    cfg: GateOptions,
     harness: Harness,
     card: Scorecard,
     gate_job: str | None,
     hook: GateHook,
-) -> dict[str, Any]:
-    rt_meta = await _run_heavy_and_red_team(to_probe, heavy, cfg.red_team, harness, card)
-    hook.commit_gate(to_commit, card, gate_job, rt_meta)
-    return rt_meta
+) -> None:
+    await _run_probe_steps(to_probe, heavy, harness, card)
+    hook.commit_gate(to_commit, card, gate_job)
 
 
 def _finalize_batch(
@@ -310,19 +294,15 @@ async def _gate_batch(
         ready, gate_job = await _run_controls_stage(active, cfg, harness, card, meta)
         heavy = _heavy_probe_steps(cfg.attempts, cfg.stress, cfg.min_mutants)
         if not cfg.probe_first:
-            meta.update(
-                await _finish_heavy(active, ready, heavy, cfg, harness, card, gate_job, hook)
-            )
+            await _finish_heavy(active, ready, heavy, harness, card, gate_job, hook)
         else:
-            hook.commit_gate([t for t in active if card.reasons[t]], card, gate_job, {})
+            hook.commit_gate([t for t in active if card.reasons[t]], card, gate_job)
         solved, solver_busy = await _run_solver_stage(batch, busy, cfg, harness, card, hook)
         meta.update(solved)
         if cfg.probe_first:
             hook.release_gate([t for t in active if card.reasons[t] or t in solver_busy])
             survivors = [t for t in card.passing(active) if t not in solver_busy]
-            meta.update(
-                await _finish_heavy(survivors, survivors, heavy, cfg, harness, card, gate_job, hook)
-            )
+            await _finish_heavy(survivors, survivors, heavy, harness, card, gate_job, hook)
     finally:
         hook.release_all()
     return _finalize_batch(batch, cfg, card, meta, {**busy, **solver_busy}, hook)
@@ -347,7 +327,6 @@ async def gate(
     fast_kill_sec: float | None = FAST_KILL_SEC,
     probe_first: bool = False,
     keep_on_drop: bool = False,
-    red_team: AgentConfig | None = None,
     backend: Backend | None = None,
     ledger: LedgerStore | None = None,
     owner: str | None = None,
@@ -359,16 +338,13 @@ async def gate(
     present) exits 0 and scores 0; the generic cheat attempt (cheat.sh) scores 0; no
     mutant (solution/mutants/*.sh, when present) scores above 0 and at least min_mutants
     run to the end; the alternate solution (solution/alternate.sh, when present) scores 1;
-    and the reference solution scores 1 on `stress` further runs. When `red_team` is
-    given, run that agent after the model-free probes with the adversarial prompt
-    appended and drop any task whose verifier scores above 0 (crashed or ungraded trials
-    are recorded without dropping the task). When a solver is given, run it sequentially
-    up to `solver_k` times, early-stopping and dropping any task that passes 2/2 cleanly
-    under `fast_kill_sec` seconds or exceeds `floor(solver_k * max_pass_rate)` passes.
-    With `probe_first`, run the solver before mutants, alternate.sh, stress, and red-team
-    so easy duds fail fast. With `keep_on_drop`, leave dropped task directories on disk
-    instead of deleting them (mutually exclusive with `failed_dir`). Write generation.json
-    for each kept task.
+    and the reference solution scores 1 on `stress` further runs. When a solver is given,
+    run it sequentially up to `solver_k` times, early-stopping and dropping any task that
+    passes 2/2 cleanly under `fast_kill_sec` seconds or exceeds
+    `floor(solver_k * max_pass_rate)` passes. With `probe_first`, run the solver before
+    mutants, alternate.sh, and stress so easy duds fail fast. With `keep_on_drop`, leave
+    dropped task directories on disk instead of deleting them (mutually exclusive with
+    `failed_dir`). Write generation.json for each kept task.
     """
     _check_gate_args(
         tasks,
@@ -398,7 +374,6 @@ async def gate(
         fast_kill_sec=fast_kill_sec,
         probe_first=probe_first,
         keep_on_drop=keep_on_drop,
-        red_team=red_team,
         record=dict(record or {}),
     )
     hook: GateHook = (

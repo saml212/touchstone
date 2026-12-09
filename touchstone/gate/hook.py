@@ -26,7 +26,7 @@ from ..ledger import (
 )
 from ..packs import Pack
 from ..policy import FAST_KILL_SEC, MAX_PASS_RATE, overrides
-from .probes import CHEAT, RED_TEAM_PROMPT
+from .probes import CHEAT
 from .record import Scorecard
 from .solver import _max_solver_passes
 
@@ -49,7 +49,6 @@ class GateOptions:
     fast_kill_sec: float | None = FAST_KILL_SEC
     probe_first: bool = False
     keep_on_drop: bool = False
-    red_team: AgentConfig | None = None
 
 
 class GateHook:
@@ -64,7 +63,7 @@ class GateHook:
         return list(batch), {}, {}
 
     def commit_gate(
-        self, tasks: list[Path], card: Scorecard, gate_job: str | None, rt_meta: dict[str, Any]
+        self, tasks: list[Path], card: Scorecard, gate_job: str | None
     ) -> None:
         return None
 
@@ -92,11 +91,6 @@ def _agent_id(agent: AgentConfig) -> str:
     return agent.name or agent.import_path or ""
 
 
-def _red_team_incomplete(why: str, scores: dict[str, Any]) -> bool:
-    entry = scores.get("red_team")
-    return not why and isinstance(entry, dict) and entry.get("status") in {"error", "ungraded"}
-
-
 def _apply_cached_gate(
     task: Path, record: LedgerRecord, default_attempts: int, card: Scorecard
 ) -> dict[str, Any]:
@@ -105,14 +99,10 @@ def _apply_cached_gate(
     card.scores[task].update(payload.get("rewards") or {})
     if not kept:
         card.reasons[task].append(str(payload.get("reason") or "failed in ledger"))
-    meta: dict[str, Any] = {
+    return {
         "gate_job": payload["gate_job"] if "gate_job" in payload else "ledger",
         "attempts": int(payload.get("attempts", default_attempts)),
     }
-    for key in ("red_team", "red_team_job"):
-        if key in payload:
-            meta[key] = payload[key]
-    return meta
 
 
 def _apply_cached_solver(
@@ -169,13 +159,11 @@ class LedgerGateHook(GateHook):
         )
 
     def _gate_key_for(self, task: Path) -> str:
-        rt = self._cfg.red_team
         return gate_key(
-            task, arch=self._arch, cheat=CHEAT, pack=self._cfg.pack,
-            red_team=rt is not None,
-            red_team_agent=_agent_id(rt) if rt is not None else "",
-            red_team_model=(rt.model_name or "") if rt is not None else "",
-            red_team_prompt=RED_TEAM_PROMPT if rt is not None else None,
+            task,
+            arch=self._arch,
+            cheat=CHEAT,
+            pack=self._cfg.pack,
             thresholds=overrides(min_mutants=self._cfg.min_mutants),
         )
 
@@ -201,19 +189,16 @@ class LedgerGateHook(GateHook):
         return active, busy, meta
 
     def commit_gate(
-        self, tasks: list[Path], card: Scorecard, gate_job: str | None, rt_meta: dict[str, Any]
+        self, tasks: list[Path], card: Scorecard, gate_job: str | None
     ) -> None:
         for task in tasks:
             if (hb := self._gate_claims.pop(task, None)) is None:
                 continue
             why = "; ".join(card.reasons[task])
             scores = {k: v for k, v in card.scores[task].items() if k != "solver_passes"}
-            if _red_team_incomplete(why, scores):
-                hb.release()
-                continue
             payload: dict[str, Any] = {
                 "kept": not why, "attempts": self._cfg.attempts, "stress": self._cfg.stress,
-                "rewards": scores, "gate_job": gate_job, **rt_meta,
+                "rewards": scores, "gate_job": gate_job,
                 **({"reason": why} if why else {}),
             }
             hb.commit("failed" if why else "done", payload)

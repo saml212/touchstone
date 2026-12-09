@@ -59,11 +59,9 @@ scores 0, `cheat.sh` scores 0, no mutant (when present) scores above 0 and enoug
 the end and score 0, `alternate.sh` (when present) differs from `solve.sh`, exits 0, and
 scores 1, `oracle` passes `--stress` extra runs (default 10), and the sequential solver
 filter stays at or below `--max-pass-rate` (default `0.34`, with early-stop and
-`--fast-kill-sec` default `1500s`; solver crashes fail closed). Pass `--red-team
-AGENT[:MODEL]` to run an opt-in adversarial agent after the model-free probes and drop
-any task it bypasses. Pass `--probe-first` to run the solver before mutants,
-`alternate.sh`, stress, and red-team so easy duds fail fast. `gate` defaults to
-`--n-concurrent 1`. Full rules: [docs/gate.md](docs/gate.md).
+`--fast-kill-sec` default `1500s`; solver crashes fail closed). Pass `--probe-first` to run
+the solver before mutants, `alternate.sh`, and stress so easy duds fail fast. `gate`
+defaults to `--n-concurrent 1`. Full rules: [docs/gate.md](docs/gate.md).
 
 **The gate deletes failed task directories unless `--keep-on-drop` or `--failed-dir DIR` is
 given (pass at most one).** `--keep-on-drop` leaves dropped directories in place for
