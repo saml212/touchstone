@@ -383,7 +383,7 @@ class TestAgyHostContamination:
         task_dir = tmp_path / "smoke-task"
         for rel, text in {
             "instruction.md": "Write 42 to /tmp/ans.txt.",
-            "task.toml": 'schema_version = "1.4"\n',
+            "task.toml": 'schema_version = "1.4"\n[verifier]\nenvironment_mode = "separate"\n',
             "environment/Dockerfile": "FROM python:3.13\n",
             "tests/test.sh": "echo 1 > /logs/verifier/reward.txt\n",
             "solution/solve.sh": "echo 42 > /tmp/ans.txt\n",

@@ -17,6 +17,12 @@ reason.
 ## Checks
 
 1. **Pre-checks (local, before any container starts).**
+   - Harbor's built-in static lint rules run against the task directory (all default rules
+     except `unpinned-python-dependency`, catching invalid/unknown config fields, missing
+     required files, shared verifiers, overlapping or log-colliding artifacts, privileged
+     or unsafe Compose mounts/capabilities, verify-time installs/downloads, and
+     agent-image test leaks). Any finding drops the task with `lint [rule] ...` before
+     controls start.
    - With `--pack DIR`, every `DIR/tools/<name>.sha256` pins a grading library; if the
      task vendored that library under `tests/`, its hash must match.
    - With `--pack DIR`, any enabled Harbor `@rule` lint rules under `DIR/lint/` run

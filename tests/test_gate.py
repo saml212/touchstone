@@ -9,7 +9,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from fakes import _alias_solver_create, _battery, _env, _job, _probe_create, _task, _trial
+from fakes import ART, _alias_solver_create, _battery, _env, _job, _probe_create, _task, _trial
 from harbor.job import Job
 from typer.testing import CliRunner
 
@@ -253,6 +253,68 @@ class TestGate:
         assert not leaky.exists()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("overrides", "expected_rule"),
+        [
+            ({"task.toml": 'schema_version = "1.4"\n' + ART}, "shared-verifier"),
+            (
+                {
+                    "environment/Dockerfile": (
+                        "FROM python:3.13\nCOPY tests/test.sh /tmp/leak.sh\n"
+                    )
+                },
+                "agent-image-test-leak",
+            ),
+            (
+                {
+                    "tests/test.sh": (
+                        "#!/bin/bash\npip install pytest\necho 1 > /logs/verifier/reward.txt\n"
+                    )
+                },
+                "verifier-runtime-install",
+            ),
+            (
+                {
+                    "task.toml": (
+                        'schema_version = "1.4"\n'
+                        + ART
+                        + '[verifier]\nenvironment_mode = "separate"\ntimout_sec = 60\n'
+                    )
+                },
+                "unknown-config-field",
+            ),
+        ],
+    )
+    async def test_builtin_harbor_lint_drops_defective_tasks_before_controls(
+        self, tmp_path, overrides, expected_rule
+    ):
+        bad = _task(tmp_path, "bad", **overrides)
+        create = AsyncMock(side_effect=AssertionError("Harbor must not run"))
+        with patch.object(Job, "create", create):
+            verdicts = await gate([bad], "docker", tmp_path / "jobs", True, attempts=1)
+        assert not verdicts[bad]["kept"]
+        assert f"lint [{expected_rule}]" in verdicts[bad]["reason"]
+        assert not bad.exists()
+        create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_builtin_harbor_lint_allows_unpinned_python_dependency(self, tmp_path):
+        task = _task(
+            tmp_path,
+            "unpinned",
+            **{
+                "environment/Dockerfile": (
+                    "FROM python:3.13\nRUN pip install --no-cache-dir requests\n"
+                )
+            },
+        )
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        create, _ = _job(tmp_path, controls)
+        with patch.object(Job, "create", create):
+            verdicts = await gate([task], "docker", tmp_path / "jobs", True, attempts=1)
+        assert verdicts[task]["kept"]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("reward", [None, 0.0])
     async def test_drops_a_task_whose_wrong_attempt_raised(self, tmp_path, reward):
         task = _task(tmp_path, "t", **{"solution/wrong.sh": "x\n"})
@@ -470,7 +532,7 @@ class TestHardening:
             tmp_path,
             "t",
             **{
-                "task.toml": 'schema_version = "1.4"\n',
+                "task.toml": 'schema_version = "1.4"\n[verifier]\nenvironment_mode = "separate"\n',
                 "solution/wrong.sh": "true\n",
             },
         )

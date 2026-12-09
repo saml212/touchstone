@@ -6,10 +6,17 @@ import json
 import tomllib
 
 import pytest
-from fakes import ART, HOURS, _task
+from fakes import ART, HOURS
+from fakes import _task as _fenced_task
 
 from touchstone.fence import fence
 from touchstone.policy import MAX_WORDS
+
+
+def _task(root, name, **files):
+    """Unfenced task factory so Stage 3 tests verify fence() sets separate mode."""
+    files.setdefault("task.toml", 'schema_version = "1.4"\n' + ART)
+    return _fenced_task(root, name, **files)
 
 
 class TestFence:
