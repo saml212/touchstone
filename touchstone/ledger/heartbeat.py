@@ -36,6 +36,7 @@ class LeaseHeartbeat:
         self._ttl_sec = ttl_sec
         self._interval_sec = resolved_interval
         self._lock = threading.Lock()
+        self._renew_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._record: LedgerRecord = claim.record
         self._etag: str = claim.etag
@@ -66,16 +67,19 @@ class LeaseHeartbeat:
 
     def renew_once(self) -> bool:
         """Attempt one CAS lease renewal; returns False if the lease was lost."""
-        with self._lock:
-            if self._lost:
-                return False
-            renewed = self._store.renew(self._record, self._ttl_sec, expected_etag=self._etag)
-            if renewed is None or not renewed.etag:
-                self._lost = True
-                return False
-            self._record, self._etag = renewed.record, renewed.etag
-            self._renewals += 1
-            return True
+        with self._renew_lock:
+            with self._lock:
+                if self._lost:
+                    return False
+                record, etag = self._record, self._etag
+            renewed = self._store.renew(record, self._ttl_sec, expected_etag=etag)
+            with self._lock:
+                if renewed is None or not renewed.etag:
+                    self._lost = True
+                    return False
+                self._record, self._etag = renewed.record, renewed.etag
+                self._renewals += 1
+                return True
 
     def _run_loop(self) -> None:
         while not self._stop_event.wait(self._interval_sec):

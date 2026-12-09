@@ -346,3 +346,43 @@ def test_solver_satisfies_checks_pass_count_when_downgrading_k() -> None:
     # When passes <= floor(3*0.4)=1, k=5 strictly satisfies k=3.
     s_hard = replace(s_rec, payload={**s_rec.payload, "passes": 1})
     assert solver_satisfies(s_hard, solver_k=3) is True
+
+
+def test_heartbeat_lost_does_not_block_while_renew_in_flight(tmp_path: Path) -> None:
+    store = SqliteLedgerStore(tmp_path / "hb-nonblock.db")
+    renew_entered = threading.Event()
+    allow_renew = threading.Event()
+
+    class _BlockingRenewStore:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(store, name)
+
+        def renew(self, *args: Any, **kwargs: Any) -> Any:
+            renew_entered.set()
+            allow_renew.wait(timeout=5.0)
+            return store.renew(*args, **kwargs)
+
+    try:
+        key = "sha256:" + "a" * 64
+        claim = store.try_claim("author", key, owner="w-hb", ttl_sec=5)
+        assert claim.outcome == "claimed" and claim.etag is not None
+        wrapped: Any = _BlockingRenewStore()
+        with LeaseHeartbeat(wrapped, claim, ttl_sec=5, interval_sec=0.01) as hb:
+            assert renew_entered.wait(timeout=2.0)
+            t0 = time.monotonic()
+            assert hb.lost is False
+            assert hb.etag == claim.etag
+            assert time.monotonic() - t0 < 1.0
+            assert not allow_renew.is_set()
+            allow_renew.set()
+            deadline = time.monotonic() + 2.0
+            while hb.renewals < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert hb.renewals >= 1
+            assert hb.lost is False
+            assert hb.etag != claim.etag
+        done = replace(hb.record, status="done", lease_until=None, payload={"ok": True})
+        assert store.put(done, expected_etag=hb.etag) is True
+    finally:
+        allow_renew.set()
+        store.close()
