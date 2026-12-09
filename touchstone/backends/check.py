@@ -17,6 +17,7 @@ from harbor.models.job.config import JobConfig
 from harbor.models.trial.config import AgentConfig, TaskConfig
 
 from touchstone.backends import Backend, RemoteSSHBackend, load_backend
+from touchstone.settings import load_settings
 
 _CHECK_DOCKERFILE = """\
 FROM python:3.12-slim
@@ -137,16 +138,29 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         default=None,
         help="Optional remote DOCKER_HOST when using --host.",
     )
+    parser.add_argument(
+        "-i",
+        "--identity",
+        default=None,
+        help="Optional SSH private key path (-i) when using --host.",
+    )
     return parser.parse_args(argv)
 
 
 def _select_backend(args: argparse.Namespace) -> Backend:
-    if args.host:
-        opts: dict[str, object] = {"host": args.host}
-        if args.docker_host:
-            opts["docker_host"] = args.docker_host
-        return RemoteSSHBackend(opts)
-    return load_backend(args.backend)
+    if not args.host:
+        return load_backend(args.backend)
+    if args.backend and args.backend != "ssh":
+        raise ValueError("--host can only be used with --backend ssh")
+    opts = load_settings(backend="ssh").options_for("ssh")
+    opts.pop("hosts", None)
+    opts["host"] = args.host
+    if args.docker_host:
+        opts["docker_host"] = args.docker_host
+    if args.identity:
+        existing = list(opts.get("ssh_options") or ())
+        opts["ssh_options"] = [*existing, "-i", args.identity]
+    return RemoteSSHBackend(opts)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

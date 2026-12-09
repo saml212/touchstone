@@ -2,9 +2,22 @@
 
 Touchstone runs Harbor jobs through one backend selected by configuration.
 `touchstone.toml` (in the current directory or at `TOUCHSTONE_CONFIG`) holds only
-`[backend]` and `[ledger]`. Keep rules and thresholds are never configured here.
+`[backend]`, `[ledger]`, and `[gate]` (`solver_agent` and `solver_model` only).
+Keep rules and numeric thresholds are never configured here (they live in
+`touchstone/policy.py` and CLI flags).
 
-Precedence: CLI flag > `TOUCHSTONE_BACKEND` / `TOUCHSTONE_LEDGER` > `touchstone.toml` > defaults (`local` and `sqlite:///.touchstone/ledger.db`).
+Precedence: CLI flags (`--backend`, `--ledger` / `--no-ledger`, `--solver-agent` /
+`--solver-model`) > environment (`TOUCHSTONE_BACKEND`, `TOUCHSTONE_LEDGER`,
+`TOUCHSTONE_SOLVER_AGENT`, `TOUCHSTONE_SOLVER_MODEL`) > `touchstone.toml` > defaults
+(`local`, `sqlite:///.touchstone/ledger.db`, and `policy.SOLVER`).
+
+## CLI flags
+
+- **`--backend NAME`** on `survey`, `generate`, and `gate`: selects `local`, `ssh`, or any Harbor environment type (`ec2`, `modal`, `podman`, ...), overriding `TOUCHSTONE_BACKEND` and `touchstone.toml`.
+- **`--env-type TYPE`** on `survey`, `generate`, and `gate`: Harbor environment type alias for `--backend` (`docker` maps to `local`; any other type selects that Harbor backend). Pass either `--backend` or `--env-type`, not both.
+- **Preflight:** `backend.preflight()` runs once at the start of `survey`, `generate`, and `gate` (never in `inspect`), exiting with code 1 and a concise error if the backend is unusable.
+- **`--ledger URL` / `--no-ledger`** on `generate` and `gate`: overrides `TOUCHSTONE_LEDGER` and `[ledger].url`. The default is `sqlite:///.touchstone/ledger.db` in the current directory so reruns skip finished work and print `(ledger hit)` without calling Harbor. Records are committed per task as each finishes; infrastructure outages leave task directories untouched and release active leases instead of writing terminal records.
+- **`[gate]` solver defaults:** set `solver_agent` and/or `solver_model` in `[gate]` (or `TOUCHSTONE_SOLVER_AGENT` / `TOUCHSTONE_SOLVER_MODEL`). Any numeric threshold in `[gate]` is rejected, and overriding `--solver-agent` on the CLI never inherits a `solver_model` configured for a different agent.
 
 ## Backends
 
@@ -43,6 +56,11 @@ delete = true
 
 [ledger]
 url = "sqlite:///.touchstone/ledger.db"
+
+[gate]
+# Optional default solver calibration instrument (numeric thresholds are rejected here).
+solver_agent = "terminus-2"
+solver_model = "deepseek/deepseek-v4-pro"
 ```
 
 ### Remote Docker host over SSH / Tailscale (single host)
@@ -64,6 +82,11 @@ delete = true
 
 [ledger]
 url = "sqlite:///.touchstone/ledger.db"
+
+[gate]
+# Optional default solver calibration instrument (numeric thresholds are rejected here).
+solver_agent = "terminus-2"
+solver_model = "deepseek/deepseek-v4-pro"
 ```
 
 ### AWS EC2 host pool over `ssh` (recommended for AWS at scale, `linux/amd64`)
@@ -151,14 +174,27 @@ The EC2 security group must allow inbound TCP port 22 from the controller machin
 
 ## Checking a remote host end to end
 
-With `touchstone.toml` configured for the target backend, run one command to execute `preflight()`, detect the target architecture, run a tiny `oracle` trial, and verify reward `1`:
+Once an SSH key is in place for your remote Docker host (prerequisites on the remote host: OpenSSH server, `rsync`, `uv`/`uvx`, and a running Docker or Colima daemon), run this single command — no `touchstone.toml` required — to run `preflight()`, detect the target architecture, execute a tiny `oracle` trial, and verify reward `1`:
+
+```bash
+uv run python -m touchstone.backends.check --backend ssh --host <user@host>
+```
+
+Useful flags when testing without `touchstone.toml`:
+
+- Add `-i ~/.ssh/<key>` if the private key is not already loaded in `ssh-agent` or `~/.ssh/config`.
+- Add `--docker-host unix:///path/to/docker.sock` if Docker runs on a non-default socket (such as a named Colima profile).
+
+If `[backend.ssh]` is already configured in `touchstone.toml` (`host` or `hosts`, plus any `ssh_options`, `docker_host`, or `remote_root`), omit `--host`:
 
 ```bash
 uv run python -m touchstone.backends.check --backend ssh
 ```
 
-Replace `ssh` with `ec2` (or `local`), or omit `--backend` to check the active backend in `touchstone.toml`. A working host prints:
+Replace `ssh` with `ec2` (or `local`), or omit `--backend` to check the active backend in `touchstone.toml`. A working SSH host prints:
 
 ```text
-OK: backend=ssh:user@docker-host.example arch=linux/amd64 oracle_reward=1
+OK: backend=ssh:<user@host> arch=linux/amd64 oracle_reward=1
 ```
+
+(`arch=linux/arm64` on Apple Silicon or AWS Graviton hosts.) On failure, the command prints `FAIL: <reason>` to stderr and exits with status 1.

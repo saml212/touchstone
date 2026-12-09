@@ -1349,6 +1349,28 @@ class TestBackendCheck:
         assert rc == 0
         assert "OK: backend=local arch=linux/arm64 oracle_reward=1" in capsys.readouterr().out
 
+    def test_check_select_backend_merges_host_identity_and_toml(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from touchstone.backends.check import _parse_args, _select_backend
+
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "touchstone.toml").write_text(
+            '[backend.ssh]\nhosts = ["a@h1", "a@h2"]\nremote_root = "~/custom"\n'
+        )
+        args = _parse_args(
+            ["--backend", "ssh", "--host", "ubuntu@ec2-test", "-i", "~/.ssh/test.pem"]
+        )
+        selected = _select_backend(args)
+        assert isinstance(selected, RemoteSSHBackend)
+        assert selected.hosts == ("ubuntu@ec2-test",)
+        assert selected.remote_root == "~/custom"
+        assert selected.ssh_options == ("-i", "~/.ssh/test.pem")
+
+        bad = _parse_args(["--backend", "local", "--host", "ubuntu@ec2-test"])
+        with pytest.raises(ValueError, match="--backend ssh"):
+            _select_backend(bad)
+
 
 def test_normalize_arch_variants() -> None:
     assert normalize_arch("linux/x86_64") == "linux/amd64"
