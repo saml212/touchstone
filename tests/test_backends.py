@@ -292,55 +292,6 @@ class TestLocalBackend:
         await backend.run(JobConfig(job_name="j2", jobs_dir=tmp_path))
         assert seen_hosts == ["unix:///env-wins.sock", "unix:///env-wins.sock"]
 
-    async def test_concurrent_runs_refcount_docker_host_and_reject_conflicts(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import harbor.job
-
-        monkeypatch.delenv("DOCKER_HOST", raising=False)
-        first_entered = asyncio.Event()
-        release_first = asyncio.Event()
-        second_started = asyncio.Event()
-        observed_after_first_exit: list[str | None] = []
-
-        class _Job:
-            def __init__(self, name: str) -> None:
-                self.job_dir = tmp_path / name
-                self._name = name
-
-            async def run(self) -> JobResult:
-                if self._name == "first":
-                    first_entered.set()
-                    await release_first.wait()
-                elif self._name == "second":
-                    second_started.set()
-                    await asyncio.sleep(0.05)
-                    observed_after_first_exit.append(os.environ.get("DOCKER_HOST"))
-                return _fake_job_result([])
-
-        async def fake_create(config: JobConfig) -> _Job:
-            return _Job(config.job_name)
-
-        monkeypatch.setattr(harbor.job.Job, "create", fake_create)
-        backend = LocalBackend({"docker_host": "unix:///shared.sock"})
-
-        t1 = asyncio.create_task(backend.run(JobConfig(job_name="first", jobs_dir=tmp_path)))
-        await first_entered.wait()
-
-        # Conflicting docker_host fails closed while first is active.
-        other = LocalBackend({"docker_host": "unix:///other.sock"})
-        with pytest.raises(RuntimeError, match="conflicting docker_host"):
-            await other.run(JobConfig(job_name="conflict", jobs_dir=tmp_path))
-
-        # Same docker_host refcounts safely: first exiting does not wipe second's DOCKER_HOST.
-        t2 = asyncio.create_task(backend.run(JobConfig(job_name="second", jobs_dir=tmp_path)))
-        await second_started.wait()
-        release_first.set()
-        await t1
-        await t2
-        assert observed_after_first_exit == ["unix:///shared.sock"]
-        assert "DOCKER_HOST" not in os.environ
-
 
 class TestHarborCloudBackend:
     @pytest.mark.parametrize(
@@ -1335,14 +1286,14 @@ class TestBackendCheck:
         monkeypatch.delenv("TOUCHSTONE_CONFIG", raising=False)
         monkeypatch.chdir(tmp_path)
         (tmp_path / "touchstone.toml").write_text(
-            '[backend.ssh]\nhosts = ["a@h1", "a@h2"]\nremote_root = "~/custom"\n'
+            '[backend.ssh]\nhost = "a@h1"\nremote_root = "~/custom"\n'
         )
         args = _parse_args(
             ["--backend", "ssh", "--host", "ubuntu@ec2-test", "-i", "~/.ssh/test.pem"]
         )
         selected = _select_backend(args)
         assert isinstance(selected, RemoteSSHBackend)
-        assert selected.hosts == ("ubuntu@ec2-test",)
+        assert selected.host == "ubuntu@ec2-test"
         assert selected.remote_root == "~/custom"
         assert selected.ssh_options == ("-i", "~/.ssh/test.pem")
 

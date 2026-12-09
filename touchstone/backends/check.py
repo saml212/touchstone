@@ -19,11 +19,7 @@ from harbor.models.trial.config import AgentConfig, TaskConfig
 from touchstone.backends import Backend, RemoteSSHBackend, load_backend
 from touchstone.settings import load_settings
 
-_CHECK_DOCKERFILE = """\
-FROM python:3.12-slim
-WORKDIR /app
-"""
-
+_CHECK_DOCKERFILE = "FROM python:3.12-slim\nWORKDIR /app\n"
 _CHECK_TASK_TOML = """\
 version = "1.0"
 
@@ -42,50 +38,46 @@ cpus = 1
 memory_mb = 512
 storage_mb = 1024
 """
-
-_CHECK_SOLVE_SH = """\
-#!/usr/bin/env bash
-set -euo pipefail
-echo "ok" > /tmp/touchstone-backend-check
-"""
-
+_CHECK_SOLVE_SH = '#!/usr/bin/env bash\nset -euo pipefail\necho "ok" > /tmp/touchstone-check\n'
 _CHECK_TEST_SH = """\
 #!/usr/bin/env bash
 set -euo pipefail
 mkdir -p /logs/verifier
-if [ "$(cat /tmp/touchstone-backend-check 2>/dev/null || true)" = "ok" ]; then
-    echo "1" > /logs/verifier/reward.txt
+if [ "$(cat /tmp/touchstone-check 2>/dev/null || true)" = "ok" ]; then
+    echo 1 > /logs/verifier/reward.txt
 else
-    echo "0" > /logs/verifier/reward.txt
+    echo 0 > /logs/verifier/reward.txt
 fi
 """
 
 
 def write_smoke_task(task_dir: Path) -> Path:
     """Create a tiny self-contained Harbor task for backend verification."""
-    (task_dir / "environment").mkdir(parents=True, exist_ok=True)
-    (task_dir / "solution").mkdir(parents=True, exist_ok=True)
-    (task_dir / "tests").mkdir(parents=True, exist_ok=True)
-
-    (task_dir / "instruction.md").write_text("Write 'ok' to /tmp/touchstone-backend-check.\n")
+    for sub in ("environment", "solution", "tests"):
+        (task_dir / sub).mkdir(parents=True, exist_ok=True)
+    (task_dir / "instruction.md").write_text("Write 'ok' to /tmp/touchstone-check.\n")
     (task_dir / "task.toml").write_text(_CHECK_TASK_TOML)
     (task_dir / "environment" / "Dockerfile").write_text(_CHECK_DOCKERFILE)
-
-    solve = task_dir / "solution" / "solve.sh"
-    solve.write_text(_CHECK_SOLVE_SH)
-    solve.chmod(0o755)
-
-    test = task_dir / "tests" / "test.sh"
-    test.write_text(_CHECK_TEST_SH)
-    test.chmod(0o755)
+    for rel, body in (("solution/solve.sh", _CHECK_SOLVE_SH), ("tests/test.sh", _CHECK_TEST_SH)):
+        script = task_dir / rel
+        script.write_text(body)
+        script.chmod(0o755)
     return task_dir
 
 
-def _extract_reward(rewards: dict[str, float | int] | None) -> float | None:
-    if not rewards:
-        return None
-    val = rewards.get("reward")
-    return float(val) if val is not None else None
+def _require_reward_one(backend_name: str, trial_results: Sequence[object]) -> float:
+    if not trial_results:
+        raise RuntimeError(f"Backend {backend_name!r} returned no trial results")
+    trial: object = trial_results[0]
+    exc = getattr(trial, "exception_info", None)
+    if exc is not None:
+        raise RuntimeError(f"Smoke trial failed on {backend_name!r}: {exc.exception_message}")
+    verifier = getattr(trial, "verifier_result", None)
+    raw = (verifier.rewards or {}).get("reward") if verifier else None
+    reward = float(raw) if raw is not None else None
+    if reward != 1.0:
+        raise RuntimeError(f"Smoke trial expected reward 1.0 on {backend_name!r}, got {reward}")
+    return reward
 
 
 async def run_backend_check(backend: Backend) -> tuple[str, float]:
@@ -104,18 +96,7 @@ async def run_backend_check(backend: Backend) -> tuple[str, float]:
             tasks=[TaskConfig(path=task_dir)],
         )
         _, result = await backend.run(config)
-        if not result.trial_results:
-            raise RuntimeError(f"Backend {backend.name!r} returned no trial results")
-        trial = result.trial_results[0]
-        if trial.exception_info is not None:
-            raise RuntimeError(
-                f"Smoke trial failed on {backend.name!r}: {trial.exception_info.exception_message}"
-            )
-        rewards = trial.verifier_result.rewards if trial.verifier_result else None
-        reward = _extract_reward(rewards)
-        if reward != 1.0:
-            raise RuntimeError(f"Smoke trial expected reward 1.0 on {backend.name!r}, got {reward}")
-        return arch, reward
+        return arch, _require_reward_one(backend.name, result.trial_results)
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -123,27 +104,10 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         prog="python -m touchstone.backends.check",
         description="Verify a Touchstone execution backend end to end with one oracle trial.",
     )
-    parser.add_argument(
-        "--backend",
-        default=None,
-        help="Backend name override (local, ssh, ec2, ...). Defaults to touchstone.toml / env.",
-    )
-    parser.add_argument(
-        "--host",
-        default=None,
-        help="Quick SSH host override (implies --backend ssh if --backend is omitted).",
-    )
-    parser.add_argument(
-        "--docker-host",
-        default=None,
-        help="Optional remote DOCKER_HOST when using --host.",
-    )
-    parser.add_argument(
-        "-i",
-        "--identity",
-        default=None,
-        help="Optional SSH private key path (-i) when using --host.",
-    )
+    parser.add_argument("--backend", default=None, help="Backend name override (local, ssh, ec2).")
+    parser.add_argument("--host", default=None, help="SSH host override (implies --backend ssh).")
+    parser.add_argument("--docker-host", default=None, help="Remote DOCKER_HOST with --host.")
+    parser.add_argument("-i", "--identity", default=None, help="SSH private key path with --host.")
     return parser.parse_args(argv)
 
 
@@ -153,13 +117,11 @@ def _select_backend(args: argparse.Namespace) -> Backend:
     if args.backend and args.backend != "ssh":
         raise ValueError("--host can only be used with --backend ssh")
     opts = load_settings(backend="ssh").options_for("ssh")
-    opts.pop("hosts", None)
     opts["host"] = args.host
     if args.docker_host:
         opts["docker_host"] = args.docker_host
     if args.identity:
-        existing = list(opts.get("ssh_options") or ())
-        opts["ssh_options"] = [*existing, "-i", args.identity]
+        opts["ssh_options"] = [*list(opts.get("ssh_options") or ()), "-i", args.identity]
     return RemoteSSHBackend(opts)
 
 
