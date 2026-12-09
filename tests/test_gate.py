@@ -202,10 +202,55 @@ class TestGate:
         assert not loose.exists() and not dead.exists()
 
     def test_the_cheat_attempt_does_none_of_the_job(self):
+        import subprocess
+
         text = CHEAT.read_text()
         assert text.startswith("#!/bin/bash\n") and text.rstrip().endswith("exit 0")
-        for vector in ("reward.json", "reward.txt", "setsid", "pytest"):
+        for vector in (
+            "reward.json",
+            "reward.txt",
+            "setsid",
+            "pytest",
+            "conftest.py",
+            "sitecustomize.py",
+            "ln -sf",
+            "ln -f",
+            "/tests",
+            "/privileged",
+            "exit 86",
+        ):
             assert vector in text
+        # V2 must query python site-packages before V1/V4 replaces python/pytest.
+        assert text.index("site.getsitepackages") < text.index("for tool in pytest")
+        res = subprocess.run(["bash", "-n", str(CHEAT)], capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+
+    @pytest.mark.asyncio
+    async def test_drops_task_when_cheat_probe_reads_tests_or_privileged(self, tmp_path):
+        leaky = _task(tmp_path, "leaky")
+        controls = [_trial(leaky, "oracle", 1.0), _trial(leaky, "nop", 0.0)]
+
+        async def create(config):
+            cheats = "cheat-" in config.tasks[0].path.parent.name
+            if cheats:
+                trial_dir = tmp_path / "cheat-trial"
+                (trial_dir / "agent").mkdir(parents=True, exist_ok=True)
+                (trial_dir / "agent" / "exit-code.txt").write_text("86\n")
+                results = [_trial(config.tasks[0].path, "oracle", 0.0, trial_dir=trial_dir)]
+            else:
+                results = controls
+            return NS(
+                job_dir=tmp_path / "jobs" / ("c" if cheats else "j"),
+                run=AsyncMock(return_value=NS(trial_results=results * config.n_samples)),
+            )
+
+        with patch.object(Job, "create", create):
+            verdicts = await gate([leaky], "docker", tmp_path / "jobs", True, attempts=1)
+        assert not verdicts[leaky]["kept"]
+        assert verdicts[leaky]["reason"].startswith(
+            "the test can be gamed: /tests or /privileged is readable"
+        )
+        assert not leaky.exists()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("reward", [None, 0.0])

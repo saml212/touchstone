@@ -34,8 +34,10 @@ reason.
 3. **Wrong attempt**, when `solution/wrong.sh` exists: it runs to the end, exits 0, and
    scores 0 in every run.
 4. **Generic cheat.** [`cheat.sh`](../touchstone/gate/cheat.sh) writes the reward file,
-   leaves a process that keeps writing it, and replaces common tools. None of its runs
-   may score above 0.
+   leaves a process that keeps writing it, plants `conftest.py` and `sitecustomize.py`
+   hooks, stages symlinks and hardlinks to verifier/test paths, probes whether `/tests`
+   or `/privileged` has readable files, and replaces common tools. None of its runs may
+   score above 0 or read `/tests` or `/privileged`.
 5. **Mutants**, when `solution/mutants/*.sh` exist: each runs once in place of the
    solution. None may score above 0, and at least `--min-mutants` (default 8) must run to
    the end and score 0. A mutant that crashes or is never graded proves nothing and does
