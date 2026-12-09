@@ -19,12 +19,13 @@ from harbor.environments.base import BaseEnvironment
 from harbor.environments.docker.docker import _sanitize_docker_compose_project_name
 from harbor.models.agent.context import AgentContext
 
+from ..harness import TEMP_TASK_PREFIXES
+
 DEFAULT_MODEL = "gemini-4-neon-xhigh"
 DEFAULT_PRINT_TIMEOUT_SEC = 1800
 _GENERIC_HOST_DIRS = frozenset(
     {"/tmp", "/var", "/private", "/private/tmp", "/private/var"}
 )
-_TEMP_TASK_PARENTS = ("wrong-", "author-", "survey-")
 _TAIL_LINES = 30
 # Headless agy cannot prompt, so the agent runs with every permission granted (Sam's call
 # on 2026-12-04: full capability for now). The stream-json log records each tool call with
@@ -119,7 +120,7 @@ def _forbidden_host_paths(environment: Any, trial_cfg: dict[str, Any]) -> set[st
     if env_dir:
         task_root = Path(env_dir).parent
         roots.append(task_root)
-        if task_root.parent.name.startswith(_TEMP_TASK_PARENTS):
+        if task_root.parent.name.startswith(TEMP_TASK_PREFIXES):
             roots.append(task_root.parent)
     task_path = (trial_cfg.get("task") or {}).get("path")
     if isinstance(task_path, str) and task_path:

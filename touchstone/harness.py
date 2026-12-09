@@ -25,6 +25,9 @@ from harbor.models.trial.config import (
 from harbor.models.trial.result import TrialResult
 
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv"}
+# Prefixes of the temporary directories that hold copies of tasks: the survey and author
+# templates, and the gate's probe twins. agy_host forbids an agent from naming them.
+TEMP_TASK_PREFIXES = ("survey-", "author-", "wrong-", "cheat-", "alternate-", "mutant-")
 # Numeric grading helper the teacher copies into tests/ for a task with a numeric outcome.
 SCIGRADE = Path(__file__).parent / "helpers" / "scigrade.py"
 
