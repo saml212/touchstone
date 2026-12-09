@@ -31,7 +31,7 @@ from .probes import (
 )
 from .record import Scorecard, _apply_gate_verdicts
 from .solver import _filter_by_solver
-from .triage import run_triage
+from .triage import enforce_triage, run_triage
 
 # A run that does nothing must fail. A task whose right answer is to refuse or report
 # has to require a recorded note or state change, or it cannot be graded.
@@ -228,19 +228,27 @@ async def _run_triage_stage(
     card: Scorecard,
     meta: dict[str, Any],
 ) -> None:
-    if cfg.solver is None or cfg.triage is None:
+    if cfg.solver is None:
         return
     survivors = [t for t in card.passing(batch) if t not in busy]
     if not survivors:
         return
-    await run_triage(
+    if cfg.triage is not None:
+        await run_triage(
+            survivors,
+            cfg.triage,
+            harness,
+            card,
+            meta,
+            solver_k=cfg.solver_k,
+            max_pass_rate=cfg.max_pass_rate,
+        )
+    enforce_triage(
         survivors,
-        cfg.triage,
-        harness,
         card,
-        meta,
         solver_k=cfg.solver_k,
         max_pass_rate=cfg.max_pass_rate,
+        require_zero_audit=cfg.require_zero_audit,
     )
 
 
@@ -342,6 +350,7 @@ async def gate(
     probe_first: bool = False,
     keep_on_drop: bool = False,
     triage: AgentConfig | None = None,
+    require_zero_audit: bool = True,
     backend: Backend | None = None,
     ledger: LedgerStore | None = None,
     owner: str | None = None,
@@ -388,6 +397,7 @@ async def gate(
         probe_first=probe_first,
         keep_on_drop=keep_on_drop,
         triage=triage,
+        require_zero_audit=require_zero_audit,
         record=dict(record or {}),
     )
     hook: GateHook = (

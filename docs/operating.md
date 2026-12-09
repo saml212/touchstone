@@ -68,6 +68,9 @@ trial logs before changing anything.
 | `flaky: the reference solution scored 1 in K of N stress runs` | The verdict depends on luck. | Timing or ordering in the test or environment. Re-author, or fix the environment. |
 | `too easy: <solver> passed` | The solver beat the pass bar. | Expected for some tasks. Use harder jobs, not a weaker bar. |
 | `solver raised` or `solver graded only` | The solver did not run cleanly. | An infrastructure or credentials problem, not a verdict. Fix it and gate again. |
+| `0 of K solver passes requires certified triage` | Zero-pass tasks fail closed without trajectory triage. | Pass `--triage-agent` (and `--triage-model`) to audit the 0/k failures. |
+| `uncertified 0 of K` or `triage found ... BAD_FAILURE` | Triage found fake-hard failures (spec/grader defect, refusal, harness error, or crux not reached). | Read `triage.json`, fix the task/spec or drop it, then re-gate. |
+| `triage found ... BAD_SUCCESS` | Triage found a reward hack, verifier hole, or leaked fix. | Close the verifier hole, add it as a mutant, and re-gate. |
 | `lint [rule] file:line` | A Harbor built-in or pack lint rule found something. | Fix what the rule names, or the pack rule. |
 
 Errors that mention the backend, Docker, or credentials are not drops. The task directory

@@ -109,6 +109,16 @@ TriageModel = Annotated[
     str | None,
     Option("--triage-model", help="Model for post-solver trajectory triage."),
 ]
+RequireZeroAuditOption = Annotated[
+    bool,
+    Option(
+        "--require-zero-audit/--no-require-zero-audit",
+        help=(
+            "Fail closed on 0/k solver passes unless trajectory triage certifies them "
+            "(default: True)."
+        ),
+    ),
+]
 SolverK = Annotated[
     int,
     Option(

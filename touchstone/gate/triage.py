@@ -124,6 +124,7 @@ def _zero_certification(
     controls_clean: bool,
     k_expected: int,
     solver_passes: int,
+    had_ungraded: bool = False,
 ) -> dict[str, Any]:
     applies = solver_passes == 0
     raw_cert = raw.get("zero_of_k_certification")
@@ -135,7 +136,10 @@ def _zero_certification(
         and cert_map.get("controls_and_probes_clean") is not False
     )
     zero_harness = (
-        counts["HARNESS_ERROR"] == 0 and len(trials) >= k_expected and k_clean >= k_expected
+        not had_ungraded
+        and counts["HARNESS_ERROR"] == 0
+        and len(trials) >= k_expected
+        and k_clean >= k_expected
     )
     zero_bad = counts["BAD_FAILURE"] == 0
     crux_ok = _crux_majority(trials, k_clean)
@@ -231,6 +235,7 @@ def validate_triage_report(
     solver_passes: int,
     triage_agent: AgentConfig,
     triage_job: Path,
+    had_ungraded: bool = False,
 ) -> dict[str, Any]:
     """Validate and normalize a reviewer agent's triage JSON into canonical triage.json."""
     if not isinstance(raw, Mapping):
@@ -248,6 +253,7 @@ def validate_triage_report(
         controls_clean=controls_clean,
         k_expected=k_expected,
         solver_passes=solver_passes,
+        had_ungraded=had_ungraded,
     )
     fairness = _fairness_verdict(raw, counts, cert, controls_clean)
     verdict = _task_verdict(
@@ -437,6 +443,7 @@ async def triage_task(
         ]
         job_dir, result = await harness.run([triage_dir], [triage_agent], 1, mounts=mounts)
     raw = _read_triage_artifact(job_dir, result)
+    had_ungraded = any(r.get("reward") is None for r in refs)
     report = validate_triage_report(
         raw,
         task_name=task_name,
@@ -447,6 +454,7 @@ async def triage_task(
         solver_passes=int(card.scores[task].get("solver_passes", 0)),
         triage_agent=triage_agent,
         triage_job=job_dir,
+        had_ungraded=had_ungraded,
     )
     (task / "triage.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     extras["triage_job"] = str(job_dir)
@@ -479,3 +487,102 @@ async def run_triage(
             )
         except ValueError as exc:
             card.reasons[task].append(str(exc))
+
+
+def _first_label_reason(report: Mapping[str, Any], label: str) -> str:
+    for trial in report.get("trials") or ():
+        if trial.get("label") == label and trial.get("rationale"):
+            return str(trial["rationale"])
+    return label
+
+
+def _zero_failure_details(report: Mapping[str, Any]) -> list[str]:
+    cert = report["zero_of_k_certification"]
+    counts = report["pass_counts"]
+    checks = (
+        (not cert["controls_and_probes_clean"], "controls not clean"),
+        (not cert["zero_harness_errors"], f"{counts['HARNESS_ERROR']} HARNESS_ERROR / incomplete"),
+        (not cert["zero_bad_failures"], f"{counts['BAD_FAILURE']} BAD_FAILURE"),
+        (not cert["crux_reached_majority"], "majority did not reach difficulty_crux"),
+        (not cert["no_laundered_zero"], "unverified reward-0 grading"),
+    )
+    reasons = [msg for failed, msg in checks if failed]
+    if reasons:
+        return reasons
+    return [f"triage verdict {report['task_verdict']} ({report['fairness_verdict']})"]
+
+
+def _zero_drop_reason(report: Mapping[str, Any], solver_k: int) -> str:
+    if report["zero_of_k_certification"]["certified"]:
+        return ""
+    details = ", ".join(_zero_failure_details(report))
+    return (
+        f"uncertified 0 of {solver_k} solver passes: {details} "
+        f"(triage job: {report['triage_job']})"
+    )
+
+
+def _nonzero_drop_reason(report: Mapping[str, Any], solver_k: int, max_passes: int) -> str:
+    counts, job = report["pass_counts"], report["triage_job"]
+    if counts["BAD_FAILURE"] > 0:
+        detail = _first_label_reason(report, "BAD_FAILURE")
+        return f"triage found {counts['BAD_FAILURE']} BAD_FAILURE: {detail} (triage job: {job})"
+    if counts["HARNESS_ERROR"] > 0 and counts["GOOD_FAILURE"] < solver_k - max_passes:
+        return (
+            f"triage found {counts['HARNESS_ERROR']} HARNESS_ERROR trial(s), "
+            f"leaving too few clean failures (triage job: {job})"
+        )
+    return ""
+
+
+def triage_drop_reason(
+    report: Mapping[str, Any] | None,
+    *,
+    solver_passes: int,
+    solver_k: int,
+    max_passes: int,
+    require_zero_audit: bool = True,
+) -> str:
+    """Return a drop reason when triage fails closed on 0/k or flags BAD_SUCCESS/unfairness."""
+    if report is None:
+        if solver_passes == 0 and require_zero_audit:
+            return (
+                f"0 of {solver_k} solver passes requires certified triage "
+                "(pass --triage-agent or --no-require-zero-audit)"
+            )
+        return ""
+    counts = report["pass_counts"]
+    if counts["BAD_SUCCESS"] > 0:
+        detail = _first_label_reason(report, "BAD_SUCCESS")
+        return (
+            f"triage found {counts['BAD_SUCCESS']} BAD_SUCCESS: {detail} "
+            f"(triage job: {report['triage_job']})"
+        )
+    if solver_passes == 0 and require_zero_audit:
+        return _zero_drop_reason(report, solver_k)
+    return _nonzero_drop_reason(report, solver_k, max_passes)
+
+
+def enforce_triage(
+    tasks: list[Path],
+    card: Scorecard,
+    *,
+    solver_k: int,
+    max_pass_rate: float,
+    require_zero_audit: bool = True,
+) -> None:
+    """Apply fail-closed 0/k certification and BAD_SUCCESS/fairness drop rules."""
+    max_passes = _max_solver_passes(solver_k, max_pass_rate)
+    for task in tasks:
+        if card.reasons[task]:
+            continue
+        report = card.extras.get(task, {}).get("_triage_report")
+        why = triage_drop_reason(
+            report,
+            solver_passes=int(card.scores[task].get("solver_passes", 0)),
+            solver_k=solver_k,
+            max_passes=max_passes,
+            require_zero_audit=require_zero_audit,
+        )
+        if why:
+            card.reasons[task].append(why)

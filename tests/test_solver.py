@@ -449,7 +449,9 @@ class TestSolverFilter:
             )
 
         with patch.object(Job, "create", create):
-            verdicts = await gate([task], "docker", None, True, solver=SOLVER)
+            verdicts = await gate(
+                [task], "docker", None, True, solver=SOLVER, require_zero_audit=False
+            )
         assert verdicts[task]["kept"]
         assert verdicts[task]["rewards"]["solver_passes"] == 0
 
@@ -507,7 +509,12 @@ class TestSolverFilter:
 
         with patch.object(Job, "create", create):
             verdicts = await gate(
-                [partial, errored, short, ok], "docker", None, True, solver=SOLVER
+                [partial, errored, short, ok],
+                "docker",
+                None,
+                True,
+                solver=SOLVER,
+                require_zero_audit=False,
             )
         assert verdicts[partial]["reason"].startswith("solver raised: 429 rate limited")
         assert verdicts[errored]["reason"].startswith("solver raised: tmux failed")
@@ -549,7 +556,9 @@ class TestSolverFilter:
             )
 
         with patch.object(Job, "create", create):
-            verdicts = await gate([easy, hard], "docker", None, True, solver=solver)
+            verdicts = await gate(
+                [easy, hard], "docker", None, True, solver=solver, require_zero_audit=False
+            )
         assert verdicts[easy]["reason"].startswith(
             "too easy: pkg.mod:CustomSolver m passed 2 of 2 runs (max 1 of 3;"
         )

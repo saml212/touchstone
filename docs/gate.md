@@ -70,17 +70,27 @@ reason.
    stops with an error, and a task must accumulate at least
    `solver_k - floor(solver_k * max_pass_rate)` clean solver failures (when
    `max_passes < solver_k`) to prove the pass bar holds despite ungraded or errored runs.
-9. **Trajectory triage** (when `--triage-agent` is given alongside a solver). After the
-   solver stage, Touchstone runs the named triage agent (`--triage-agent`, plus
-   `--triage-model` for named Harbor agents; aliases such as `agy-host` and
-   `module:Class` agents may omit the model) on each surviving task using the read-only
-   template under [`touchstone/prompts/triage/`](../touchstone/prompts/triage/). It mounts
-   the task definition, gate context, and solver trial directories read-only and writes
-   `triage.json` in the task directory with per-trial labels (`GOOD_SUCCESS`,
-   `BAD_SUCCESS`, `GOOD_FAILURE`, `BAD_FAILURE`, `HARNESS_ERROR`) and cited reasons, pass
-   counts, and a fairness verdict (`FAIR`, `UNFAIR`, `INCONCLUSIVE`). Missing or
-   malformed `triage.json` drops the task; infrastructure outages raise without deleting
-   it.
+9. **Trajectory triage and fail-closed `0/k` audit.**
+   - **Fail closed at `0/k` (`--require-zero-audit`, default `True`):** A task with zero
+     solver passes (`0/k`) is never reported as `Kept` unless trajectory triage ran and
+     certified it: controls and probes clean, zero `HARNESS_ERROR` or ungraded trials,
+     zero `BAD_FAILURE`, zero `BAD_SUCCESS`, a strict majority of the `k` clean failures
+     on the intended `difficulty_crux` (`GOOD_FAILURE` with `difficulty_crux = PASS`; all
+     failures when `k <= 2`), and no unverified reward-0 laundering. Without
+     `--triage-agent`, a `0/k` task drops unless `--no-require-zero-audit` is explicitly
+     passed.
+   - **Triage stage (`--triage-agent`, plus `--triage-model` for named Harbor agents;
+     aliases such as `agy-host` and `module:Class` agents may omit the model):** Runs
+     after the solver stage on each surviving task using the read-only template under
+     [`touchstone/prompts/triage/`](../touchstone/prompts/triage/). It mounts the task
+     definition, gate context, and solver trial directories read-only and writes
+     `triage.json` in the task directory with per-trial labels (`GOOD_SUCCESS`,
+     `BAD_SUCCESS`, `GOOD_FAILURE`, `BAD_FAILURE`, `HARNESS_ERROR`) and cited reasons,
+     pass counts, and a fairness verdict (`FAIR`, `UNFAIR`, `INCONCLUSIVE`).
+   - **Drop rules:** Any `BAD_SUCCESS` (reward hack, verifier hole, or leaked fix) drops
+     the task. Any `BAD_FAILURE`, uncertified `0/k`, insufficient clean failures after
+     `HARNESS_ERROR`, or missing/malformed `triage.json` also drops the task.
+     Infrastructure outages during triage raise without deleting the task.
 
 ## Probe order with `--probe-first`
 

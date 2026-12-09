@@ -71,8 +71,10 @@ Keep rules (every applicable check must pass):
     --solver-k times, early-stopping on 2/2 clean passes under --fast-kill-sec
     (default 1500s) or passes exceeding floor(solver_k * --max-pass-rate)
     (default 0.34); fails closed on errors.
-  - Trajectory triage (optional --triage-agent / --triage-model): runs after the
-    solver stage on surviving tasks and writes triage.json per task.
+  - Trajectory triage (--triage-agent / --triage-model; --require-zero-audit
+    default True): runs after the solver stage on surviving tasks and writes
+    triage.json per task. Tasks with 0/k solver passes fail closed unless triage
+    certifies them; any BAD_SUCCESS drops the task.
 
 With --probe-first, the solver runs before mutants, alternate.sh, and stress.
 Failed task directories are deleted unless --keep-on-drop or --failed-dir DIR
@@ -173,6 +175,7 @@ class GenerateOptions:
     max_pass_rate: float = policy.MAX_PASS_RATE
     fast_kill_sec: float | None = policy.FAST_KILL_SEC
     triage: AgentConfig | None = None
+    require_zero_audit: bool = True
     survey_file: Path | None = None
     stress: int = policy.STRESS
     pack: Path | None = None
@@ -447,7 +450,7 @@ async def _author_fence_gate(
         pack=opts.pack, failed_dir=opts.failed_dir, min_mutants=opts.min_mutants,
         max_pass_rate=opts.max_pass_rate, fast_kill_sec=opts.fast_kill_sec,
         probe_first=opts.probe_first, keep_on_drop=opts.keep_on_drop,
-        triage=opts.triage,
+        triage=opts.triage, require_zero_audit=opts.require_zero_audit,
         backend=rt.backend,
         ledger=hook.ledger, owner=hook.owner,
     )
@@ -552,6 +555,7 @@ def generate(
     no_solver: _cli.NoSolver = False,
     triage_agent: _cli.TriageAgent = None,
     triage_model: _cli.TriageModel = None,
+    require_zero_audit: _cli.RequireZeroAuditOption = True,
     stress: _cli.Stress = policy.STRESS,
     survey_file: Annotated[
         Path | None,
@@ -590,7 +594,7 @@ def generate(
             env_type=env_type, jobs_dir=jobs_dir, quiet=quiet, concurrent=concurrent,
             attempts=attempts, solver=solver, solver_k=solver_k,
             max_pass_rate=max_pass_rate, fast_kill_sec=fast_kill_sec,
-            triage=triage,
+            triage=triage, require_zero_audit=require_zero_audit,
             survey_file=survey_file, stress=stress, pack=pack,
             probe_first=probe_first, keep_on_drop=keep_on_drop,
             no_gate=no_gate, failed_dir=failed_dir,
@@ -623,6 +627,7 @@ def gate(
     no_solver: _cli.NoSolver = False,
     triage_agent: _cli.TriageAgent = None,
     triage_model: _cli.TriageModel = None,
+    require_zero_audit: _cli.RequireZeroAuditOption = True,
     stress: _cli.Stress = policy.STRESS,
     pack: _cli.PackOption = None,
     probe_first: _cli.ProbeFirstOption = False,
@@ -651,6 +656,7 @@ def gate(
                     min_mutants=min_mutants, max_pass_rate=max_pass_rate,
                     fast_kill_sec=fast_kill_sec, probe_first=probe_first,
                     keep_on_drop=keep_on_drop, triage=triage,
+                    require_zero_audit=require_zero_audit,
                     backend=active_backend, ledger=active_ledger,
                 )
             )
