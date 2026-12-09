@@ -27,10 +27,10 @@ _GENERIC_HOST_DIRS = frozenset(
     {"/tmp", "/var", "/private", "/private/tmp", "/private/var"}
 )
 _TAIL_LINES = 30
-# Headless agy cannot prompt, so the agent runs with every permission granted (Sam's call
-# on 2026-12-04: full capability for now). The stream-json log records each tool call with
-# its arguments, so the contamination check sees host paths the agent touched, not only
-# the ones it mentions in its final answer.
+# Non-interactive `agy -p` runs with stdin closed and cannot prompt for tool approval
+# (such as `docker exec` into the trial container), so it runs with every permission
+# granted. The stream-json log records each tool call with its arguments, so the
+# contamination check sees host paths the agent touched, not only those in its final answer.
 SKIP_PERMISSIONS = "--dangerously-skip-permissions"
 
 

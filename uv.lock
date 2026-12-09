@@ -1008,6 +1008,11 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/6a/fe/ceb7f9df8b3a1594585f5dd0c8dd5ae783a58993c5df4947cc491b1aa5f4/harbor-0.28.0-py3-none-any.whl", hash = "sha256:5b31e27e83a6cb793b3c38bd30f5e159bc9abc3c547e96fe7d65b66fa2432512", size = 2885230, upload-time = "2026-12-03T22:09:05.417Z" },
 ]
 
+[package.optional-dependencies]
+ec2 = [
+    { name = "boto3" },
+]
+
 [[package]]
 name = "harbor-framework-client"
 version = "0.3.0"
@@ -2699,7 +2704,7 @@ wheels = [
 
 [[package]]
 name = "touchstone-bench"
-version = "0.1.13"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "harbor" },
@@ -2708,6 +2713,11 @@ dependencies = [
     { name = "rich" },
     { name = "toml" },
     { name = "typer" },
+]
+
+[package.optional-dependencies]
+aws = [
+    { name = "harbor", extra = ["ec2"] },
 ]
 
 [package.dev-dependencies]
@@ -2721,12 +2731,14 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "harbor", specifier = "==0.28.0" },
+    { name = "harbor", extras = ["ec2"], marker = "extra == 'aws'", specifier = "==0.28.0" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "rich", specifier = ">=13.0" },
     { name = "toml", specifier = ">=0.10.2" },
     { name = "typer", specifier = ">=0.12" },
 ]
+provides-extras = ["aws"]
 
 [package.metadata.requires-dev]
 dev = [

@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "touchstone-bench"
-version = "0.1.13"
+version = "0.2.0"
 description = "Turn an environment into gated Harbor tasks and benchmarks."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT AND Apache-2.0"
-license-files = ["LICENSE", "touchstone/generate/LICENSE", "touchstone/generate/NOTICE"]
+license-files = ["LICENSE", "LICENSE-APACHE", "NOTICE"]
 authors = [{ name = "Sam Larson", email = "sam@pebbleml.com" }]
 dependencies = [
     "harbor==0.28.0",
@@ -19,6 +19,9 @@ dependencies = [
     "pyyaml>=6.0.2",
     "toml>=0.10.2",
 ]
+
+[project.optional-dependencies]
+aws = ["harbor[ec2]==0.28.0"]
 
 [project.scripts]
 touchstone = "touchstone.cli:app"
