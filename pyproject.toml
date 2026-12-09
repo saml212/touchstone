@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "touchstone-bench"
 version = "0.2.0"
-description = "Turn an environment into gated Harbor tasks and benchmarks."
+description = "Turn any Docker environment into hard, verified tasks for AI agents."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT AND Apache-2.0"
-license-files = ["LICENSE", "LICENSE-APACHE", "NOTICE"]
-authors = [{ name = "Sam Larson", email = "sam@pebbleml.com" }]
+license-files = ["LICENSE", "licenses/LICENSE-APACHE", "licenses/NOTICE"]
+authors = [{ name = "Sam Larson" }]
 dependencies = [
     "harbor==0.28.0",
     "typer>=0.12",

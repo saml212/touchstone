@@ -1,6 +1,6 @@
 """Compatibility: the names that touchstone.generate.generator used to define.
 
-The pipeline now lives in touchstone.survey, author, fence and gate (see docs/design.md).
+The pipeline now lives in touchstone.survey, author, fence and gate.
 This module stays until callers that import it have moved; new code imports the stage
 modules."""
 

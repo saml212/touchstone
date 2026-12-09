@@ -24,7 +24,7 @@ Touchstone turns an environment into gated Harbor tasks: `survey -> author -> fe
     touchstone/human_time.py   indicative expert-hours estimator
     touchstone/generate/       compatibility shim re-exporting old generator.py names
     examples/                  code-env, service-env, pack-minimal, count-the-lines
-    docs/                      operating.md (running Touchstone), design.md, gate.md, environments.md,
+    docs/                      operating.md (running Touchstone), gate.md, environments.md,
                                packs.md, backends.md, profiles.md, human-time.md
     tests/                     unit tests (fakes Harbor; no Docker needed)
 
@@ -39,7 +39,7 @@ Touchstone turns an environment into gated Harbor tasks: `survey -> author -> fe
 - Every fenced task grades in a separate verifier container (`verifier.environment_mode = "separate"`).
 - Keep the `agy-host` alias pointing to `touchstone.agents.agy_host:AgyHost` and keep `harness.TEMP_TASK_PREFIXES` synced with all template and probe temp-dir prefixes.
 - `touchstone.generate.generator` is a compatibility shim only; new code imports the stage modules.
-- Keep cognitive complexity <= 8 per function, keep `# SPDX-License-Identifier: Apache-2.0` on modules adapted from Harbor's generator, and keep `NOTICE` accurate.
+- Keep cognitive complexity <= 8 per function, keep `# SPDX-License-Identifier: Apache-2.0` on modules adapted from Harbor's generator, and keep `licenses/NOTICE` accurate.
 - This repository is public: no private paths, addresses, credentials, generated tasks, or transcripts.
 
 ## Checks
