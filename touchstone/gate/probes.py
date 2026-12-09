@@ -25,6 +25,7 @@ from ..harness import (
     _verdict,
 )
 from ..policy import MIN_MUTANTS, SAME_SCRIPT
+from .infra import require_no_infra_error
 from .record import Scorecard
 
 CHEAT = Path(__file__).parent / "cheat.sh"
@@ -44,6 +45,9 @@ async def _run_twins(
             shutil.copytree(task, twins[name])
             shutil.copy2(script, twins[name] / "solution/solve.sh")
         job_dir, result = await harness.run(list(twins.values()), [ORACLE], attempts)
+        require_no_infra_error(
+            result.trial_results, prefix.rstrip("-"), job_dir, allow_empty=True
+        )
         runs = Runs.of(result)
     return twins, runs, job_dir
 
@@ -182,6 +186,7 @@ async def _stress(probed: list[Path], harness: Harness, card: Scorecard, runs: i
     """Run the reference solution `runs` more times; every run must score 1 and raise
     nothing, or the verdict depends on luck."""
     job_dir, result = await harness.run(probed, [ORACLE], runs)
+    require_no_infra_error(result.trial_results, "stress", job_dir, allow_empty=False)
     rewards, errors = _reward_runs(result), _trial_errors(result)
     for task in probed:
         key = (task.resolve(), "oracle")

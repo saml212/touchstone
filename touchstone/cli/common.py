@@ -14,7 +14,8 @@ from typer import Option
 from .. import policy
 from ..agents import agent_config
 from ..backends import Backend, HarborBackend, backend_name_for_env_type, load_backend
-from ..settings import Settings
+from ..ledger import LedgerStore, open_ledger
+from ..settings import Settings, load_settings
 
 console = Console()
 
@@ -111,6 +112,53 @@ MinMutantsOption = Annotated[
     int,
     Option("--min-mutants", min=0, help="Minimum killed mutants required (non-default recorded)."),
 ]
+LedgerOption = Annotated[
+    str | None,
+    Option(
+        "--ledger",
+        metavar="URL",
+        help=(
+            "Task ledger URL (sqlite:///..., s3://bucket/prefix, or off). "
+            "Overrides TOUCHSTONE_LEDGER and touchstone.toml "
+            "(default: sqlite:///.touchstone/ledger.db)."
+        ),
+    ),
+]
+NoLedgerOption = Annotated[
+    bool,
+    Option("--no-ledger", help="Disable the task ledger for this run."),
+]
+
+
+def resolve_ledger_override(ledger: str | None, no_ledger: bool) -> str | None:
+    """Resolve --ledger / --no-ledger flags into a ledger URL override (or None)."""
+    if no_ledger and ledger is not None:
+        raise ValueError("Pass either --ledger or --no-ledger, not both.")
+    return "off" if no_ledger else ledger
+
+
+def open_settings_ledger(settings: Settings) -> LedgerStore | None:
+    """Open the ledger configured in ``settings`` (or None when URL is 'off')."""
+    return open_ledger(
+        settings.ledger.url,
+        aws_region=settings.ledger.aws_region,
+        aws_profile=settings.ledger.aws_profile,
+        endpoint_url=settings.ledger.endpoint_url,
+    )
+
+
+def load_cli_settings(
+    *,
+    backend: str | None = None,
+    env_type: EnvironmentType | None = None,
+    ledger: str | None = None,
+    no_ledger: bool = False,
+) -> Settings:
+    """Resolve Touchstone settings from CLI backend/env_type and ledger flags."""
+    return load_settings(
+        backend=resolve_backend_name(backend, env_type),
+        ledger=resolve_ledger_override(ledger, no_ledger),
+    )
 
 
 def resolve_backend_name(

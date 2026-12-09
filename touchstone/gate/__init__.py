@@ -13,8 +13,11 @@ from harbor.models.trial.config import AgentConfig
 
 from ..backends import Backend
 from ..harness import Harness, _reward_runs, _trial_errors, _verdict
+from ..ledger import LedgerStore, make_owner
 from ..packs import load_pack
 from ..policy import ATTEMPTS, MIN_MUTANTS, SOLVER_K, overrides
+from .infra import require_no_infra_error
+from .ledger_gate import GateRunSpec, gate_with_ledger
 from .probes import (
     ALTERNATE_PROBE,
     CHEAT_PROBE,
@@ -128,6 +131,8 @@ async def gate(
     failed_dir: Path | None = None,
     min_mutants: int = MIN_MUTANTS,
     backend: Backend | None = None,
+    ledger: LedgerStore | None = None,
+    owner: str | None = None,
 ) -> dict[Path, dict[str, Any]]:
     """Keep each task only if any pack library it vendors under tests/ is unchanged (given
     a pack directory; see tools/<name>.sha256); in every one of `attempts` runs, oracle
@@ -142,7 +147,23 @@ async def gate(
     _check_gate_args(tasks, attempts, solver_k, min_mutants, failed_dir)
     loaded_pack = load_pack(pack) if pack is not None else None
     harness = Harness(env_type, jobs_dir, quiet, concurrent, backend=backend)
+    if ledger is not None:
+        spec = GateRunSpec(
+            attempts=attempts,
+            solver=solver,
+            solver_k=solver_k,
+            stress=stress,
+            pack=pack,
+            failed_dir=failed_dir,
+            min_mutants=min_mutants,
+            record=dict(record or {}),
+            backend=harness.active_backend(),
+            ledger=ledger,
+            owner=owner or make_owner(),
+        )
+        return await gate_with_ledger(tasks, spec, loaded_pack, harness)
     job_dir, result = await harness.run(tasks, [ORACLE, NOP], attempts)
+    require_no_infra_error(result.trial_results, "controls", job_dir, allow_empty=False)
     card = _judge_controls(tasks, result, attempts)
     for t in tasks if loaded_pack is not None else []:
         card.reasons[t] += loaded_pack.vendored_reasons(t)
