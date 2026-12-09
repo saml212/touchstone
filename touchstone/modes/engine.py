@@ -87,6 +87,7 @@ class EngineOptions:
     backend: Backend | None = None
     ledger: LedgerStore | None = None
     profile: str = DEFAULT_PROFILE
+    max_consecutive_solver_errors: int = policy.MAX_CONSECUTIVE_SOLVER_ERRORS
     on_event: Callable[[str], None] | None = None
 
 
@@ -126,6 +127,7 @@ class _EngineState:
     busy_skips: int = 0
     consecutive_busy: int = 0
     solver_errors: int = 0
+    consecutive_solver_errors: int = 0
     stopped_reason: str = ""
     kept_tasks: list[Path] = field(default_factory=list)
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -218,6 +220,7 @@ def _validate_options(opts: EngineOptions) -> None:
         ("--count", opts.target_kept),
         ("--max-kept", opts.max_kept),
         ("--max-tasks", opts.max_tasks),
+        ("max_consecutive_solver_errors", opts.max_consecutive_solver_errors),
     )
     for flag, val in min_ones:
         if val is not None and val < 1:
@@ -367,7 +370,11 @@ def _dispose_path(task: Path, opts: EngineOptions) -> str:
 
 
 def _stage_and_fence(
-    produced: list[Path], seq: int, rt: _EngineRuntime, state: _EngineState
+    produced: list[Path],
+    seq: int,
+    rt: _EngineRuntime,
+    state: _EngineState,
+    outcomes: list[dict[str, Any]],
 ) -> list[Path]:
     stage_dir = rt.stage_root / f"u-{seq}"
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -386,6 +393,7 @@ def _stage_and_fence(
             moved = _dispose_path(task, rt.opts) if task is not None else ""
             state.dropped_fence += 1
             _emit(rt.opts, f"Dropped (fence): {one.name}: {exc}{moved}")
+            outcomes.append({"task": one.name, "status": "fence_dropped", "reason": str(exc)})
     return fenced
 
 
@@ -425,36 +433,21 @@ def _stop_reason_for_cap(opts: EngineOptions) -> str:
     return "target_reached" if opts.target_kept is not None else "max_kept_reached"
 
 
-def _publish_locked(
+def _publish_kept_or_duplicate(
     task: Path,
-    kept: bool,
-    drop_reason: str,
     stats_map: dict[str, ModelStats],
     rt: _EngineRuntime,
     state: _EngineState,
-    author_job: Path,
-) -> tuple[bool, tuple[RecordStatus, dict[str, Any]] | None]:
-    if state.cap_reached():
-        shutil.rmtree(task, ignore_errors=True)
-        return False, None
-    if not kept:
-        dispose_failed(
-            task, drop_reason, str(author_job), rt.opts.failed_dir, rt.opts.keep_on_drop
-        )
-        state.dropped_condition += 1
-        _emit(rt.opts, f"Dropped: {task.name}: {drop_reason}")
-        return False, (
-            "failed",
-            {"kept": False, "reason": drop_reason, "author_job": str(author_job)},
-        )
+    outcomes: list[dict[str, Any]],
+) -> None:
     content_hash = task_content_hash(task)
     if content_hash in state.seen_hashes:
         shutil.rmtree(task, ignore_errors=True)
         state.skipped_duplicate += 1
         _emit(rt.opts, f"Skipped duplicate: {task.name}")
-        return False, ("done", {"duplicate": True, "author_job": str(author_job)})
-    dest = _commit_kept_task(task, content_hash, stats_map, rt, state)
-    return True, ("done", {"kept": True, "tasks": [dest.name], "author_job": str(author_job)})
+        outcomes.append({"task": task.name, "status": "duplicate"})
+        return
+    _commit_kept_task(task, content_hash, stats_map, rt, state, outcomes)
 
 
 async def _publish_evaluated(
@@ -464,17 +457,33 @@ async def _publish_evaluated(
     state: _EngineState,
     hb: LeaseHeartbeat | None,
     author_job: Path,
-) -> bool:
+    outcomes: list[dict[str, Any]],
+) -> None:
     kept, drop_reason = rt.opts.condition.evaluate(stats_map)
     async with state.publish_lock:
-        result, pending = _publish_locked(
-            task, kept, drop_reason, stats_map, rt, state, author_job
-        )
-    if pending is not None:
-        await commit_heartbeat(hb, pending[0], pending[1])
-    if result and state.cap_reached():
-        state.request_stop(_stop_reason_for_cap(rt.opts))
-    return result
+        if hb is not None and hb.lost:
+            shutil.rmtree(task, ignore_errors=True)
+            _emit(rt.opts, f"Skipped (lease lost): {task.name}")
+            outcomes.append({"task": task.name, "status": "lease_lost"})
+            return
+        if not kept:
+            dispose_failed(
+                task, drop_reason, str(author_job), rt.opts.failed_dir, rt.opts.keep_on_drop
+            )
+            state.dropped_condition += 1
+            _emit(rt.opts, f"Dropped: {task.name}: {drop_reason}")
+            outcomes.append(
+                {"task": task.name, "status": "condition_dropped", "reason": drop_reason}
+            )
+            return
+        if state.cap_reached():
+            shutil.rmtree(task, ignore_errors=True)
+            _emit(rt.opts, f"Skipped (cap reached): {task.name}")
+            outcomes.append(
+                {"task": task.name, "status": "cap_dropped", "reason": "cap_reached"}
+            )
+            return
+        _publish_kept_or_duplicate(task, stats_map, rt, state, outcomes)
 
 
 def _commit_kept_task(
@@ -483,7 +492,8 @@ def _commit_kept_task(
     stats_map: dict[str, ModelStats],
     rt: _EngineRuntime,
     state: _EngineState,
-) -> Path:
+    outcomes: list[dict[str, Any]],
+) -> None:
     extra = {
         "mode": rt.opts.mode,
         "condition": rt.opts.condition.expression,
@@ -503,9 +513,35 @@ def _commit_kept_task(
             condition=rt.opts.condition,
             profile=rt.opts.profile,
         )
+    outcomes.append({"task": task.name, "status": "kept", "dest": dest.name})
     rates_note = ", ".join(f"{a}={s.passes}/{s.runs}" for a, s in sorted(stats_map.items()))
     _emit(rt.opts, f"Kept ({state.total_kept}): {dest} [{rates_note}]")
-    return dest
+
+
+def _record_solver_skip(
+    task: Path,
+    err: str,
+    is_busy: bool,
+    rt: _EngineRuntime,
+    state: _EngineState,
+    outcomes: list[dict[str, Any]],
+) -> None:
+    if is_busy:
+        state.busy_skips += 1
+        _emit(rt.opts, f"Skipped (busy): {task.name}: {err}")
+        outcomes.append({"task": task.name, "status": "solver_busy", "reason": err})
+        return
+    state.solver_errors += 1
+    state.consecutive_solver_errors += 1
+    _emit(rt.opts, f"Skipped (solver error): {task.name}: {err}")
+    outcomes.append({"task": task.name, "status": "solver_error", "reason": err})
+    if state.consecutive_solver_errors >= rt.opts.max_consecutive_solver_errors:
+        _emit(
+            rt.opts,
+            f"Stopping after {state.consecutive_solver_errors} consecutive solver errors "
+            f"(last: {err})",
+        )
+        state.request_stop("consecutive_solver_errors")
 
 
 async def _eval_one_survivor(
@@ -515,21 +551,19 @@ async def _eval_one_survivor(
     state: _EngineState,
     hb: LeaseHeartbeat | None,
     author_job: Path,
+    outcomes: list[dict[str, Any]],
 ) -> None:
-    outcomes = await evaluate_targets(
+    target_outcomes = await evaluate_targets(
         task, rt.active_targets, rt.runs_by_alias, solver_harness,
         ledger=rt.ledger, owner=rt.owner, arch=rt.arch, pool=rt.slot_pool,
     )
-    stats_map, err, is_busy = _extract_model_stats(outcomes)
+    stats_map, err, is_busy = _extract_model_stats(target_outcomes)
     if stats_map is not None:
-        await _publish_evaluated(task, stats_map, rt, state, hb, author_job)
+        state.consecutive_solver_errors = 0
+        await _publish_evaluated(task, stats_map, rt, state, hb, author_job, outcomes)
         return
-    if is_busy:
-        state.busy_skips += 1
-    else:
-        state.solver_errors += 1
-    _emit(rt.opts, f"Skipped ({'busy' if is_busy else 'solver error'}): {task.name}: {err}")
     shutil.rmtree(task, ignore_errors=True)
+    _record_solver_skip(task, err, is_busy, rt, state, outcomes)
 
 
 async def _evaluate_survivors(
@@ -538,6 +572,7 @@ async def _evaluate_survivors(
     state: _EngineState,
     hb: LeaseHeartbeat | None,
     author_job: Path,
+    outcomes: list[dict[str, Any]],
 ) -> None:
     per_model_conc = max(1, rt.opts.concurrent // max(1, len(rt.active_targets)))
     solver_harness = Harness(
@@ -545,29 +580,108 @@ async def _evaluate_survivors(
         concurrent=per_model_conc, backend=rt.backend, profile=rt.opts.profile,
     )
     for task in survivors:
-        if state.cap_reached():
+        if state.stop_event.is_set() or state.cap_reached():
             shutil.rmtree(task, ignore_errors=True)
-            return
-        await _eval_one_survivor(task, solver_harness, rt, state, hb, author_job)
+            outcomes.append({"task": task.name, "status": "cap_skipped"})
+            continue
+        await _eval_one_survivor(task, solver_harness, rt, state, hb, author_job, outcomes)
 
 
-async def _record_gate_drops(
+def _record_gate_drops(
     verdicts: dict[Path, dict[str, Any]],
     opts: EngineOptions,
     state: _EngineState,
+    outcomes: list[dict[str, Any]],
+) -> None:
+    for task, verdict in verdicts.items():
+        if verdict.get("kept"):
+            continue
+        reason = str(verdict.get("reason", ""))
+        if verdict.get("busy"):
+            state.busy_skips += 1
+            outcomes.append({"task": task.name, "status": "gate_busy", "reason": reason})
+            continue
+        state.dropped_gate += 1
+        _emit(opts, f"Dropped (gate): {task.name}: {reason}")
+        outcomes.append({"task": task.name, "status": "gate_dropped", "reason": reason})
+
+
+_TRANSIENT_STATUSES = frozenset(
+    {"solver_error", "solver_busy", "gate_busy", "lease_lost", "cap_skipped"}
+)
+_FINALIZED_STATUSES = frozenset({"kept", "duplicate", "cap_dropped"})
+
+
+def _unit_terminal_record(
+    outcomes: list[dict[str, Any]], author_job: Path
+) -> tuple[RecordStatus, dict[str, Any]] | None:
+    statuses = {o["status"] for o in outcomes}
+    kept_names = [str(o["dest"]) for o in outcomes if o["status"] == "kept"]
+    if kept_names or "duplicate" in statuses:
+        return (
+            "done",
+            {
+                "kept": bool(kept_names),
+                "tasks": kept_names,
+                "duplicate": not kept_names,
+                "outcomes": outcomes,
+                "author_job": str(author_job),
+            },
+        )
+    if statuses & _TRANSIENT_STATUSES:
+        return None
+    if "cap_dropped" in statuses:
+        return (
+            "done",
+            {
+                "kept": False,
+                "cap_reached": True,
+                "outcomes": outcomes,
+                "author_job": str(author_job),
+            },
+        )
+    reasons = [str(o.get("reason", "")) for o in outcomes if o.get("reason")]
+    return (
+        "failed",
+        {
+            "kept": False,
+            "reasons": reasons,
+            "outcomes": outcomes,
+            "author_job": str(author_job),
+        },
+    )
+
+
+async def _commit_unit_outcomes(
     hb: LeaseHeartbeat | None,
+    outcomes: list[dict[str, Any]],
     author_job: Path,
 ) -> None:
-    if verdicts and all(v.get("busy") for v in verdicts.values()):
-        state.busy_skips += 1
+    """Commit one author unit once after all tasks are evaluated (outside publish_lock)."""
+    if hb is None or hb.lost or not outcomes:
         return
-    state.dropped_gate += len(verdicts)
-    reasons = [str(v.get("reason", "")) for v in verdicts.values()]
-    for task, verdict in verdicts.items():
-        _emit(opts, f"Dropped (gate): {task.name}: {verdict.get('reason', '')}")
-    await commit_heartbeat(
-        hb, "failed", {"kept": False, "reasons": reasons, "author_job": str(author_job)}
-    )
+    if (terminal := _unit_terminal_record(outcomes, author_job)) is not None:
+        await commit_heartbeat(hb, terminal[0], terminal[1])
+
+
+async def _finish_unit_survivors(
+    survivors: list[Path],
+    rt: _EngineRuntime,
+    state: _EngineState,
+    hb: LeaseHeartbeat | None,
+    author_job: Path,
+    outcomes: list[dict[str, Any]],
+) -> None:
+    try:
+        if survivors:
+            await _evaluate_survivors(survivors, rt, state, hb, author_job, outcomes)
+    except asyncio.CancelledError:
+        if any(o["status"] in _FINALIZED_STATUSES for o in outcomes):
+            await _commit_unit_outcomes(hb, outcomes, author_job)
+        raise
+    await _commit_unit_outcomes(hb, outcomes, author_job)
+    if state.cap_reached():
+        state.request_stop(_stop_reason_for_cap(rt.opts))
 
 
 async def _process_unit(
@@ -578,6 +692,7 @@ async def _process_unit(
     state: _EngineState,
 ) -> None:
     opts = rt.opts
+    outcomes: list[dict[str, Any]] = []
     async with rt.slot_pool.acquire(1):
         produced, author_job = await author.author(
             rt.resolved_env, opts.agent, opts.model, opts.src,
@@ -587,13 +702,17 @@ async def _process_unit(
     if not produced:
         _emit(opts, f"No task written for {unit.label} (job: {author_job})")
         await commit_heartbeat(
-            hb, "failed", {"reason": "no task written", "author_job": str(author_job)}
+            hb,
+            "failed",
+            {"reason": "no task written", "outcomes": [], "author_job": str(author_job)},
         )
         return
-    fenced = _stage_and_fence(produced, seq, rt, state)
+    fenced = _stage_and_fence(produced, seq, rt, state, outcomes)
     if not fenced:
         await commit_heartbeat(
-            hb, "failed", {"reason": "fence rejected", "author_job": str(author_job)}
+            hb,
+            "failed",
+            {"reason": "fence rejected", "outcomes": outcomes, "author_job": str(author_job)},
         )
         return
     worker_count = opts.author_concurrency or opts.concurrent
@@ -607,11 +726,9 @@ async def _process_unit(
             keep_on_drop=opts.keep_on_drop, backend=rt.backend,
             ledger=rt.ledger, owner=rt.owner, profile=opts.profile,
         )
+    _record_gate_drops(verdicts, opts, state, outcomes)
     survivors = [t for t, v in verdicts.items() if v["kept"]]
-    if not survivors:
-        await _record_gate_drops(verdicts, opts, state, hb, author_job)
-        return
-    await _evaluate_survivors(survivors, rt, state, hb, author_job)
+    await _finish_unit_survivors(survivors, rt, state, hb, author_job, outcomes)
 
 
 async def _worker(

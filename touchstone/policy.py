@@ -22,6 +22,9 @@ MIN_MUTANTS = 8
 # An alternate solution this close to solve.sh (ratio of matching code lines) is the same
 # script reformatted, not a different approach.
 SAME_SCRIPT = 0.95
+# Stop an unbudgeted benchmark/factory run after this many consecutive partial/errored solver
+# evaluations so persistent rate limits or outages do not burn compute indefinitely.
+MAX_CONSECUTIVE_SOLVER_ERRORS = 3
 
 
 def overrides(*, min_mutants: int = MIN_MUTANTS, max_words: int = MAX_WORDS) -> dict[str, int]:

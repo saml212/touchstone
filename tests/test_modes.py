@@ -1097,3 +1097,392 @@ class TestConcurrencyBoundsCacheAndResume:
             )
         assert fact_res.exit_code == 0, fact_res.output
         assert "total=2 added=1" in fact_res.output
+
+
+class TestLeaseOutcomesErrorsAndAsyncLedger:
+    def test_consecutive_partial_solver_errors_stop_unbudgeted_factory(
+        self, tmp_path: Path
+    ) -> None:
+        env = _env(tmp_path)
+        survey_file = tmp_path / "survey.json"
+        survey_file.write_text(_survey_json(shape="code"), encoding="utf-8")
+        bank = tmp_path / "bank-err"
+        authored = 0
+
+        async def fake_author(*args, **kwargs):
+            nonlocal authored
+            authored += 1
+            task = _code_task(
+                tmp_path / "authored" / f"e-{authored}",
+                f"err-{authored}",
+                instruction=f"Task {authored}",
+            )
+            return [task], tmp_path / "jobs" / f"a-{authored}"
+
+        # Every task gets 2 clean fails + 1 transient rate limit -> partial solver error.
+        rewards = {
+            (f"err-{i}", "anthropic/opus"): [0.0, 0.0, (None, "429 rate limited")]
+            for i in range(1, 10)
+        }
+        backend = _FakePipelineBackend(tmp_path, solver_rewards=rewards)
+        with (
+            patch("touchstone.cli.common.prepare_backend", return_value=backend),
+            patch("touchstone.author.author", side_effect=fake_author),
+        ):
+            res = CliRunner().invoke(
+                app,
+                [
+                    "factory",
+                    "--bank", str(bank),
+                    "-e", str(env),
+                    "-a", "claude-code",
+                    "--survey", str(survey_file),
+                    "--target", "opus=claude-code:anthropic/opus",
+                    "--when", "fails(opus, 3)",
+                    "--attempts", "1",
+                    "--stress", "0",
+                    "--min-mutants", "0",
+                    "--n-concurrent", "1",
+                    "--no-ledger",
+                    "--jobs-dir", str(tmp_path / "jobs"),
+                ],
+            )
+        assert res.exit_code == 1
+        assert authored == 3
+        assert "stopped=consecutive_solver_errors" in res.output
+
+    @pytest.mark.asyncio
+    async def test_clean_evaluation_resets_consecutive_solver_errors(
+        self, tmp_path: Path
+    ) -> None:
+        env = _env(tmp_path)
+        survey_file = tmp_path / "survey.json"
+        survey_file.write_text(_survey_json(shape="code"), encoding="utf-8")
+        authored = 0
+
+        async def fake_author(*args, **kwargs):
+            nonlocal authored
+            authored += 1
+            task = _code_task(
+                tmp_path / "authored" / f"r-{authored}",
+                f"rst-{authored}",
+                instruction=f"Reset task {authored}",
+            )
+            return [task], tmp_path / "jobs" / f"a-{authored}"
+
+        # 2 errors, then 1 clean condition drop (resets streak), then 1 error, then 1 kept!
+        rewards = {
+            ("rst-1", "anthropic/opus"): [0.0, 0.0, (None, "429")],
+            ("rst-2", "anthropic/opus"): [0.0, 0.0, (None, "429")],
+            ("rst-3", "anthropic/opus"): [1.0, 1.0, 1.0],
+            ("rst-4", "anthropic/opus"): [0.0, 0.0, (None, "429")],
+            ("rst-5", "anthropic/opus"): [0.0, 0.0, 0.0],
+        }
+        backend = _FakePipelineBackend(tmp_path, solver_rewards=rewards)
+        opts = EngineOptions(
+            mode="factory",
+            env=env,
+            out=tmp_path / "bank-reset",
+            agent="claude-code",
+            targets=parse_targets(["opus=claude-code:anthropic/opus"]),
+            condition=Condition.parse("fails(opus, 3)", {"opus"}),
+            max_kept=1,
+            survey_file=survey_file,
+            jobs_dir=tmp_path / "jobs",
+            quiet=True,
+            concurrent=1,
+            attempts=1,
+            solver_k=3,
+            stress=0,
+            min_mutants=0,
+            backend=backend,
+            ledger=None,
+        )
+        with patch("touchstone.author.author", side_effect=fake_author):
+            summary = await run_engine(opts)
+        assert summary.stopped_reason == "max_kept_reached"
+        assert summary.added_kept == 1
+        assert summary.solver_errors == 3
+        assert summary.dropped_condition == 1
+        assert authored == 5
+
+    @pytest.mark.asyncio
+    async def test_multi_survivor_unit_commits_once_and_counts_sibling_gate_drops(
+        self, tmp_path: Path
+    ) -> None:
+        env = _env(tmp_path)
+        survey_file = tmp_path / "survey.json"
+        survey_file.write_text(_survey_json(shape="code"), encoding="utf-8")
+        ledger = open_ledger(f"sqlite:///{tmp_path / 'ledger.db'}")
+        assert ledger is not None
+
+        async def fake_author(*args, **kwargs):
+            # Single author unit yields 3 tasks: gate drop, condition drop, and kept!
+            t_gate = _code_task(
+                tmp_path / "authored" / "g1", "sib-gate-drop", instruction="Bad nop task"
+            )
+            t_cond = _code_task(
+                tmp_path / "authored" / "c1", "sib-cond-drop", instruction="Too easy task"
+            )
+            t_kept = _code_task(
+                tmp_path / "authored" / "k1", "sib-kept", instruction="Hard task to keep"
+            )
+            return [t_gate, t_cond, t_kept], tmp_path / "jobs" / "a-multi"
+
+        rewards = {
+            ("sib-cond-drop", "anthropic/opus"): [1.0, 1.0, 1.0],
+            ("sib-kept", "anthropic/opus"): [0.0, 0.0, 0.0],
+        }
+        backend = _FakePipelineBackend(
+            tmp_path, solver_rewards=rewards, nop_fail_tasks={"sib-gate-drop"}
+        )
+        opts = EngineOptions(
+            mode="factory",
+            env=env,
+            out=tmp_path / "bank-multi",
+            agent="claude-code",
+            targets=parse_targets(["opus=claude-code:anthropic/opus"]),
+            condition=Condition.parse("fails(opus, 3)", {"opus"}),
+            max_tasks=1,
+            survey_file=survey_file,
+            jobs_dir=tmp_path / "jobs",
+            quiet=True,
+            concurrent=1,
+            attempts=1,
+            solver_k=3,
+            stress=0,
+            min_mutants=0,
+            backend=backend,
+            ledger=ledger,
+        )
+        try:
+            with patch("touchstone.author.author", side_effect=fake_author):
+                summary = await run_engine(opts)
+            assert summary.dropped_gate == 1
+            assert summary.dropped_condition == 1
+            assert summary.added_kept == 1
+            author_recs = ledger.list(kind="author")
+            assert len(author_recs) == 1
+            rec = author_recs[0]
+            assert rec.status == "done"
+            assert rec.payload["kept"] is True
+            assert rec.payload["tasks"] == ["sib-kept"]
+            statuses = [o["status"] for o in rec.payload["outcomes"]]
+            assert statuses == ["gate_dropped", "condition_dropped", "kept"]
+        finally:
+            ledger.close()
+
+    @pytest.mark.asyncio
+    async def test_lost_lease_skips_publish_and_does_not_commit(self, tmp_path: Path) -> None:
+        from touchstone.ledger.heartbeat import LeaseHeartbeat
+
+        env = _env(tmp_path)
+        survey_file = tmp_path / "survey.json"
+        survey_file.write_text(_survey_json(shape="code"), encoding="utf-8")
+        ledger = open_ledger(f"sqlite:///{tmp_path / 'ledger.db'}")
+        assert ledger is not None
+        out = tmp_path / "bank-lost"
+        events: list[str] = []
+
+        async def fake_author(*args, **kwargs):
+            task = _code_task(tmp_path / "authored" / "l1", "lost-task", instruction="Lost lease")
+            return [task], tmp_path / "jobs" / "a-lost"
+
+        orig_start = LeaseHeartbeat.start
+        heartbeats: list[LeaseHeartbeat] = []
+
+        def _capture_start(self: LeaseHeartbeat) -> LeaseHeartbeat:
+            heartbeats.append(self)
+            return orig_start(self)
+
+        class _LoseOnSolverBackend(_FakePipelineBackend):
+            async def run(self, config: JobConfig):
+                res = await super().run(config)
+                if config.agents[0].name == "claude-code":
+                    # Simulate another worker stealing the author record so hb.lost becomes True.
+                    for rec in ledger.list(kind="author"):
+                        ledger.put(rec)
+                    for hb in heartbeats:
+                        if hb.record.kind == "author":
+                            hb.renew_once()
+                return res
+
+        backend = _LoseOnSolverBackend(
+            tmp_path, solver_rewards={("lost-task", "anthropic/opus"): [0.0, 0.0, 0.0]}
+        )
+        opts = EngineOptions(
+            mode="factory",
+            env=env,
+            out=out,
+            agent="claude-code",
+            targets=parse_targets(["opus=claude-code:anthropic/opus"]),
+            condition=Condition.parse("fails(opus, 3)", {"opus"}),
+            max_tasks=1,
+            survey_file=survey_file,
+            jobs_dir=tmp_path / "jobs",
+            quiet=True,
+            concurrent=1,
+            attempts=1,
+            solver_k=3,
+            stress=0,
+            min_mutants=0,
+            backend=backend,
+            ledger=ledger,
+            on_event=events.append,
+        )
+        try:
+            with (
+                patch("touchstone.author.author", side_effect=fake_author),
+                patch.object(LeaseHeartbeat, "start", _capture_start),
+            ):
+                summary = await run_engine(opts)
+            assert summary.added_kept == 0
+            assert not out.exists() or list(out.iterdir()) == []
+            assert any("Skipped (lease lost): lost-task" in e for e in events)
+            author_recs = ledger.list(kind="author")
+            assert len(author_recs) == 1
+            assert author_recs[0].status == "claimed"
+        finally:
+            ledger.close()
+
+    @pytest.mark.asyncio
+    async def test_cap_race_records_ledger_and_ledger_io_runs_off_event_loop(
+        self, tmp_path: Path
+    ) -> None:
+        import threading
+
+        from touchstone.modes import engine as engine_mod
+
+        env = _env(tmp_path)
+        survey_file = tmp_path / "survey.json"
+        survey_file.write_text(_survey_json(shape="code"), encoding="utf-8")
+        raw_ledger = open_ledger(f"sqlite:///{tmp_path / 'ledger.db'}")
+        assert raw_ledger is not None
+        main_tid = threading.get_ident()
+        io_threads: list[int] = []
+
+        class _ThreadTrackingLedger:
+            def __getattr__(self, name: str):
+                return getattr(raw_ledger, name)
+
+            def try_claim(self, *args, **kwargs):
+                io_threads.append(threading.get_ident())
+                return raw_ledger.try_claim(*args, **kwargs)
+
+            def put(self, *args, **kwargs):
+                io_threads.append(threading.get_ident())
+                return raw_ledger.put(*args, **kwargs)
+
+            def release(self, *args, **kwargs):
+                io_threads.append(threading.get_ident())
+                return raw_ledger.release(*args, **kwargs)
+
+        idx = 0
+        both_authored = asyncio.Event()
+        authored_addenda: list[str] = []
+
+        async def fake_author(
+            env_arg, agent, model, material, addenda, env_type, jobs_dir, quiet, *rest, **kw
+        ):
+            nonlocal idx
+            authored_addenda.extend(addenda)
+            idx += 1
+            cur = idx
+            if cur == 2:
+                both_authored.set()
+            if cur <= 2:
+                await both_authored.wait()
+            task = _code_task(
+                tmp_path / "authored" / f"r-{cur}",
+                f"race-{cur}",
+                instruction=f"Race task {cur}",
+            )
+            return [task], tmp_path / "jobs" / f"a-{cur}"
+
+        both_evaluated = asyncio.Event()
+        eval_count = 0
+        orig_evaluate = engine_mod.evaluate_targets
+
+        async def synced_evaluate(*args, **kwargs):
+            nonlocal eval_count
+            result = await orig_evaluate(*args, **kwargs)
+            eval_count += 1
+            if eval_count <= 2:
+                if eval_count == 2:
+                    both_evaluated.set()
+                await both_evaluated.wait()
+            return result
+
+        rewards = {
+            ("race-1", "anthropic/opus"): [0.0, 0.0, 0.0],
+            ("race-2", "anthropic/opus"): [0.0, 0.0, 0.0],
+            ("race-3", "anthropic/opus"): [0.0, 0.0, 0.0],
+        }
+        backend = _FakePipelineBackend(tmp_path, solver_rewards=rewards)
+        bank = tmp_path / "bank-race"
+        tracked = _ThreadTrackingLedger()
+        opts = EngineOptions(
+            mode="factory",
+            env=env,
+            out=bank,
+            agent="claude-code",
+            targets=parse_targets(["opus=claude-code:anthropic/opus"]),
+            condition=Condition.parse("fails(opus, 3)", {"opus"}),
+            max_kept=1,
+            max_tasks=2,
+            survey_file=survey_file,
+            jobs_dir=tmp_path / "jobs",
+            quiet=True,
+            concurrent=6,
+            author_concurrency=2,
+            attempts=1,
+            solver_k=3,
+            stress=0,
+            min_mutants=0,
+            backend=backend,
+            ledger=tracked,  # type: ignore[arg-type]
+        )
+        try:
+            with (
+                patch("touchstone.author.author", side_effect=fake_author),
+                patch.object(engine_mod, "evaluate_targets", side_effect=synced_evaluate),
+            ):
+                summary = await run_engine(opts)
+            assert summary.added_kept == 1
+            # Every try_claim/put/release across author, gate, and eval ran off the event loop!
+            assert io_threads and all(tid != main_tid for tid in io_threads)
+            # Both author units committed "done": one kept, one cap_reached!
+            author_recs = raw_ledger.list(kind="author")
+            assert len(author_recs) == 2
+            assert all(r.status == "done" for r in author_recs)
+            assert sum(1 for r in author_recs if r.payload.get("kept") is True) == 1
+            assert sum(1 for r in author_recs if r.payload.get("cap_reached") is True) == 1
+
+            # Resuming skips BOTH earlier author units (including the cap-losing one)!
+            resume_opts = EngineOptions(
+                mode="factory",
+                env=env,
+                out=bank,
+                agent="claude-code",
+                targets=parse_targets(["opus=claude-code:anthropic/opus"]),
+                condition=Condition.parse("fails(opus, 3)", {"opus"}),
+                max_kept=1,
+                max_tasks=1,
+                survey_file=survey_file,
+                jobs_dir=tmp_path / "jobs",
+                quiet=True,
+                concurrent=1,
+                attempts=1,
+                solver_k=3,
+                stress=0,
+                min_mutants=0,
+                backend=backend,
+                ledger=tracked,  # type: ignore[arg-type]
+            )
+            with patch("touchstone.author.author", side_effect=fake_author):
+                resumed = await run_engine(resume_opts)
+            assert resumed.ledger_hits == 2
+            assert resumed.added_kept == 1
+            assert "job-2" in authored_addenda[-1]
+        finally:
+            raw_ledger.close()

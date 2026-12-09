@@ -292,6 +292,8 @@ def factory(
         summary = _run_with_runtime(opts, backend=backend, ledger=ledger, no_ledger=no_ledger)
         write_bank_index(bank, targets=targets, condition=condition, profile=active_profile)
         _print_factory_summary(summary)
+        if summary.stopped_reason == "consecutive_solver_errors":
+            raise SystemExit(1)
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
         console.print(f"[red]Error: {_escape_markup(str(e))}[/red]")
         raise SystemExit(1) from None
