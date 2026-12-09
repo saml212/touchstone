@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from touchstone.generate.generator import _publish
+from touchstone.gate.record import _publish
 from touchstone.ledger import (
     author_key,
     canonical_job_key,
