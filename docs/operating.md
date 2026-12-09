@@ -1,0 +1,102 @@
+# Operating Touchstone
+
+This page is for an agent (or a person) who has an environment and needs a benchmark out
+of it. [`AGENTS.md`](../AGENTS.md) is for changing Touchstone itself.
+
+## Before you start
+
+- An environment directory with a `Dockerfile`, or a pack that ships one
+  ([environments.md](environments.md), [packs.md](packs.md)).
+- A Docker daemon, or a backend configured in `touchstone.toml`
+  ([backends.md](backends.md)).
+- Credentials for one authoring agent, set the way Harbor expects them for that agent.
+- For the solver filter, credentials for the solver too.
+
+## The loop
+
+1. **Survey.** Run stage 1 alone so you can read the plan before paying for authoring.
+
+       touchstone survey -e ./env -a <agent> -m <model> -o survey.json
+
+2. **Check `survey.json`.** It holds `shape` (`code` or `service`), `internals` (paths
+   deleted from the student's image for the service shape), and `jobs`. Read the jobs.
+   Each should be real work on this system with a result a test can check. Delete jobs
+   that are trivia, duplicates, or depend on something the student cannot reach. If most
+   jobs are weak, fix the environment or the pack's `survey.md` and survey again.
+
+3. **Generate.** Author, fence, and gate from the survey you checked.
+
+       touchstone generate -e ./env -o ./tasks -a <agent> -m <model> \
+         --survey survey.json -n 5 --solver-agent <solver> --solver-model <solver-model>
+
+   Start small (`-n 2` to `-n 5`). Add `--failed-dir ./rejected` to keep dropped tasks for
+   reading; without it they are deleted. A first pass with `--no-solver` checks that tasks
+   are sound before you spend solver runs on difficulty.
+
+4. **Inspect.** `touchstone inspect ./tasks` prints each kept task's checks, solve rates,
+   and an indicative expert-time band. It reads files only.
+
+5. **Re-gate with a stronger solver.** A task that exceeds the pass bar is dropped, so
+   gate a copy when you only want the solve rate:
+
+       cp -R ./tasks ./tasks-regate
+       touchstone gate ./tasks-regate/* --solver-agent <agent> --solver-model <stronger-model>
+
+   Each solver adds one entry to `solve_rates` in `task.toml`.
+
+6. **Repeat** from step 3 with more jobs until you have the tasks you need.
+
+Reruns are cheap. The ledger skips any survey, authoring run, or gate whose inputs have
+not changed and prints `(ledger hit)`.
+
+## Reading drop reasons
+
+Every drop prints one reason and the Harbor job directory that showed it. Open that job's
+trial logs before changing anything.
+
+| Reason starts with | What it means | What to do |
+|---|---|---|
+| `solution/solve.sh is missing` or `is empty` | The author did not finish. | Author the job again. |
+| `oracle exited N` or `oracle scored` below 1 | The reference solution does not pass its own test. | Usually a broken task. Read the verifier log; re-author. |
+| `nop scored` above 0 | Doing nothing passes. | The test checks too little. Re-author. |
+| `wrong.sh scored` above 0 | The tempting wrong answer passes. | The test is too loose. Re-author. |
+| `replaced tools scored` | The generic cheat passed. | The verifier trusts something the student controls. Re-author. |
+| `the test accepts a wrong solution: <mutants>` | A mutant passed. | Same: the test misses a fault it should catch. |
+| `only K of N mutants ran to the end` | Too few mutants proved anything. | Mutants crash or the author wrote too few. Re-author. |
+| `the test rejects a correct solution: alternate.sh` | A different correct approach fails. | The test is tied to one implementation. Re-author. |
+| `flaky: the reference solution scored 1 in K of N stress runs` | The verdict depends on luck. | Timing or ordering in the test or environment. Re-author, or fix the environment. |
+| `too easy: <solver> passed` | The solver beat the pass bar. | Expected for some tasks. Use harder jobs, not a weaker bar. |
+| `solver raised` or `solver graded only` | The solver did not run cleanly. | An infrastructure or credentials problem, not a verdict. Fix it and gate again. |
+| a lint rule name and file | A pack lint rule found something. | Fix what the rule names, or the rule. |
+
+Errors that mention the backend, Docker, or credentials are not drops. The task directory
+stays and nothing is recorded as a verdict; fix the cause and rerun.
+
+## When to stop
+
+- **Enough kept tasks.** You have the number you set out to make, and `inspect` shows
+  solve rates at or below the bar for the solver you care about.
+- **The yield has gone flat.** Two rounds in a row keep nothing, or drop for the same
+  reason. More runs will not help; change the input. Weak jobs point at the survey or the
+  pack's `survey.md`; loose tests point at `author.md`; flaky runs point at the
+  environment.
+- **Everything is too easy.** The environment has no hard work left at this solver's
+  level. Add depth to the environment before generating more.
+
+Do not lower thresholds to raise the yield. They are in
+[`touchstone/policy.py`](../touchstone/policy.py), each with its reason, and non-default
+values are recorded in every task.
+
+## How long it takes
+
+Rough figures; they depend on the environment's build time and the models.
+
+- Gate smoke test on the example task, no model calls: about 3 minutes on a laptop.
+- Survey: one agent run, usually 5 to 20 minutes.
+- Authoring: one agent run per task, usually 10 to 40 minutes each.
+- Gate without a solver: 10 to 30 container runs per task.
+- Solver filter: up to three solver runs per task. A task worth keeping often takes the
+  solver 25 minutes or more per run, so budget hours for a batch.
+- Ephemeral cloud VMs add boot time to every run. On EC2 the smoke test took 40 minutes
+  where local Docker took under 3. See [backends.md](backends.md) for the long-lived host
+  option.

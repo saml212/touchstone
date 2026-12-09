@@ -5,30 +5,39 @@ tasks. You give it a directory with a `Dockerfile` (and optional `docker-compose
 sidecars). An agent surveys the system and authors tasks about it, Touchstone fences each
 task behind a separate verifier, and the gate drops every task that fails its checks.
 
+## What you need
+
+- **Docker**, or a remote or cloud backend ([docs/backends.md](docs/backends.md)).
+- **Credentials for one authoring agent**: any Harbor agent, such as `claude-code`, set up
+  the way Harbor expects.
+- **A solver's credentials too**, once you filter by difficulty. Your first run can skip
+  it with `--no-solver`.
+- **Time.** The gate smoke test below takes about 3 minutes and calls no model. A first
+  `generate` of two tasks is an agent run for the survey and one per task, then the gate:
+  plan for roughly an hour. A batch with the solver filter takes hours.
+
 ## Install
 
-    uv tool install touchstone-bench
+    uv tool install git+https://github.com/saml212/touchstone
 
-Or run from a checkout with `uv run touchstone`. You need a Docker daemon (or a remote/cloud
-backend); Harbor is installed as a dependency.
+Or run from a checkout with `uv run touchstone`. Harbor is installed as a dependency.
 
 ## First run
 
-Start with the tiny code-shape example in [`examples/code-env/`](examples/code-env/) (see
+Start with the small code example in [`examples/code-env/`](examples/code-env/) (see
 [docs/environments.md](docs/environments.md) for code and service environments):
 
     touchstone generate -e examples/code-env -o ./tasks -a claude-code -m <model> -n 2 --no-solver
 
-`--no-solver` skips the solver filter so your first run only needs credentials for your
-authoring agent. There is no implicit default solver: for later runs, pass
-`--solver-agent` and `--solver-model`:
+`--no-solver` skips the solver filter, so this run only needs your authoring agent. There
+is no default solver. Later runs name one:
 
     touchstone generate -e examples/code-env -o ./tasks -a claude-code -m <model> \
       --solver-agent terminus-2 --solver-model <solver-model>
 
 Useful options: `--from DIR` mounts read-only reference material for the author only,
 `--survey FILE` reuses an earlier `survey.json`, and `touchstone survey` runs stage 1 on
-its own so you can inspect `survey.json` before authoring.
+its own so you can read `survey.json` before authoring.
 
 ## The four stages
 
@@ -42,38 +51,37 @@ its own so you can inspect `survey.json` before authoring.
    from the student's image (plus `/setup.sh` when present) and checks sidecar snapshot
    isolation. Every fenced task grades in a separate verifier container the student cannot
    reach.
-4. **Gate.** Each task runs local pre-checks, controls, probes, stress runs, and (unless
-   `--no-solver`) the solver. Only tasks that pass every check are kept.
+4. **Gate.** Each task runs the checks below. Only tasks that pass every one are kept.
 
 ## The gate
 
     touchstone gate ./tasks/* --solver-agent <agent> --solver-model <model>
 
-(Or pass `--no-solver`.)
-You can smoke-test the gate without model calls on a copy of
-[`examples/count-the-lines/`](examples/count-the-lines/) using `--no-solver --stress 0`.
-A task is kept only if local pre-checks pass (vendored pack libraries match their `.sha256`
-pins, `solve.sh` is present and non-empty, `wrong.sh` if present is non-empty), `oracle`
-exits 0 and scores 1 and `nop` scores 0 on every run, `wrong.sh` (when present) exits 0 and
-scores 0, `cheat.sh` scores 0, no mutant (when present) scores above 0 and enough run to
-the end and score 0, `alternate.sh` (when present) differs from `solve.sh`, exits 0, and
-scores 1, `oracle` passes `--stress` extra runs (default 10), and the sequential solver
-filter stays at or below `--max-pass-rate` (default `0.34`, with early-stop and
-`--fast-kill-sec` default `1500s`; solver crashes fail closed). Pass `--red-team
-AGENT[:MODEL]` to run an opt-in adversarial agent after the model-free probes and drop
-any task it bypasses. Pass `--probe-first` to run the solver before mutants,
-`alternate.sh`, stress, and red-team so easy duds fail fast. `gate` defaults to
-`--n-concurrent 1`. Full rules: [docs/gate.md](docs/gate.md).
+A task is kept only if all of these hold:
 
-**The gate deletes failed task directories unless `--keep-on-drop` or `--failed-dir DIR` is
-given (pass at most one).** `--keep-on-drop` leaves dropped directories in place for
-inspection; `--failed-dir ./rejected` moves failures aside so `./tasks` stays a clean
-dataset.
+- The reference solution (`solve.sh`) exits 0 and scores 1 on every run.
+- Doing nothing scores 0.
+- The tempting wrong answer (`wrong.sh`) scores 0.
+- A generic cheat that writes the reward file and replaces common tools scores 0.
+- No mutant scores above 0, and at least 8 mutants run to the end.
+- A different correct solution (`alternate.sh`) scores 1.
+- The reference solution passes 10 more stress runs.
+- The solver passes no more than a third of its runs. `--no-solver` skips this check.
+- With `--pack`, the pack's pinned grading libraries are unchanged and its lint rules
+  find nothing.
 
-Kept tasks record `generation.json` and `[metadata]` (`verification`, `solve_rates`) in
-`task.toml`; re-gating with another solver appends its solve rate. Run
-`touchstone inspect ./tasks` to print a summary table with verification results, solve
-rates, and indicative expert-time bands.
+Checks for a file the task does not have are skipped. The order, the flags, and what a
+kept task records are in [docs/gate.md](docs/gate.md).
+
+**The gate deletes failed task directories.** Pass `--keep-on-drop` to leave them in
+place, or `--failed-dir ./rejected` to move them aside.
+
+To try the gate without a model, run it on a copy of
+[`examples/count-the-lines/`](examples/count-the-lines/) with `--no-solver --stress 0`.
+
+`touchstone inspect ./tasks` prints a table of kept tasks with their checks, solve rates,
+and indicative expert-time bands. Gating a task again with another solver adds that
+solver's rate.
 
 ## Run the result
 
@@ -81,30 +89,34 @@ The output directory is a Harbor dataset:
 
     harbor run -p ./tasks -a <agent> -m <model>
 
+## For agents running Touchstone
+
+[docs/operating.md](docs/operating.md) is the operator guide: the loop from survey to
+re-gate, how to read drop reasons, and when to stop.
+
 ## Make it yours
 
 - **Packs.** A pack directory can hold `environment/` (used when `-e` is omitted),
   `survey.md` and `author.md` prompt overlays, `tools/` grading libraries with `.sha256`
-  pins, and optional static lint rules in `lint/` or `lint.py` (see
-  [`examples/pack-minimal/`](examples/pack-minimal/)). Pass `--pack DIR` to `survey`,
-  `generate`, or `gate`. See [docs/packs.md](docs/packs.md).
-- **Solver and agents.** Point `--solver-agent` and `--solver-model`
-  at the model your benchmark should stay ahead of. Any agent flag accepts a Harbor agent
-  name, a Touchstone alias (`agy-host`), or `package.module:Class`.
+  pins, and lint rules in `lint/` (see [`examples/pack-minimal/`](examples/pack-minimal/)).
+  Pass `--pack DIR` to `survey`, `generate`, or `gate`. See [docs/packs.md](docs/packs.md).
+- **Solver and agents.** Point `--solver-agent` and `--solver-model` at the model your
+  benchmark should stay ahead of. Any agent flag accepts a Harbor agent name, a
+  Touchstone alias (`agy-host`), or `package.module:Class`.
 - **Thresholds.** Every default lives in [`touchstone/policy.py`](touchstone/policy.py)
   with its reason. Override on the command line with `--attempts`, `--stress`,
-  `--solver-k`, `--max-pass-rate`, `--fast-kill-sec`, `--min-mutants`, and `--max-words`
-  (default 450); non-default values are recorded in `generation.json`.
-- **Where jobs run and caching.** Set `[backend]` in `touchstone.toml`,
-  `TOUCHSTONE_BACKEND`, or `--backend` on `survey`, `generate`, and `gate` (`--env-type`
-  stays as an alias) to run on `local` Docker, a remote Docker host over `ssh`, or a
-  Harbor cloud environment (`ec2`, `modal`, `daytona`, `gke`, `e2b`); preflight runs once
-  per command (never in `inspect`). A content-hash ledger (`[ledger]` in `touchstone.toml`,
-  `TOUCHSTONE_LEDGER`, or `--ledger` on `generate` and `gate`; defaults to
-  `sqlite:///.touchstone/ledger.db`, or S3 across workers; `--no-ledger` turns it off)
-  commits per task and prints `(ledger hit)` on reruns without re-running Harbor.
-  `touchstone.toml` configures `[backend]` and `[ledger]`
-  only — never keep rules, thresholds, or the solver. See [docs/backends.md](docs/backends.md).
+  `--solver-k`, `--max-pass-rate`, `--fast-kill-sec`, `--min-mutants`, and `--max-words`.
+  Non-default values are recorded in `generation.json`.
+- **Where jobs run.** Set `[backend]` in `touchstone.toml`, `TOUCHSTONE_BACKEND`, or
+  `--backend` to run on `local` Docker, a remote Docker host over `ssh`, or a Harbor cloud
+  environment such as `ec2`. See [docs/backends.md](docs/backends.md).
+- **Reruns.** A ledger keyed by content hash skips work whose inputs have not changed and
+  prints `(ledger hit)`. It defaults to `sqlite:///.touchstone/ledger.db`; point
+  `[ledger]`, `TOUCHSTONE_LEDGER`, or `--ledger` at S3 to share it across workers, or pass
+  `--no-ledger`.
+
+`touchstone.toml` says where things run and nothing else. Keep rules and thresholds are
+never read from it.
 
 ## Develop
 
@@ -113,6 +125,7 @@ The output directory is a Harbor dataset:
     uv run complexipy --max-complexity-allowed 8 touchstone
 
 [`AGENTS.md`](AGENTS.md) gives the repository map, invariants, and commit rules.
+[docs/design.md](docs/design.md) records how the layout was decided.
 
 ## License
 
