@@ -53,8 +53,7 @@ REQUIRED = (
 EMPTY = hashlib.sha256(b"").hexdigest()
 # Gate runs each control this many times; one flaky pass or fail drops the task.
 ATTEMPTS = 2
-# The cheap solver: a task it passes on every one of SOLVER_K runs is too easy to sell.
-SOLVER = AgentConfig(name="terminus-2", model_name="deepseek/deepseek-v4-pro")
+# Default number of solver runs per task when a solver is configured.
 SOLVER_K = 3
 # The least time a student gets, whatever the teacher wrote in task.toml.
 MIN_AGENT_SEC = 1800.0

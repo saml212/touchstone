@@ -33,10 +33,14 @@ def _report(verdicts: dict[Path, dict[str, Any]]) -> None:
 
 
 SolverAgent = Annotated[
-    str, Option("--solver-agent", help="Agent for the cheap-solver filter.")
+    str | None,
+    Option(
+        "--solver-agent",
+        help="Agent for the solver filter (required unless --no-solver).",
+    ),
 ]
 SolverModel = Annotated[
-    str | None, Option("--solver-model", help="Model for the cheap-solver filter.")
+    str | None, Option("--solver-model", help="Model for the solver filter.")
 ]
 SolverK = Annotated[
     int,
@@ -52,7 +56,7 @@ Stress = Annotated[
 ]
 NoSolver = Annotated[
     bool,
-    Option("--no-solver", help="Skip the cheap-solver filter (no model calls)."),
+    Option("--no-solver", help="Skip the solver filter (no model calls)."),
 ]
 Pack = Annotated[
     Path | None,
@@ -63,15 +67,20 @@ Pack = Annotated[
 ]
 
 
-def _solver(skip: bool, agent: str, model: str | None) -> AgentConfig | None:
+def _solver(
+    skip: bool, agent: str | None, model: str | None
+) -> AgentConfig | None:
     if skip:
         return None
-    resolved_model = (
-        gen.SOLVER.model_name
-        if model is None and agent == gen.SOLVER.name
-        else (model or None)
-    )
-    return gen.agent_config(agent, resolved_model)
+    if not agent:
+        raise ValueError(
+            "pass --solver-agent (and --solver-model), or pass --no-solver"
+        )
+    if not model and agent not in gen.AGENT_ALIASES:
+        raise ValueError(
+            f"--solver-agent {agent} requires --solver-model (or pass --no-solver)"
+        )
+    return gen.agent_config(agent, model or None)
 
 
 RULE_LABEL = "Rule (for your test; see when it may appear in instruction.md)"
@@ -232,7 +241,7 @@ def generate(
         int,
         Option("--attempts", min=1, help="Times the gate runs each control."),
     ] = gen.ATTEMPTS,
-    solver_agent: SolverAgent = gen.SOLVER.name or "",
+    solver_agent: SolverAgent = None,
     solver_model: SolverModel = None,
     solver_k: SolverK = gen.SOLVER_K,
     no_solver: NoSolver = False,
@@ -290,7 +299,7 @@ def gate(
         int,
         Option("--attempts", min=1, help="Times the gate runs each control."),
     ] = gen.ATTEMPTS,
-    solver_agent: SolverAgent = gen.SOLVER.name or "",
+    solver_agent: SolverAgent = None,
     solver_model: SolverModel = None,
     solver_k: SolverK = gen.SOLVER_K,
     no_solver: NoSolver = False,
@@ -300,9 +309,9 @@ def gate(
     """Keep each task only if, in every run, oracle scores 1, nop scores 0, the wrong
     attempt and every mutant exit 0 and score 0, the generic cheat scores 0, the
     alternate solution scores 1, the reference solution passes the stress runs, and the
-    cheap solver does not pass it on every run; delete the rest."""
-    solver = _solver(no_solver, solver_agent, solver_model)
+    solver does not exceed the pass bar; delete the rest."""
     try:
+        solver = _solver(no_solver, solver_agent, solver_model)
         _report(
             run_async(
                 gen.gate(
