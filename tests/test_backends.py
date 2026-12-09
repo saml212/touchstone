@@ -898,6 +898,49 @@ class TestRemoteSSHBackend:
         forwarded = resolve_forwarded_env(agents, extra_names=("EXTRA_FLAG",), environ=env)
         assert forwarded == {"ANTHROPIC_API_KEY": "sk-ant-secret", "EXTRA_FLAG": "yes"}
 
+        # Claude Code with ANTHROPIC_AUTH_TOKEN and custom base URL.
+        auth_token_env = {
+            "ANTHROPIC_AUTH_TOKEN": "tok-ant-proxy",
+            "ANTHROPIC_BASE_URL": "https://proxy.example/anthropic",
+            "OPENAI_API_KEY": "sk-openai-unused",
+        }
+        assert resolve_forwarded_env(agents, environ=auth_token_env) == {
+            "ANTHROPIC_AUTH_TOKEN": "tok-ant-proxy",
+            "ANTHROPIC_BASE_URL": "https://proxy.example/anthropic",
+        }
+
+        # Terminus-2 with DeepSeek forwards only DeepSeek vars, not OpenAI.
+        ds_env = {
+            "DEEPSEEK_API_KEY": "sk-ds",
+            "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
+            "OPENAI_API_KEY": "sk-openai-unused",
+        }
+        ds_agents = [AgentConfig(name="terminus-2", model_name="deepseek/deepseek-v4-pro")]
+        assert resolve_forwarded_env(ds_agents, environ=ds_env) == {
+            "DEEPSEEK_API_KEY": "sk-ds",
+            "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
+        }
+
+        # Codex forwards CODEX_API_KEY + OPENAI_BASE_URL.
+        codex_env = {
+            "CODEX_API_KEY": "sk-codex",
+            "OPENAI_BASE_URL": "https://oai.example/v1",
+            "ANTHROPIC_API_KEY": "sk-ant-unused",
+        }
+        assert resolve_forwarded_env(
+            [AgentConfig(name="codex", model_name="openai/o4-mini")],
+            environ=codex_env,
+        ) == {"CODEX_API_KEY": "sk-codex", "OPENAI_BASE_URL": "https://oai.example/v1"}
+
+        # Custom import_path agent with provider alias google -> gemini.
+        custom_agents = [
+            AgentConfig(import_path="custom.pkg:MyAgent", model_name="google/gemini-2.5-pro")
+        ]
+        assert resolve_forwarded_env(
+            custom_agents,
+            environ={"GEMINI_API_KEY": "sk-gem", "OPENAI_API_KEY": "unused"},
+        ) == {"GEMINI_API_KEY": "sk-gem"}
+
         # Oracle and nop need no model API keys.
         no_keys = resolve_forwarded_env(
             [AgentConfig(name="oracle"), AgentConfig(name="nop")],
@@ -905,13 +948,43 @@ class TestRemoteSSHBackend:
         )
         assert no_keys == {}
 
+    def test_ssh_option_validation_and_multi_host_pool_preflight(self) -> None:
+        with pytest.raises(ValueError, match="either 'host' or 'hosts'"):
+            RemoteSSHBackend({"host": "u@a", "hosts": ["u@b"]})
+        with pytest.raises(ValueError, match="non-empty list"):
+            RemoteSSHBackend({"hosts": []})
+        with pytest.raises(ValueError, match="remote_root"):
+            RemoteSSHBackend({"host": "u@a", "remote_root": "~other/runs"})
+
+        # Mixed-architecture pool fails preflight.
+        def mixed_arch(cmd: list[str], **kw: Any) -> CommandResult:
+            host = cmd[-2]
+            arch = "linux/x86_64" if host == "u@amd64" else "linux/aarch64"
+            return CommandResult(0, stdout=f"HOME=/home/u\nARCH={arch}\n")
+
+        mixed = RemoteSSHBackend({"hosts": ["u@amd64", "u@arm64"]}, runner=_SpyRunner(mixed_arch))
+        with pytest.raises(RuntimeError, match="mixed Docker architectures"):
+            mixed.preflight()
+
+        # Uniform-architecture pool passes preflight and checks both uvx and rsync.
+        uniform_spy = _SpyRunner(
+            lambda cmd, **kw: CommandResult(0, stdout="HOME=/home/u\nARCH=linux/x86_64\n")
+        )
+        pool = RemoteSSHBackend({"hosts": ["u@ec2-1", "u@ec2-2"]}, runner=uniform_spy)
+        assert pool.name == "ssh:2-hosts"
+        pool.preflight()
+        assert pool.arch() == "linux/amd64"
+        assert len(uniform_spy.calls) == 2
+        assert "command -v rsync" in uniform_spy.calls[0]["cmd"][-1]
+        assert "command -v uvx" in uniform_spy.calls[0]["cmd"][-1]
+
     def test_preflight_extracts_home_arch_and_exports_docker_host(self) -> None:
         spy = _SpyRunner(
-            lambda cmd, **kw: CommandResult(0, stdout="HOME=/Users/sam\nARCH=linux/aarch64\n")
+            lambda cmd, **kw: CommandResult(0, stdout="HOME=/Users/dev\nARCH=linux/aarch64\n")
         )
         backend = RemoteSSHBackend(
             {
-                "host": "sam@mac-mini.ts.net",
+                "host": "user@docker-host.example",
                 "docker_host": "unix:///colima/docker.sock",
             },
             runner=spy,
@@ -919,15 +992,19 @@ class TestRemoteSSHBackend:
         backend.preflight()
         assert backend.arch() == "linux/arm64"
         cmd = spy.calls[0]["cmd"]
-        assert cmd[:6] == [
+        assert cmd[:10] == [
             "ssh",
             "-o",
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=10",
-            "sam@mac-mini.ts.net",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=3",
+            "user@docker-host.example",
         ]
-        assert "DOCKER_HOST=unix:///colima/docker.sock" in cmd[6]
+        assert "DOCKER_HOST=unix:///colima/docker.sock" in cmd[10]
 
     async def test_run_end_to_end_stages_forwards_secrets_on_stdin_and_remaps(
         self, tmp_path: Path
@@ -947,7 +1024,7 @@ class TestRemoteSSHBackend:
             {
                 "host": "sam@mac-mini",
                 "remote_root": "~/touchstone-runs",
-                "docker_host": "unix:///Volumes/1TB_SSD/pebble/.colima/lb/docker.sock",
+                "docker_host": "unix:///path/to/.colima/default/docker.sock",
             },
             runner=spy,
             environ={
@@ -980,21 +1057,25 @@ class TestRemoteSSHBackend:
 
         job_dir, job_result = await backend.run(cfg)
 
-        # Remote config paths are absolute (expanded ~) and contain no secrets.
+        # Remote paths are absolute (expanded ~), preserve task basename, and hold no secrets.
         assert "sk-ant-topsecret" not in uploaded_config["raw"]
         assert uploaded_config["data"]["jobs_dir"] == "/Users/sam/touchstone-runs/runs/j-ssh/jobs"
-        assert uploaded_config["data"]["tasks"][0]["path"].startswith(
-            "/Users/sam/touchstone-runs/runs/j-ssh/inputs/tasks/"
+        assert (
+            uploaded_config["data"]["tasks"][0]["path"]
+            == "/Users/sam/touchstone-runs/runs/j-ssh/inputs/tasks/my-task"
         )
         mounts = uploaded_config["data"]["environment"]["mounts"]
-        assert mounts[0]["source"].startswith(
-            "/Users/sam/touchstone-runs/runs/j-ssh/inputs/mounts/000-"
+        assert (
+            mounts[0]["source"]
+            == "/Users/sam/touchstone-runs/runs/j-ssh/inputs/mounts/000/material"
         )
         assert mounts[1]["source"].endswith("/scigrade.py")
 
-        # Secret forwarded ONLY on stdin, never in argv, and uses uvx harbor==0.28.0.
+        # Secret forwarded ONLY on stdin, closes stdin with </dev/null, records PID, pins harbor.
         joined_argv = shlex.join(run_call["cmd"])
         assert "uvx --from harbor==0.28.0 harbor run --config" in run_call["cmd"][-1]
+        assert "</dev/null" in run_call["cmd"][-1]
+        assert "harbor.pid" in run_call["cmd"][-1]
         assert "sk-ant-topsecret" not in joined_argv
         assert "sk-openai-should-not-forward" not in (run_call["stdin"] or "")
         assert run_call["stdin"] == "sk-ant-topsecret\n"
@@ -1012,7 +1093,90 @@ class TestRemoteSSHBackend:
         assert spy.calls[-1]["cmd"][0] == "ssh"
         assert "rm -rf /Users/sam/touchstone-runs/runs/j-ssh" in spy.calls[-1]["cmd"][-1]
 
-    async def test_run_cleans_up_remote_on_failure_and_syncs_custom_agent_src(
+    async def test_stage_tasks_batches_unique_twins_and_preserves_dot_and_duplicates(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. Batching 10 unique twin tasks uses ONE single rsync call and preserves basenames.
+        twins_root = tmp_path / "twins"
+        twin_dirs = [write_smoke_task(twins_root / f"task-m{i}") for i in range(10)]
+        spy = _SpyRunner()
+        backend = RemoteSSHBackend({"host": "ci@box", "remote_root": "/tmp/ts"}, runner=spy)
+        remote_tasks, task_map = backend._stage_tasks(
+            "ci@box",
+            [TaskConfig(path=p) for p in twin_dirs],
+            "/tmp/ts/runs/j-twins",
+        )
+        rsync_calls = [c for c in spy.calls if c["cmd"][0] == "rsync"]
+        assert len(rsync_calls) == 1
+        assert [Path(t.path).name for t in remote_tasks if t.path] == [
+            f"task-m{i}" for i in range(10)
+        ]
+        assert task_map["/tmp/ts/runs/j-twins/inputs/tasks/task-m0"] == twin_dirs[0].resolve()
+
+        # 2. Path(".") resolves to the actual directory name (not "0-").
+        dot_task = write_smoke_task(tmp_path / "dot-task")
+        monkeypatch.chdir(dot_task)
+        dot_spy = _SpyRunner()
+        dot_backend = RemoteSSHBackend({"host": "ci@box", "remote_root": "/tmp/ts"}, runner=dot_spy)
+        dot_remote, _ = dot_backend._stage_tasks(
+            "ci@box", [TaskConfig(path=Path("."))], "/tmp/ts/runs/j-dot"
+        )
+        assert str(dot_remote[0].path) == "/tmp/ts/runs/j-dot/inputs/tasks/dot-task"
+
+        # 3. Duplicate basenames stage under indexed subdirs while still preserving exact basename.
+        dup_a = write_smoke_task(tmp_path / "dir_a" / "shared-name")
+        dup_b = write_smoke_task(tmp_path / "dir_b" / "shared-name")
+        dup_spy = _SpyRunner()
+        dup_backend = RemoteSSHBackend({"host": "ci@box", "remote_root": "/tmp/ts"}, runner=dup_spy)
+        dup_remote, dup_map = dup_backend._stage_tasks(
+            "ci@box",
+            [TaskConfig(path=dup_a), TaskConfig(path=dup_b)],
+            "/tmp/ts/runs/j-dup",
+        )
+        assert [str(t.path) for t in dup_remote] == [
+            "/tmp/ts/runs/j-dup/inputs/tasks/000/shared-name",
+            "/tmp/ts/runs/j-dup/inputs/tasks/001/shared-name",
+        ]
+        assert [Path(t.path).name for t in dup_remote if t.path] == ["shared-name", "shared-name"]
+        assert dup_map["/tmp/ts/runs/j-dup/inputs/tasks/000/shared-name"] == dup_a.resolve()
+        assert dup_map["/tmp/ts/runs/j-dup/inputs/tasks/001/shared-name"] == dup_b.resolve()
+
+    async def test_multi_host_pool_spreads_runs_across_hosts(self, tmp_path: Path) -> None:
+        task_dir = write_smoke_task(tmp_path / "pool-task")
+        hosts_used: list[str] = []
+
+        def pool_handler(cmd: list[str], stdin: str | None = None, **kw: Any) -> CommandResult:
+            if cmd[0] == "ssh":
+                host, script = cmd[-2], cmd[-1]
+                if "ARCH=" in script:
+                    return CommandResult(0, stdout="HOME=/home/ubuntu\nARCH=linux/x86_64\n")
+                if "harbor run --config" in script:
+                    hosts_used.append(host)
+                return CommandResult(0)
+            if cmd[0] == "rsync" and "/jobs/" in cmd[-2]:
+                local_dest = Path(cmd[-1].rstrip("/"))
+                local_dest.mkdir(parents=True, exist_ok=True)
+                job_res = _fake_job_result([])
+                (local_dest / "result.json").write_text(
+                    job_res.model_dump_json(exclude={"trial_results"})
+                )
+            return CommandResult(0)
+
+        backend = RemoteSSHBackend(
+            {"hosts": ["ubuntu@ec2-1", "ubuntu@ec2-2"], "remote_root": "/tmp/ts"},
+            runner=_SpyRunner(pool_handler),
+        )
+        for i in range(4):
+            cfg = JobConfig(
+                job_name=f"j-pool-{i}",
+                jobs_dir=tmp_path / "jobs",
+                agents=[AgentConfig(name="oracle")],
+                tasks=[TaskConfig(path=task_dir)],
+            )
+            await backend.run(cfg)
+        assert hosts_used == ["ubuntu@ec2-1", "ubuntu@ec2-2", "ubuntu@ec2-1", "ubuntu@ec2-2"]
+
+    async def test_run_failure_pulls_logs_uses_per_run_src_and_respects_keep_remote(
         self, tmp_path: Path
     ) -> None:
         task_dir = write_smoke_task(tmp_path / "t1")
@@ -1032,20 +1196,104 @@ class TestRemoteSSHBackend:
             agents=[AgentConfig(import_path="touchstone.agents.agy_host:AgyHost")],
             tasks=[TaskConfig(path=task_dir)],
         )
-        with pytest.raises(RuntimeError, match="remote boom"):
+        with pytest.raises(RuntimeError, match="remote boom.*logs pulled to"):
             await backend.run(cfg)
 
-        # touchstone-src was synced with --with flag.
+        # Per-run touchstone-src (not shared root) and remote agy check were injected.
         harbor_cmds = [
             c["cmd"][-1]
             for c in spy.calls
             if c["cmd"][0] == "ssh" and "harbor run --config" in c["cmd"][-1]
         ]
         assert len(harbor_cmds) == 1
-        assert "--with /tmp/ts/touchstone-src" in harbor_cmds[0]
+        assert "--with /tmp/ts/runs/j-fail/touchstone-src" in harbor_cmds[0]
+        assert "command -v agy" in harbor_cmds[0]
 
-        # Cleanup still ran in finally.
-        assert "rm -rf /tmp/ts/runs/j-fail" in spy.calls[-1]["cmd"][-1]
+        # Termination + log pull ran BEFORE remote cleanup.
+        kill_idx = next(
+            i
+            for i, c in enumerate(spy.calls)
+            if c["cmd"][0] == "ssh" and "kill -TERM" in c["cmd"][-1]
+        )
+        pull_idx = next(
+            i
+            for i, c in enumerate(spy.calls)
+            if c["cmd"][0] == "rsync" and "/jobs/j-fail/" in c["cmd"][-2]
+        )
+        rm_idx = next(
+            i
+            for i, c in enumerate(spy.calls)
+            if c["cmd"][0] == "ssh" and "rm -rf /tmp/ts/runs/j-fail" in c["cmd"][-1]
+        )
+        assert kill_idx < pull_idx < rm_idx
+
+        # If log pull fails (or keep_remote_on_error=True), remote run_dir is preserved.
+        def pull_fails_runner(cmd: list[str], **kw: Any) -> CommandResult:
+            if cmd[0] == "ssh" and "harbor run --config" in cmd[-1]:
+                return CommandResult(1, stderr="remote boom")
+            if cmd[0] == "rsync" and "/jobs/" in cmd[-2]:
+                return CommandResult(1, stderr="pull failed")
+            return CommandResult(0)
+
+        keep_spy = _SpyRunner(pull_fails_runner)
+        keep_backend = RemoteSSHBackend(
+            {"host": "ci@box", "remote_root": "/tmp/ts"},
+            runner=keep_spy,
+        )
+        with pytest.raises(
+            RuntimeError, match="remote run preserved at ci@box:/tmp/ts/runs/j-keep"
+        ):
+            await keep_backend.run(
+                JobConfig(
+                    job_name="j-keep",
+                    jobs_dir=tmp_path / "jobs",
+                    agents=[AgentConfig(name="oracle")],
+                    tasks=[TaskConfig(path=task_dir)],
+                )
+            )
+        assert not any(
+            c["cmd"][0] == "ssh" and "rm -rf" in c["cmd"][-1] for c in keep_spy.calls
+        )
+
+    async def test_run_cancellation_terminates_remote_pid(self, tmp_path: Path) -> None:
+        import threading
+
+        task_dir = write_smoke_task(tmp_path / "t-cancel")
+        entered_harbor = threading.Event()
+        release_harbor = threading.Event()
+
+        def blocking_runner(cmd: list[str], **kw: Any) -> CommandResult:
+            if cmd[0] == "ssh" and "harbor run --config" in cmd[-1]:
+                entered_harbor.set()
+                release_harbor.wait(timeout=5.0)
+                return CommandResult(143, stderr="terminated")
+            return CommandResult(0)
+
+        spy = _SpyRunner(blocking_runner)
+        backend = RemoteSSHBackend({"host": "ci@box", "remote_root": "/tmp/ts"}, runner=spy)
+        task = asyncio.create_task(
+            backend.run(
+                JobConfig(
+                    job_name="j-cancel",
+                    jobs_dir=tmp_path / "jobs",
+                    agents=[AgentConfig(name="oracle")],
+                    tasks=[TaskConfig(path=task_dir)],
+                )
+            )
+        )
+        for _ in range(100):
+            if entered_harbor.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered_harbor.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release_harbor.set()
+        assert any(
+            c["cmd"][0] == "ssh" and "kill -TERM" in c["cmd"][-1] and "j-cancel" in c["cmd"][-1]
+            for c in spy.calls
+        )
 
 
 class TestBackendCheck:

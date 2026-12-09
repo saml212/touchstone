@@ -10,6 +10,7 @@ from harbor.environments.factory import EnvironmentFactory
 from harbor.models.environment_type import EnvironmentType
 from harbor.models.trial.config import EnvironmentConfig
 
+from touchstone.backends import RemoteSSHBackend
 from touchstone.settings import load_settings
 
 DOCS_BACKENDS = Path(__file__).resolve().parents[1] / "docs" / "backends.md"
@@ -18,7 +19,7 @@ DOCS_BACKENDS = Path(__file__).resolve().parents[1] / "docs" / "backends.md"
 def test_documented_toml_examples_load_cleanly(tmp_path: Path) -> None:
     text = DOCS_BACKENDS.read_text(encoding="utf-8")
     toml_blocks = re.findall(r"```toml\n(.*?)```", text, flags=re.DOTALL)
-    assert len(toml_blocks) == 3
+    assert len(toml_blocks) == 4
 
     seen_backends: list[str] = []
     parsed_settings = []
@@ -28,9 +29,12 @@ def test_documented_toml_examples_load_cleanly(tmp_path: Path) -> None:
         settings = load_settings(config_path=cfg_file, env={})
         seen_backends.append(settings.backend)
         parsed_settings.append(settings)
-    assert seen_backends == ["local", "ssh", "ec2"]
+    assert seen_backends == ["local", "ssh", "ssh", "ec2"]
 
-    ec2_opts = parsed_settings[2].options_for("ec2")
+    ssh_pool = RemoteSSHBackend(parsed_settings[2].options_for("ssh"))
+    assert len(ssh_pool.hosts) == 2
+
+    ec2_opts = parsed_settings[3].options_for("ec2")
     EnvironmentFactory.validate_options(
         EnvironmentConfig(type=EnvironmentType.EC2, kwargs=ec2_opts)
     )

@@ -8,11 +8,25 @@ Precedence: CLI flag > `TOUCHSTONE_BACKEND` / `TOUCHSTONE_LEDGER` > `touchstone.
 
 ## Backends
 
-- **`local`**: Runs Harbor's Docker environment on this machine (Linux Docker, Docker Desktop, or Colima). If `[backend.local] docker_host` is set, it applies only when `DOCKER_HOST` is unset in the environment.
-- **`ssh`**: Runs one Harbor job at a time on a remote Docker host (for example a Mac mini over SSH or Tailscale). Touchstone rsyncs task directories and mount sources to the host, rewrites paths in `JobConfig`, runs `harbor==0.28.0` remotely via `uvx`, forwards only the model API keys needed by the job's agents over stdin, pulls the job directory back, and remaps trial paths to local paths. (`DOCKER_HOST=ssh://` is not used because remote daemons resolve bind mounts on the wrong filesystem and cannot reach non-default Colima sockets.)
-- **Harbor environment types (`ec2`, `modal`, `daytona`, `e2b`, `gke`, `podman`, `apple-container`, ...)**: Passes `[backend.<type>]` options through to Harbor after validating them with `EnvironmentFactory.validate_options`. Because Harbor's cloud providers turn host bind mounts into empty directories, any job with bind mounts (such as `/privileged/*` during authoring) is wrapped in `PrivilegedUploadEnvironment`, which uploads the local files after container start and marks read-only targets non-writable.
-  - On `ec2`, default instance types (`m7i-flex.large`) are `linux/amd64`, which verifies tasks on x86-64. `launch_mode = "attach"` is rejected when `n_concurrent_trials > 1` because concurrent trials share `/logs/*` on the attached host; use `launch_mode = "ephemeral"` or `backend = "ssh"` for concurrent runs.
-  - Fenced tasks use Harbor's `separate` verifier mode, which starts a second environment for `tests/`. On ephemeral EC2, pre-baking Docker into the AMI (`bootstrap_docker = false`) avoids repeating Docker installation on every VM.
+- **`local`**: Runs Harbor's Docker environment on this machine (Linux Docker, Docker Desktop, or Colima). If `[backend.local] docker_host` is set, it applies only when `DOCKER_HOST` is unset in the environment, using a refcounted guard safe for concurrent in-process jobs.
+- **`ssh`** *(recommended for remote boxes and AWS at scale)*: Runs Harbor jobs on one or more long-lived remote Docker hosts (a Mac mini over SSH/Tailscale, or one or more long-lived `linux/amd64` EC2 Docker instances). Touchstone stages tasks in a single batched `rsync` (preserving exact task directory names), rewrites paths in `JobConfig`, runs the matching Harbor version remotely via `uvx`, forwards only the model API keys resolved by Harbor over stdin (with `</dev/null` on `harbor run`), pulls results back, and remaps trial paths to local paths.
+  - Set `host = "user@box"` for a single host or `hosts = ["ubuntu@ec2-1", "ubuntu@ec2-2"]` for a host pool; concurrent jobs spread across the least-loaded host (round-robin on ties), and `preflight()` verifies that every host in the pool shares the same Docker architecture.
+  - (`DOCKER_HOST=ssh://` is not used because remote daemons resolve bind mounts on the wrong filesystem and cannot reach non-default Colima sockets.)
+- **Harbor environment types (`ec2`, `modal`, `daytona`, `e2b`, `gke`, `podman`, `apple-container`, ...)**: Passes `[backend.<type>]` options through to Harbor after validating them with `EnvironmentFactory.validate_options` and `EnvironmentFactory.validate_resource_policies`. Because Harbor's cloud providers turn host bind mounts into empty directories, any job with bind mounts (such as `/privileged/*` during survey/author) is wrapped in `PrivilegedUploadEnvironment`, which creates `/privileged/*`, uploads local files after container start, and marks read-only targets non-writable as `root`.
+  - **Agent compatibility:** `agy-host` drives a host-local `agy` binary against Docker (`docker ps` / `docker exec`), so it works only with `local` Docker or `ssh` to a Docker host with `agy` installed. `podman`, `apple-container`, and cloud backends use Harbor's in-container agents (`claude-code`, `codex`, `terminus-2`, `oracle`, `nop`).
+
+## AWS at scale: long-lived EC2 hosts over `ssh` vs. ephemeral `ec2`
+
+Use **one or more long-lived EC2 Docker hosts over `ssh`** as the primary AWS path for `generate` and `gate` at scale:
+
+- **Warm Docker layer cache & sub-second container starts:** All seven sequential `gate()` phases (`oracle`, `nop`, `wrong`, `cheat`, `mutants`, `alternate`, `stress`, `solver`) reuse cached layers and start containers in milliseconds.
+- **No per-trial VM explosion or orphan leaks:** A long-lived host pool (e.g., `m7i.4xlarge` or `c7i.4xlarge` instances reached over SSH or Tailscale/SSM) runs `linux/amd64` containers with predictable cost and zero leaked VMs when a controller stops.
+
+Keep Harbor's **ephemeral `ec2`** backend as an opt-in path when you specifically need per-trial VM isolation:
+
+- Because fenced tasks set `verifier.environment_mode = "separate"`, ephemeral `ec2` launches **two** EC2 VMs per trial — roughly **660 VMs for a 10-task gate** across all phases — incurring repeated `instance_status_ok` boot waits, cold `docker compose build`s with no layer cache, and vCPU quota pressure.
+- If the local controller process crashes or is killed before `stop(delete=True)`, ephemeral instances can remain running. Tag ephemeral instances (`tags = { touchstone = "ephemeral" }`) and run an AWS scheduled reaper (e.g. Lambda/EventBridge terminating tagged instances older than your max trial duration) if you use ephemeral `ec2`.
+- Pre-baking Docker into the AMI (`bootstrap_docker = false`) avoids repeating Docker installation on every VM. `launch_mode = "attach"` is rejected when `n_concurrent_trials > 1` because concurrent trials share `/logs/*` on the attached host.
 
 ## Configuration examples
 
@@ -24,14 +38,14 @@ active = "local"
 
 [backend.local]
 # Optional on Linux or default Docker sockets; used only when $DOCKER_HOST is unset.
-docker_host = "unix:///Volumes/1TB_SSD/pebble/.colima/lb/docker.sock"
+docker_host = "unix:///path/to/.colima/default/docker.sock"
 delete = true
 
 [ledger]
 url = "sqlite:///.touchstone/ledger.db"
 ```
 
-### Mac mini over SSH / Tailscale
+### Remote Docker host over SSH / Tailscale (single host)
 
 Prerequisites on the remote host: OpenSSH server, `rsync`, `uv` (providing `uvx`), and a running Docker or Colima daemon.
 
@@ -40,10 +54,10 @@ Prerequisites on the remote host: OpenSSH server, `rsync`, `uv` (providing `uvx`
 active = "ssh"
 
 [backend.ssh]
-host = "sam@mac-mini.tail1234.ts.net"
+host = "user@docker-host.example"
 remote_root = "~/touchstone-runs"
 # Optional: set when Docker runs on a non-default socket such as a named Colima profile.
-docker_host = "unix:///Volumes/1TB_SSD/pebble/.colima/lb/docker.sock"
+docker_host = "unix:///path/to/.colima/default/docker.sock"
 # Optional extra env var names to forward over stdin (model API keys are auto-detected).
 forward_env = []
 delete = true
@@ -52,7 +66,29 @@ delete = true
 url = "sqlite:///.touchstone/ledger.db"
 ```
 
-### AWS EC2 (`linux/amd64`)
+### AWS EC2 host pool over `ssh` (recommended for AWS at scale, `linux/amd64`)
+
+Provision one or more long-lived Ubuntu `x86_64` EC2 instances with Docker, `rsync`, and `uv` installed, and pair them with a shared S3 ledger:
+
+```toml
+[backend]
+active = "ssh"
+
+[backend.ssh]
+hosts = [
+  "ubuntu@ec2-worker-1.example",
+  "ubuntu@ec2-worker-2.example",
+]
+remote_root = "~/touchstone-runs"
+ssh_options = ["-i", "~/.ssh/touchstone-ci.pem"]
+delete = true
+
+[ledger]
+url = "s3://your-bucket/touchstone-ledger"
+aws_region = "us-west-2"
+```
+
+### AWS EC2 ephemeral VMs (per-trial VM isolation, `linux/amd64`)
 
 Prerequisites on the controller: AWS credentials via the standard chain (`AWS_PROFILE`, `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, SSO, or IAM role), OpenSSH `ssh` on `PATH`, and the EC2 key pair's private key file.
 
@@ -72,15 +108,18 @@ ssh_key_path = "~/.ssh/touchstone-ci.pem"
 ssh_user = "ubuntu"
 bootstrap_docker = false
 root_volume_size_gb = 50
+tags = { touchstone = "ephemeral" }
 
 [ledger]
 url = "s3://your-bucket/touchstone-ledger"
 aws_region = "us-west-2"
 ```
 
-## IAM permissions for EC2
+## IAM permissions for AWS
 
-Harbor's `EC2Environment` launches ephemeral instances with tags, waits on instance and status checks, resolves the AMI root device when `root_volume_size_gb` is set, and terminates instances on stop. Attach this minimal policy to the IAM user or role running Touchstone:
+For the shared S3 ledger (used with either the `ssh` EC2 host pool or ephemeral `ec2`), grant `s3:GetObject`, `s3:PutObject`, and `s3:ListBucket` on your ledger bucket and prefix (`s3:DeleteObject` is not required).
+
+If you also use Harbor's ephemeral `ec2` backend, attach this minimal EC2 policy to the IAM user or role running Touchstone:
 
 ```json
 {
@@ -121,5 +160,5 @@ uv run python -m touchstone.backends.check --backend ssh
 Replace `ssh` with `ec2` (or `local`), or omit `--backend` to check the active backend in `touchstone.toml`. A working host prints:
 
 ```text
-OK: backend=ssh:sam@mac-mini.tail1234.ts.net arch=linux/arm64 oracle_reward=1
+OK: backend=ssh:user@docker-host.example arch=linux/amd64 oracle_reward=1
 ```
