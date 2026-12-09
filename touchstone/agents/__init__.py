@@ -13,9 +13,11 @@ AGENT_ALIASES: dict[str, str] = {
 
 
 def agent_config(agent: str, model: str | None = None) -> AgentConfig:
-    """Build a Harbor AgentConfig, resolving Touchstone aliases to import_path."""
+    """Build a Harbor AgentConfig from an alias, module:Class path, or Harbor name."""
     if (import_path := AGENT_ALIASES.get(agent)) is not None:
         return AgentConfig(import_path=import_path, model_name=model)
+    if ":" in agent:
+        return AgentConfig(import_path=agent, model_name=model)
     return AgentConfig(name=agent, model_name=model)
 
 
