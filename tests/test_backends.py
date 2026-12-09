@@ -174,26 +174,8 @@ class _FakeInnerEnv(BaseEnvironment):
         timeout_sec: int | None = None,
         user: str | int | None = None,
     ) -> ExecResult:
-        self.events.append(
-            ("exec", command, user, self._resolve_user(user), self._merge_env(env))
-        )
+        self.events.append(("exec", command, user))
         return ExecResult(return_code=self.exec_return_code, stdout="ok")
-
-    async def service_exec(
-        self,
-        command: str,
-        *,
-        service: str | None = None,
-        cwd: str | None = None,
-        env: dict[str, str] | None = None,
-        timeout_sec: int | None = None,
-        user: str | int | None = None,
-    ) -> ExecResult:
-        self.events.append(("service_exec", service, command))
-        return ExecResult(return_code=0, stdout="svc")
-
-    async def stop_service(self, service: str) -> None:
-        self.events.append(("stop_service", service))
 
 
 class TestLoadBackend:
@@ -718,7 +700,7 @@ class TestPrivilegedUploadEnvironment:
 
         monkeypatch.setattr(EnvironmentFactory, "create_environment", fake_create_env)
 
-        wrapper = PrivilegedUploadEnvironment(
+        env = PrivilegedUploadEnvironment(
             environment_dir=env_dir,
             environment_name="author",
             session_id="author__1__env",
@@ -736,14 +718,10 @@ class TestPrivilegedUploadEnvironment:
             ],
         )
         inner = created_inners[0]
+        assert env is inner
         assert inner.init_mounts == []
-        assert wrapper.capabilities.docker_compose is True
 
-        ctx_id = uuid4()
-        wrapper.context_id = ctx_id
-        assert inner.context_id == ctx_id
-
-        await wrapper.start(force_build=False)
+        await env.start(force_build=False)
         assert ("start", False) in inner.events
         ensure_mat_idx = inner.events.index(("ensure_dirs", ["/privileged/material"], True))
         upload_mat_idx = inner.events.index(("upload_dir", str(mat_dir), "/privileged/material"))
@@ -760,19 +738,6 @@ class TestPrivilegedUploadEnvironment:
         assert chmod_calls[0][2] == "root"
         assert "/privileged/material" in chmod_calls[0][1]
         assert "/privileged/helpers/scigrade.py" in chmod_calls[0][1]
-
-        with wrapper.with_default_user("student"), wrapper.scoped_exec_env({"API_KEY": "secret"}):
-            await wrapper.exec("whoami")
-        exec_call = [ev for ev in inner.events if ev[0] == "exec" and ev[1] == "whoami"][0]
-        assert exec_call[3] == "student"
-        assert exec_call[4] == {"API_KEY": "secret"}
-
-        await wrapper.service_exec("pg_isready", service="db")
-        await wrapper.stop_service("main")
-        await wrapper.stop(delete=True)
-        assert ("service_exec", "db", "pg_isready") in inner.events
-        assert ("stop_service", "main") in inner.events
-        assert ("stop", True) in inner.events
 
     def test_preflight_checks_missing_source(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -832,7 +797,7 @@ class TestPrivilegedUploadEnvironment:
                 "uploads": [],
             },
         )
-        wrapper = EnvironmentFactory.create_environment_from_config(
+        env = EnvironmentFactory.create_environment_from_config(
             env_cfg,
             environment_dir=env_dir,
             environment_name="author",
@@ -841,15 +806,12 @@ class TestPrivilegedUploadEnvironment:
             task_env_config=TaskEnvConfig(cpus=0.5),
             network_policy=NetworkPolicy(network_mode=NetworkMode.NO_NETWORK),
         )
-        assert isinstance(wrapper, PrivilegedUploadEnvironment)
         inner = created_inners[0]
+        assert env is inner
         assert inner.init_kwargs["override_cpus"] == 0.5
         assert inner.init_kwargs["override_memory_mb"] == 1024
         assert inner.init_kwargs["persistent_env"] == {"FOO": "bar"}
         assert inner.auto_mounting is True
-        assert wrapper.auto_mounting is True
-        wrapper.default_user = "student"
-        assert inner.default_user == "student"
 
 
 class _FakeSSHHandler:
