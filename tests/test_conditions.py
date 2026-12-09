@@ -57,6 +57,10 @@ class TestTargetParsing:
         assert (t6.alias, t6.agent, t6.model) == ("custom", "my.pkg:MyAgent", None)
         t7 = parse_target("custom2=my.pkg:MyAgent:org/model-v1")
         assert (t7.alias, t7.agent, t7.model) == ("custom2", "my.pkg:MyAgent", "org/model-v1")
+        # Harbor's control agents take no model.
+        t8 = parse_target("ok=oracle")
+        assert (t8.alias, t8.agent, t8.model) == ("ok", "oracle", None)
+        assert parse_target("dud=nop").model is None
 
     def test_rejects_missing_model_for_harbor_agent_and_duplicates(self) -> None:
         with pytest.raises(ValueError, match="requires a model"):

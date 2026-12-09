@@ -166,6 +166,10 @@ def _split_alias(raw: str) -> tuple[str | None, str]:
     return alias, rest
 
 
+# Harbor's built-in control agents take no model.
+_MODELLESS_AGENTS = frozenset({"oracle", "nop"})
+
+
 def parse_target(raw: str) -> TargetSpec:
     """Parse ``[alias=]agent[:model]`` into a validated ``TargetSpec``."""
     explicit_alias, rest = _split_alias(raw)
@@ -173,7 +177,7 @@ def parse_target(raw: str) -> TargetSpec:
     if not agent:
         raise ValueError(f"Invalid target spec {raw!r}: agent name is missing.")
     cfg = agent_config(agent, model)
-    if not cfg.model_name and cfg.import_path is None:
+    if not cfg.model_name and cfg.import_path is None and agent not in _MODELLESS_AGENTS:
         raise ValueError(
             f"Target {raw!r} uses Harbor agent {agent!r} which requires a model "
             f"(e.g. {agent}:provider/model)."
