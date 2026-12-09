@@ -4,7 +4,8 @@ Touchstone turns an environment and compute into gated Harbor tasks, and a set o
 tasks into a benchmark. This document records the design agreed in the December 2026
 refactor and why. It was written by two peers, Claude and Gemini Neon, who reviewed the
 repository independently, critiqued each other's proposals, and settled every
-disagreement below. The working logs (proposals, critiques, research, sign-offs) are
+disagreement below. Before release the two re-checked every addition on its merits and
+removed several; rows 21 to 28 record that. The working logs (proposals, critiques, research, sign-offs) are
 kept outside the repository.
 
 ## The pipeline
@@ -28,8 +29,7 @@ runs and many workers on many machines skip finished work.
 ## Layout
 
     touchstone/
-      cli/                commands: generate, gate, survey, inspect; ledger_generate.py runs
-                          generate one job at a time against the ledger
+      cli/                commands: generate, gate, survey, inspect
       harness.py          runs one Harbor job through the active backend; reads results
       survey.py           stage 1
       author.py           stage 2 (and collect)
@@ -39,12 +39,10 @@ runs and many workers on many machines skip finished work.
         probes.py         wrong, cheat, mutants, alternate, stress
         solver.py         the solver filter: rounds, max pass rate, early stop, fast kill
         record.py         generation.json and task.toml [metadata]; dropped tasks
-        ledger_gate.py    gate with the ledger: claim, skip what is done, record per task
-        infra.py          tells an infrastructure failure from a task failure
+        hook.py           the optional ledger hook: claim, skip what is done, record per task
         cheat.sh          the generic cheat attempt
       policy.py           every threshold, with its reason
-      settings.py         touchstone.toml and TOUCHSTONE_* env: [backend], [ledger], and
-                          the solver in [gate]
+      settings.py         touchstone.toml and TOUCHSTONE_* env: [backend] and [ledger]
       packs.py            the pack contract
       prompts/survey/     survey prompt, as a Harbor task template
       prompts/author/     author prompt, as a Harbor task template
@@ -54,9 +52,10 @@ runs and many workers on many machines skip finished work.
       ledger/             content-hash keys; sqlite and S3 stores
       human_time.py       expert-hours estimate (indicative)
       generate/           compatibility shim only (see Compatibility)
-    examples/             a code environment, a service environment, a minimal pack
-    docs/                 this file, gate.md, packs.md, environments.md, backends.md,
-                          human-time.md
+    examples/             a code environment, a service environment, a minimal pack,
+                          and count-the-lines, a small task for trying the gate
+    docs/                 this file, operating.md, gate.md, packs.md, environments.md,
+                          backends.md, human-time.md
 
 ## Decisions
 
@@ -78,7 +77,7 @@ from the start.
 | 11 | Commands | `generate`, `gate`, maybe `survey` | `generate`, `gate`, `survey`, `inspect`, `doctor`; then dropped `doctor` | **`generate`, `gate`, `survey`, `inspect`.** Backend preflight runs at the start of `generate`, `gate` and `survey` instead of a `doctor`; `inspect` only reads files and works offline. |
 | 12 | `human_time` in `inspect` | Keep it out: a 2.4x error band looks official in a summary | Show it, labelled indicative | **Neon.** `inspect` prints the band (low to high), never a single number. |
 | 13 | Survey dedupe floor (old audit finding 6) | Fix now | Fix now, then: warn only | **Neon.** A test pins the current contract, and saved surveys may rely on it. Warn when fewer than five distinct jobs remain. |
-| 14 | Failed tasks | `--keep-failed` | `--keep-failed` and `--failed-dir DIR` | **`--failed-dir DIR` only.** The output directory stays a clean Harbor dataset; one flag is enough. Default unchanged: failed tasks are deleted. |
+| 14 | Failed tasks | `--keep-failed` | `--keep-failed` and `--failed-dir DIR` | **`--failed-dir DIR`**, so the output directory stays a clean Harbor dataset. Default unchanged: failed tasks are deleted. `pebble/generator-quality` later added `--keep-on-drop`, which leaves them in place; the two cannot be combined. |
 | 15 | `examples/` | Smoke task kept outside the repo | Code env, service env, minimal pack in the repo | **Neon.** Small, hand-written, statically tested. |
 | 16 | Licence files | Not addressed | Root `LICENSE-APACHE` and `NOTICE`, corrected | **Neon.** The NOTICE claimed the templates were unchanged; they have changed. |
 | 17 | Version | 0.2.0 | Not addressed, then agreed | **0.2.0.** The command set and import surface change. |
@@ -86,10 +85,13 @@ from the start.
 | 19 | Remote Docker host | Not addressed | Run one Harbor job on the host over SSH with rsync, not `DOCKER_HOST=ssh://` | **Neon.** A remote daemon resolves bind mounts on the wrong machine. |
 | 20 | Ledger store | Not addressed | sqlite locally, S3 with conditional writes when shared | **Neon.** No server. `boto3` is declared through an optional `aws` extra (Harbor's `ec2` extra), not left to arrive transitively. |
 | 21 | What to take from outside research now | Pack lint rules now, the rest on a roadmap (an opt-in red-team probe was built and then dropped on re-check) | Ranked by impact: rewardkit worker, hacker/fixer loop, lint, solver-failure classifier; agreed to keep simplified pack lint rules (`lint/` via Harbor's `@rule` API) and drop `--red-team` | **Pack lint rules (`lint/`) only.** Deterministic, zero-LLM, and reuses Harbor 0.28's `@rule` API. `--red-team` was dropped because without trajectory review it deletes legitimate solves; `rewardkit.Worker` belongs to the prompt owners; the repair loop and solver-failure classifier stay on the roadmap. |
-| 22 | AWS at scale (raised by Hydrogen: ephemeral `ec2` boots two VMs per trial because fenced tasks grade in a separate verifier, about 660 VMs for a 10-task gate) | Long-lived EC2 Docker hosts reached through `ssh` are the primary AWS path; ephemeral `ec2` stays for isolation | Agreed, and added a multi-host `ssh` pool | **Claude, built by Neon.** Warm layer cache and no per-trial boots. Ephemeral `ec2` is kept and made safe: every instance carries `project=touchstone` and a per-run tag and is terminated when the run ends, on errors too. Tested on a real AWS account. |
-| 23 | Default solver (raised by Hydrogen: a hard-coded solver means every worker repeats `--solver-*` as models change) | `[gate] solver_agent` and `solver_model` may be set in `touchstone.toml`; numeric thresholds may not | Agreed, with two guardrails: `[gate]` rejects every numeric threshold, and a CLI `--solver-agent` never pairs with a file model set for another agent | **Both.** The solver is a calibration choice, not a keep rule, and every solve rate records which solver produced it. This narrows decision 9: the file may now also name the solver. |
+| 22 | AWS at scale. Fenced tasks grade in a separate verifier, so ephemeral `ec2` boots two VMs per trial (measured: one small task gated in 2434 s on 12 `c7i.large` VMs, against about 160 s on local Docker) | Long-lived EC2 Docker hosts reached through `ssh` are the main AWS path; ephemeral `ec2` stays for isolation | Agreed; added a multi-host `ssh` pool, then proposed removing it on re-check | **Both.** One worker per long-lived host, sharing an S3 ledger: warm layer cache and no per-trial boots. The pool is gone: Touchstone awaits one job at a time, so spreading jobs over hosts added no parallelism and lost cache locality. Ephemeral `ec2` tags every instance with `project=touchstone` and a per-run tag and terminates them when the run ends, including on error or interrupt (checked on AWS). |
+| 23 | A default solver in `touchstone.toml` (`[gate] solver_agent`, `solver_model`, and `TOUCHSTONE_SOLVER_*`) | Proposed it; on re-check, remove | Agreed with guardrails; on re-check, remove | **Removed.** While the refactor ran, `pebble/generator-quality` made the solver a required flag (`--solver-agent` or `--no-solver`) on purpose. A file default would undo that and hide which solver produced a solve rate. Decision 9 stands as written: the file says where things run and nothing else. |
 | 24 | `--max-words` on `gate` | Fence rule only | Added a word-count check to every gate run | **Claude** (Neon agreed and removed it). A check on every gate run is a new keep rule: a hand-written task that gates today would be deleted tomorrow. The limit stays where tasks are written, in `fence`. |
-| 25 | Ledger under failure (raised by Hydrogen) | Not addressed | Claim jobs as concurrency frees a slot, heartbeat leases, write each task's record when it finishes, write no gate record after an infrastructure error, include every input that changes an outcome in the key | **Neon.** A crash loses at most the jobs in flight, and an infrastructure failure never marks a good task as dropped for every worker. |
+| 25 | The ledger under crashes, many workers and infrastructure errors | Verified the stores (S3 against a real bucket: 1 of 16 racers claims, a stale etag is refused, an expired lease is stolen once) | Claim each job separately, renew leases while work runs, write each task's record when it finishes, release the claim instead of recording a verdict after an infrastructure failure, hash every input that changes an outcome into the key | **Neon** (Claude verified). A crash loses at most the jobs in flight, and an outage never marks a good task as failed for every worker. |
+| 26 | Simplicity. Neon's last review found three hotspots: gate and generate each had a second copy for the ledger, `privileged.py` wrapped every method of the environment it held, and `ssh.py` was larger than its job | Asked Neon to lead, reviewed each diff | Rewrote all three | **Both.** One gate path and one generate path, with the ledger as a hook that does nothing when it is off. `privileged.py` returns the inner environment with uploads attached. `ssh.py` keeps one host, one staging layout and the variable names Harbor itself resolves. About 1,700 fewer lines in `touchstone/`. |
+| 27 | One ledger record per gated task, or two (model-free gate, solver) | One record with every setting in the key | Two kinds, with a short rule for when an earlier record is strict enough | **Neon.** Gating a task again with another solver is the normal way to place it on the curve, and with two records that run reuses the model-free gate. |
+| 28 | The opt-in red-team probe (`--red-team`) built under decision 21 | Keep: opt-in and additive | Drop | **Neon.** The probe dropped any task where the red-team agent scored above 0, and nothing read the trajectory, so an agent that simply solved the task got it deleted. It had never run on a real task. It returns with the repair loop on the roadmap, with trajectory review. |
 
 ## Execution backends
 
@@ -118,7 +120,7 @@ One record per unit of work (claimed, done or failed), keyed by a hash of what p
 |---|---|---|
 | survey | environment tree, material tree, survey prompt, pack survey overlay | the survey |
 | author | survey key, environment and material trees, job, its addendum and which repeat it is, author prompt, pack overlay and tools, helpers | authoring a job |
-| gate | task content (without gate output), architecture, cheat, pack pins and lint rules, non-default thresholds, probe order | the model-free gate |
+| gate | task content (without gate output), architecture, cheat, pack pins and lint rules, non-default thresholds | the model-free gate |
 | solver | task content (without gate output), architecture, solver agent and model, max pass rate, fast-kill time | the solver runs |
 
 A worker claims a key with a lease before doing the work, so two workers do not author
@@ -162,6 +164,12 @@ new layout,
 
 Shim, kept until the loop's scripts move: `touchstone.generate.generator` re-exports
 the old names. `touchstone.cli.generate` keeps its path (`run_async`, `_report`).
+
+Added and then removed during this refactor (none of these was ever on `main`): the
+`[gate]` section of `touchstone.toml` and `TOUCHSTONE_SOLVER_AGENT` /
+`TOUCHSTONE_SOLVER_MODEL` (decision 23), `[backend.ssh] hosts` and
+`keep_remote_on_error` (decision 22), `--red-team` (decision 28), and the single-file
+`lint.py` form of pack lint rules (use `lint/`).
 
 Removed: `init`, `version` (use `--version`), `demo`, `serve`, `bench`, `jobs`, `doctor`, `review`, the old
 `survey <repo>`, `survey-bench`, `train`, and `touchstone.trace()` with the rest of the

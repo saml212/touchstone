@@ -21,7 +21,8 @@ Touchstone turns an environment into gated Harbor tasks: `survey -> author -> fe
     touchstone/human_time.py   indicative expert-hours estimator
     touchstone/generate/       compatibility shim re-exporting old generator.py names
     examples/                  code-env, service-env, pack-minimal, count-the-lines
-    docs/                      design.md, gate.md, environments.md, packs.md, backends.md, human-time.md
+    docs/                      operating.md (running Touchstone), design.md, gate.md, environments.md,
+                               packs.md, backends.md, human-time.md
     tests/                     unit tests (fakes Harbor; no Docker needed)
 
 ## Invariants
