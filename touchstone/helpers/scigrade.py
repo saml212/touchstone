@@ -101,14 +101,16 @@ def all_distinct(values: Sequence[float], rtol: float = 1e-9) -> bool:
 
 
 class Report:
-    """Collects named checks, then writes them and the reward. A check that raises, or a
-    test that never reaches finish(), leaves the reward at the 0 written on creation."""
+    """Collects named checks, then writes them and the reward in finish().
+
+    Does not pre-write reward 0 on creation: if a capture is missing or the grader crashes
+    before finish(), no reward file is written so Harbor records a verifier error instead
+    of silently scoring 0.
+    """
 
     def __init__(self, reward: str = REWARD, metrics: str = METRICS) -> None:
         self.reward, self.metrics = Path(reward), Path(metrics)
         self.checks: list[dict[str, object]] = []
-        self.reward.parent.mkdir(parents=True, exist_ok=True)
-        self.reward.write_text("0\n")
 
     def _add(self, name: str, got: float, ok: bool, **rule: float) -> bool:
         shown = got if _finite(got) else repr(got)
@@ -134,6 +136,8 @@ class Report:
         """Write metrics.json and the reward: 1 only with at least one check and none
         failed. Returns the reward."""
         passed = bool(self.checks) and all(c["ok"] for c in self.checks)
+        self.metrics.parent.mkdir(parents=True, exist_ok=True)
+        self.reward.parent.mkdir(parents=True, exist_ok=True)
         self.metrics.write_text(json.dumps({"checks": self.checks}, indent=1))
         self.reward.write_text("1\n" if passed else "0\n")
         return int(passed)

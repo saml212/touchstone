@@ -160,8 +160,13 @@ Do this:
      above and reads the snapshot. Code shape: it runs in the fresh container described
      above, on the copied paths.
      The test must:
-     - write 0 first and 1 only after every check has passed, so a crash, a missing
-       snapshot or an unreadable one scores 0;
+     - verify that every expected snapshot or collected artifact exists and is readable
+       before writing /logs/verifier/reward.txt; if a capture is missing or unreadable,
+       exit non-zero without writing a reward file so Harbor records a verifier error
+       instead of laundering a broken capture into reward 0. Write 0 only on a genuine
+       grading failure (including a missing student-created output inside an existing
+       captured workspace) and 1 only after every check has passed; never pre-write 0
+       before checking captures;
      - check the whole outcome: the result of every operation of the job, and that the
        records the rule protects are as they should be. A check on one field passes
        partial work;

@@ -29,7 +29,7 @@ class TestFence:
         )
         fence(task, ["/app/db.json", "/opt/it's"])
         assert (task / "tests" / "Dockerfile").read_text() == (
-            dockerfile + "\nCOPY --chmod=755 . /tests/\n"
+            dockerfile + "\nRUN mkdir -p -- '/tmp'\nCOPY --chmod=700 . /tests/\n"
         )
         assert (task / "tests" / "db.json").exists()
         assert (task / "tests" / "test.sh").exists()
@@ -57,20 +57,26 @@ class TestFence:
         fence(task, [])
         assert (task / "environment" / "Dockerfile").read_text() == before
         assert (task / "tests" / "Dockerfile").read_text() == (
-            before + "\nCOPY --chmod=755 . /tests/\n"
+            before + "\nRUN mkdir -p -- '/tmp'\nCOPY --chmod=700 . /tests/\n"
         )
         cfg = tomllib.loads((task / "task.toml").read_text())
         assert cfg["verifier"]["environment_mode"] == "separate"
 
     @pytest.mark.parametrize(
-        "artifacts",
+        "artifacts, want_mkdir",
         [
-            'artifacts = [{ source = "/app/project" }]\n',
-            'artifacts = [{ source = "/app/project", service = "main" }]\n',
-            'artifacts = ["/app/project", "/etc/app.conf"]\n',
+            ('artifacts = [{ source = "/app/project" }]\n', "RUN mkdir -p -- '/app'\n"),
+            (
+                'artifacts = [{ source = "/app/project", service = "main" }]\n',
+                "RUN mkdir -p -- '/app'\n",
+            ),
+            (
+                'artifacts = ["/app/project", "/etc/app.conf"]\n',
+                "RUN mkdir -p -- '/app' '/etc'\n",
+            ),
         ],
     )
-    def test_grades_the_code_shape_in_a_fresh_container(self, tmp_path, artifacts):
+    def test_grades_the_code_shape_in_a_fresh_container(self, tmp_path, artifacts, want_mkdir):
         task = _task(
             tmp_path,
             "t",
@@ -80,7 +86,7 @@ class TestFence:
         fence(task, [])
         assert (task / "environment" / "Dockerfile").read_text() == before
         assert (task / "tests" / "Dockerfile").read_text() == (
-            before + "\nCOPY --chmod=755 . /tests/\n"
+            before + "\n" + want_mkdir + "COPY --chmod=700 . /tests/\n"
         )
         cfg = tomllib.loads((task / "task.toml").read_text())
         assert cfg["verifier"]["environment_mode"] == "separate"
@@ -240,9 +246,10 @@ class TestFence:
         assert (task / "environment" / "Dockerfile").read_text() == (
             dockerfile + "\nUSER root\nRUN rm -rf -- '/setup.sh'\nUSER app\n"
         )
-        # The verifier image keeps the arranged situation; the student's paths replace it.
+        # The verifier image keeps the arranged situation, switches to root for root-only
+        # /tests (700), and omits mkdir when the only artifact parent is /.
         assert (task / "tests" / "Dockerfile").read_text() == (
-            dockerfile + "\nCOPY --chmod=755 . /tests/\n"
+            dockerfile + "\nUSER root\nCOPY --chmod=700 . /tests/\n"
         )
         assert (task / "tests" / "setup.sh").exists()
 
@@ -386,3 +393,35 @@ class TestFence:
 
         with pytest.raises(ValueError, match="max_words"):
             fence(task_60, [], True, max_words=0)
+
+    def test_deduplicates_and_quotes_artifact_parents_and_switches_user_for_verifier(
+        self, tmp_path
+    ):
+        dockerfile = "FROM python:3.13\nUSER app\n"
+        toml_text = (
+            'schema_version = "1.4"\n'
+            + HOURS
+            + "artifacts = [\n"
+            + '  { source = "/tmp/grade/shop.json", service = "svc" },\n'
+            + '  { source = "/tmp/grade/pg.json", service = "svc" },\n'
+            + '  { source = "/var/it\'s/out.json", service = "svc" },\n'
+            + "]\n"
+        )
+        task = _task(
+            tmp_path,
+            "t",
+            **{
+                "environment/Dockerfile": dockerfile,
+                "task.toml": toml_text,
+                "tests/test.sh": (
+                    "cat /tmp/grade/shop.json /tmp/grade/pg.json /var/it's/out.json\n"
+                ),
+            },
+        )
+        fence(task, [], service=True)
+        assert (task / "tests" / "Dockerfile").read_text() == (
+            dockerfile
+            + "\nUSER root\n"
+            + "RUN mkdir -p -- '/tmp/grade' '/var/it'\\''s'\n"
+            + "COPY --chmod=700 . /tests/\n"
+        )
