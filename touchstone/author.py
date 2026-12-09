@@ -54,8 +54,11 @@ async def author(
     concurrent: int | None = None,
     *,
     pack: Path | None = None,
+    min_mutants: int = MIN_MUTANTS,
 ) -> tuple[list[Path], Path]:
     """Run the author template once per addendum; return the produced task dirs."""
+    if min_mutants < 0:
+        raise ValueError("min_mutants must be at least 0")
     effective_addenda, extra_mounts = _apply_pack(addenda, pack)
     harness = Harness(env_type, jobs_dir, quiet, concurrent)
     outs, job_dir, _ = await _run_template(
@@ -70,7 +73,7 @@ async def author(
     written = [p for out in outs if out.is_dir() for p in sorted(out.iterdir()) if p.is_dir()]
     produced = []
     for task in written:
-        why = _incomplete(task)
+        why = _incomplete(task, min_mutants)
         if why:
             print(f"Skipped {task.name}: {why}")
         else:
@@ -78,13 +81,13 @@ async def author(
     return produced, job_dir
 
 
-def _incomplete(task: Path) -> str:
+def _incomplete(task: Path, min_mutants: int = MIN_MUTANTS) -> str:
     """Why an authored task cannot be gated, or "" when it has every required file."""
     missing = [f for f in REQUIRED if not (task / f).is_file()]
     if missing:
         return f"missing {', '.join(missing)}"
-    if len(mutants(task)) < MIN_MUTANTS:
-        return f"{len(mutants(task))} mutants (need {MIN_MUTANTS})"
+    if len(mutants(task)) < min_mutants:
+        return f"{len(mutants(task))} mutants (need {min_mutants})"
     return ""
 
 

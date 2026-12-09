@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CLI command: `touchstone survey` (stage 1 alone, writing survey.json)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Annotated
+
+from harbor.cli.utils import run_async
+from harbor.models.environment_type import EnvironmentType
+from pydantic import ValidationError
+from typer import Option
+
+from .. import survey as _survey
+from ..packs import load_pack, resolve_env
+from . import app
+from .common import (
+    AgentOption,
+    EnvOption,
+    EnvTypeOption,
+    FromOption,
+    JobsDirOption,
+    ModelOption,
+    PackOption,
+    QuietOption,
+    console,
+)
+
+
+def _survey_output_path(out: Path) -> Path:
+    return out / "survey.json" if out.is_dir() else out
+
+
+@app.command(short_help="Explore an environment and write survey.json for reuse.")
+def survey(
+    agent: AgentOption,
+    env: EnvOption = None,
+    out: Annotated[
+        Path,
+        Option("-o", "--out", help="File or directory to write survey.json."),
+    ] = Path("survey.json"),
+    model: ModelOption = None,
+    src: FromOption = None,
+    pack: PackOption = None,
+    env_type: EnvTypeOption = EnvironmentType.DOCKER,
+    jobs_dir: JobsDirOption = None,
+    quiet: QuietOption = False,
+) -> None:
+    """Run stage 1 (survey) alone and write survey.json for `touchstone generate --survey`."""
+    try:
+        loaded_pack = load_pack(pack) if pack is not None else None
+        resolved_env = resolve_env(env, loaded_pack)
+        plan, job_dir = run_async(
+            _survey.survey(
+                resolved_env,
+                agent,
+                model,
+                src,
+                env_type,
+                jobs_dir,
+                quiet,
+                pack=pack,
+            )
+        )
+        target = _survey_output_path(out)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+        console.print(
+            f"[blue]Wrote:[/blue] {target} "
+            f"({len(plan['jobs'])} jobs, shape: {plan['shape']}; job: {job_dir})"
+        )
+    except (OSError, ValueError, RuntimeError, ValidationError) as e:
+        console.print(f"[red]Error: {e}[/red]")
+        raise SystemExit(1) from None

@@ -256,3 +256,33 @@ class TestAuthorDiagnostics:
             (out / d).mkdir(parents=True)
         with pytest.raises(ValueError, match="99 tasks named t"):
             _collect_one(src, out, set())
+
+    @pytest.mark.asyncio
+    async def test_author_honors_custom_min_mutants(self, tmp_path):
+        env = _env(tmp_path)
+        trial = _trial("shop-1", "claude-code", 1.0)
+        create, job = _job(tmp_path, [trial])
+        produced_root = job.job_dir / trial.trial_name / "artifacts" / "out"
+        wrong = {"solution/wrong.sh": "false\n"}
+        _task(produced_root, "three-mutants", **wrong, **_battery(3))
+        _task(produced_root, "two-mutants", **wrong, **_battery(2))
+        with patch.object(Job, "create", create):
+            produced, _ = await author(
+                env,
+                "claude-code",
+                None,
+                None,
+                [""],
+                "docker",
+                tmp_path / "jobs",
+                True,
+                min_mutants=3,
+            )
+        assert produced == [produced_root / "three-mutants"]
+
+    @pytest.mark.asyncio
+    async def test_author_rejects_negative_min_mutants(self, tmp_path):
+        with pytest.raises(ValueError, match="min_mutants"):
+            await author(
+                _env(tmp_path), "x", None, None, [""], "docker", None, True, min_mutants=-1
+            )

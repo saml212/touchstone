@@ -146,20 +146,24 @@ def _verifier_copies(env_dir: Path, tests_dir: Path) -> dict[Path, Path]:
     return copies
 
 
-def _check_instruction(task: Path, internals: list[str]) -> None:
+def _check_instruction(task: Path, internals: list[str], max_words: int = MAX_WORDS) -> None:
     instruction = (task / "instruction.md").read_text(errors="replace")
     named = [p for p in [*internals, "/privileged"] if p in instruction]
     if named:
         raise ValueError(f"instruction.md names a path the student will not have: {named[0]}")
     words = len(instruction.split())
-    if words > MAX_WORDS:
+    if words > max_words:
         # A request that spells out every condition is a checklist a capable agent
         # completes every time; a real ticket states the goal or the symptom.
-        raise ValueError(f"instruction.md is {words} words; a request is at most {MAX_WORDS}")
+        raise ValueError(f"instruction.md is {words} words; a request is at most {max_words}")
 
 
 def _prepare_separate_verifier(
-    task: Path, cfg: dict[str, Any], internals: list[str], snapshot: bool
+    task: Path,
+    cfg: dict[str, Any],
+    internals: list[str],
+    snapshot: bool,
+    max_words: int = MAX_WORDS,
 ) -> dict[Path, Path]:
     verifier = cfg.get("verifier") or {}
     if "environment" in verifier:
@@ -167,7 +171,7 @@ def _prepare_separate_verifier(
     check = _check_snapshot if snapshot else _check_workspace
     check(task, cfg.get("artifacts") or [])
     _check_expert_time(task, cfg)
-    _check_instruction(task, internals)
+    _check_instruction(task, internals, max_words)
     cfg["verifier"] = {**verifier, "environment_mode": "separate"}
     agent = cfg.setdefault("agent", {})
     # A short clock fails a student on time, not on the job: measured hardness must come
@@ -196,7 +200,13 @@ def _needs_snapshot(cfg: dict[str, Any], internals: list[str], service: bool) ->
     )
 
 
-def fence(task: Path, internals: list[str], service: bool = False) -> None:
+def fence(
+    task: Path,
+    internals: list[str],
+    service: bool = False,
+    *,
+    max_words: int = MAX_WORDS,
+) -> None:
     """Hide the teacher's material from the student and grade out of the student's reach.
 
     Every task gets a separate verifier: Harbor builds it from tests/ and expects the image
@@ -207,11 +217,13 @@ def fence(task: Path, internals: list[str], service: bool = False) -> None:
     gets a final RUN (as root) that deletes the internals and environment/setup.sh (the
     arranged situation) from the student's image. Raises before writing anything.
     """
+    if max_words < 1:
+        raise ValueError("max_words must be at least 1")
     env_dir, tests_dir = task / "environment", task / "tests"
     toml_path = task / "task.toml"
     before, cfg = _load_task_toml(toml_path)
     snapshot = _needs_snapshot(cfg, internals, service)
-    copies = _prepare_separate_verifier(task, cfg, internals, snapshot)
+    copies = _prepare_separate_verifier(task, cfg, internals, snapshot, max_words)
     text = toml.dumps(cfg)
     if tomllib.loads(text) != cfg:
         raise ValueError(f"cannot rewrite {toml_path}")

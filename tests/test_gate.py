@@ -777,3 +777,101 @@ def test_every_temp_task_prefix_is_known_to_agy_host():
     used = {f"{p.name}-" for p in (WRONG_PROBE, CHEAT_PROBE, ALTERNATE_PROBE)}
     used |= {"mutant-", f"{TEMPLATE.name}-", f"{SURVEY.name}-"}
     assert used == set(TEMP_TASK_PREFIXES)
+
+
+class TestFailedDirAndPolicyOverrides:
+    @pytest.mark.asyncio
+    async def test_failed_dir_moves_failed_tasks_and_suffixes_collisions(self, tmp_path):
+        good = _task(tmp_path / "out", "good")
+        bad = _task(tmp_path / "out", "bad")
+        failed = tmp_path / "rejected"
+        (failed / "bad").mkdir(parents=True)
+        (failed / "bad" / "marker.txt").write_text("earlier")
+
+        create, _ = _job(
+            tmp_path,
+            [
+                _trial(good, "oracle", 1.0),
+                _trial(good, "nop", 0.0),
+                _trial(bad, "oracle", 0.0),
+                _trial(bad, "nop", 0.0),
+            ],
+        )
+        with patch.object(Job, "create", create):
+            verdicts = await gate(
+                [good, bad], "docker", tmp_path / "jobs", True, failed_dir=failed
+            )
+        assert verdicts[good]["kept"]
+        assert good.exists()
+        assert not bad.exists()
+        assert not verdicts[bad]["kept"]
+        moved = Path(verdicts[bad]["moved_to"])
+        assert moved == (failed / "bad-2").resolve()
+        assert (moved / "task.toml").is_file()
+        assert (failed / "bad" / "marker.txt").read_text() == "earlier"
+
+    @pytest.mark.asyncio
+    async def test_failed_dir_cannot_live_inside_a_task(self, tmp_path):
+        task = _task(tmp_path, "t")
+        create = AsyncMock()
+        with (
+            patch.object(Job, "create", create),
+            pytest.raises(ValueError, match="cannot be inside task"),
+        ):
+            await gate([task], "docker", tmp_path / "jobs", True, failed_dir=task / "sub")
+        create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_non_default_min_mutants_and_max_words_are_enforced_and_recorded(
+        self, tmp_path
+    ):
+        files = _battery(3)
+        del files["solution/alternate.sh"]
+        files["instruction.md"] = "word " * 150
+        task = _task(tmp_path, "custom", **files)
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        seen = []
+        create = _probe_create(tmp_path, controls, lambda name: 0.0, seen)
+
+        with patch.object(Job, "create", create):
+            verdicts = await gate(
+                [task],
+                "docker",
+                tmp_path / "jobs",
+                True,
+                min_mutants=3,
+                max_words=200,
+            )
+        assert verdicts[task]["kept"]
+        manifest = json.loads((task / "generation.json").read_text())
+        assert manifest["policy"] == {"min_mutants": 3, "max_words": 200}
+
+        # Re-gating a short task with defaults clears any earlier policy override.
+        (task / "instruction.md").write_text("short request\n")
+        for i in range(4, 9):
+            (task / "solution" / "mutants" / f"{i:02d}-m.sh").write_text(f"echo {i}\n")
+        with patch.object(Job, "create", create):
+            verdicts2 = await gate([task], "docker", tmp_path / "jobs", True)
+        assert verdicts2[task]["kept"]
+        manifest2 = json.loads((task / "generation.json").read_text())
+        assert "policy" not in manifest2
+
+    @pytest.mark.asyncio
+    async def test_gate_drops_task_exceeding_max_words(self, tmp_path):
+        task = _task(tmp_path, "wordy", **{"instruction.md": "word " * 80})
+        create, _ = _job(
+            tmp_path, [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        )
+        with patch.object(Job, "create", create):
+            verdicts = await gate([task], "docker", tmp_path / "jobs", True, max_words=50)
+        assert not verdicts[task]["kept"]
+        assert "instruction.md is 80 words; a request is at most 50" in verdicts[task]["reason"]
+        assert not task.exists()
+
+    @pytest.mark.asyncio
+    async def test_gate_rejects_invalid_threshold_overrides(self, tmp_path):
+        task = _task(tmp_path, "t")
+        with pytest.raises(ValueError, match="min_mutants"):
+            await gate([task], "docker", None, True, min_mutants=-1)
+        with pytest.raises(ValueError, match="max_words"):
+            await gate([task], "docker", None, True, max_words=0)

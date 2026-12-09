@@ -32,4 +32,4 @@ def main(
     """Turn an environment into gated Harbor tasks."""
 
 
-from . import generate  # noqa: E402,F401
+from . import generate, inspect, survey  # noqa: E402,F401

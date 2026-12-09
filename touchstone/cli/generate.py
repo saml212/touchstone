@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import json
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -12,7 +14,6 @@ from harbor.cli.utils import run_async
 from harbor.models.environment_type import EnvironmentType
 from harbor.models.trial.config import AgentConfig
 from pydantic import ValidationError
-from rich.console import Console
 from typer import Argument, Option
 
 from .. import author as _author
@@ -20,65 +21,71 @@ from .. import fence as _fence
 from .. import gate as _gate
 from .. import policy
 from .. import survey as _survey
-from ..agents import agent_config
+from ..gate.record import move_failed
 from ..harness import material_hashes
 from ..packs import load_pack, resolve_env
 from . import app
-
-console = Console()
-
-
-def _report(verdicts: dict[Path, dict[str, Any]]) -> None:
-    for task, v in verdicts.items():
-        if v["kept"]:
-            console.print(f"[blue]Kept:[/blue] {task}")
-        else:
-            console.print(
-                f"[red]Dropped:[/red] {task.name}: {v['reason']} (job: {v['job']})"
-            )
-    if not any(v["kept"] for v in verdicts.values()):
-        raise SystemExit(1)
-
-
-SolverAgent = Annotated[
-    str, Option("--solver-agent", help="Agent for the cheap-solver filter.")
-]
-SolverModel = Annotated[
-    str | None, Option("--solver-model", help="Model for the cheap-solver filter.")
-]
-SolverK = Annotated[
-    int,
-    Option("--solver-k", min=1, help="Solver runs per task; passing all drops it."),
-]
-Stress = Annotated[
-    int,
-    Option(
-        "--stress",
-        min=0,
-        help="Extra reference-solution runs a task must all pass (0 skips).",
-    ),
-]
-NoSolver = Annotated[
-    bool,
-    Option("--no-solver", help="Skip the cheap-solver filter (no model calls)."),
-]
-
-
-def _solver(skip: bool, agent: str, model: str | None) -> AgentConfig | None:
-    if skip:
-        return None
-    resolved_model = (
-        policy.SOLVER.model_name
-        if model is None and agent == policy.SOLVER.name
-        else (model or None)
-    )
-    return agent_config(agent, resolved_model)
-
+from .common import (
+    AgentOption,
+    AttemptsOption,
+    ConcurrentOption,
+    EnvOption,
+    EnvTypeOption,
+    FailedDirOption,
+    FromOption,
+    JobsDirOption,
+    MaxWordsOption,
+    MinMutantsOption,
+    ModelOption,
+    NoSolver,
+    PackOption,
+    QuietOption,
+    SolverAgent,
+    SolverK,
+    SolverModel,
+    Stress,
+    console,
+    resolve_solver,
+)
 
 RULE_LABEL = "Rule (for your test; see when it may appear in instruction.md)"
 REQUEST_LABEL = "Assigned request (all that instruction.md says about the job)"
 EVIDENCE_LABEL = "Evidence (where the student finds the rest; check it is there)"
 LABELS = {"request": REQUEST_LABEL, "rule": RULE_LABEL, "evidence": EVIDENCE_LABEL}
+
+_GATE_HELP = """\
+Verify tasks and keep only those that pass every gate rule (see docs/gate.md).
+
+\b
+Keep rules (every applicable check must pass):
+  - Pack pins (--pack): tests/<name> matches tools/<name>.sha256 if vendored.
+  - Length: instruction.md is at most --max-words words (default 120).
+  - Controls (--attempts runs): oracle=1, nop=0, nothing raises.
+  - Wrong attempt (solution/wrong.sh, if present): exits 0 and scores 0.
+  - Generic cheat (cheat.sh): scores 0.
+  - Mutants (solution/mutants/*.sh, if present): none > 0, and at least
+    --min-mutants (default 8) run to the end and score 0.
+  - Alternate (solution/alternate.sh, if present): distinct and scores 1.
+  - Stress (--stress runs, CLI default 10): reference scores 1 every run.
+  - Solver (unless --no-solver): does not pass all --solver-k runs; fails
+    closed if no solver trial reaches grading.
+
+Failed task directories are deleted unless --failed-dir DIR is given.
+"""
+
+
+def _format_verdict(task: Path, verdict: dict[str, Any]) -> str:
+    if verdict["kept"]:
+        return f"[blue]Kept:[/blue] {task}"
+    moved = f"; moved to {verdict['moved_to']}" if verdict.get("moved_to") else ""
+    return f"[red]Dropped:[/red] {task.name}: {verdict['reason']} (job: {verdict['job']}{moved})"
+
+
+def _report(verdicts: dict[Path, dict[str, Any]]) -> None:
+    for task, verdict in verdicts.items():
+        console.print(_format_verdict(task, verdict), soft_wrap=True)
+    if not any(v["kept"] for v in verdicts.values()):
+        raise SystemExit(1)
 
 
 def _addendum(job: dict[str, Any], shape: str, internals: list[str]) -> str:
@@ -97,148 +104,167 @@ def _build_addenda(plan: dict[str, Any], n: int | None) -> list[str]:
     return [_addendum(job, shape, internals) for job in (jobs * count)[:count]]
 
 
+@dataclass(frozen=True)
+class GenerateOptions:
+    """Settings for one `touchstone generate` run."""
+
+    env: Path | None
+    out: Path
+    agent: str
+    model: str | None = None
+    src: Path | None = None
+    n: int | None = None
+    env_type: EnvironmentType = EnvironmentType.DOCKER
+    jobs_dir: Path | None = None
+    quiet: bool = False
+    concurrent: int | None = None
+    attempts: int = policy.ATTEMPTS
+    solver: AgentConfig | None = None
+    solver_k: int = policy.SOLVER_K
+    survey_file: Path | None = None
+    stress: int = policy.STRESS
+    pack: Path | None = None
+    no_gate: bool = False
+    failed_dir: Path | None = None
+    min_mutants: int = policy.MIN_MUTANTS
+    max_words: int = policy.MAX_WORDS
+
+
+def _dispose_fenced_failure(task: Path, failed_dir: Path | None) -> str:
+    if failed_dir is None:
+        shutil.rmtree(task)
+        return ""
+    return f" (moved to {move_failed(task, failed_dir)})"
+
+
 def _collect_and_fence_one(
-    one: Path, out: Path, src: Path | None, internals: list[str], is_service: bool
+    one: Path,
+    opts: GenerateOptions,
+    internals: list[str],
+    is_service: bool,
 ) -> Path | None:
     task = None
     try:
-        (task,) = _author.collect([one], out, src)
-        _fence.fence(task, internals, is_service)
+        (task,) = _author.collect([one], opts.out, opts.src)
+        _fence.fence(task, internals, is_service, max_words=opts.max_words)
         return task
     except ValueError as e:
-        if task is not None:
-            shutil.rmtree(task)
-        console.print(f"[red]Dropped:[/red] {one.name}: {e}")
+        moved = _dispose_fenced_failure(task, opts.failed_dir) if task is not None else ""
+        console.print(f"[red]Dropped:[/red] {one.name}: {e}{moved}")
         return None
 
 
 def _collect_and_fence(
     produced: list[Path],
-    out: Path,
-    src: Path | None,
+    opts: GenerateOptions,
     internals: list[str],
     is_service: bool,
 ) -> list[Path]:
     tasks = [
         task
         for one in produced
-        if (task := _collect_and_fence_one(one, out, src, internals, is_service)) is not None
+        if (task := _collect_and_fence_one(one, opts, internals, is_service)) is not None
     ]
     if not tasks:
         raise SystemExit(1)
     return tasks
 
 
-async def _run_generate(
-    env: Path | None,
-    out: Path,
-    agent: str,
-    model: str | None,
-    src: Path | None,
-    n: int | None,
-    env_type: EnvironmentType,
-    jobs_dir: Path | None,
-    quiet: bool,
-    concurrent: int | None,
-    attempts: int = policy.ATTEMPTS,
-    solver: AgentConfig | None = None,
-    solver_k: int = policy.SOLVER_K,
-    survey_file: Path | None = None,
-    stress: int = policy.STRESS,
-    pack: Path | None = None,
-) -> None:
-    loaded_pack = load_pack(pack) if pack is not None else None
-    resolved_env = resolve_env(env, loaded_pack)
-    pack_kw = {"pack": pack} if pack is not None else {}
-    if survey_file is not None:
-        plan, survey_job = _survey.load_survey(survey_file), survey_file
-    else:
-        plan, survey_job = await _survey.survey(
-            resolved_env, agent, model, src, env_type, jobs_dir, quiet, **pack_kw
-        )
-    addenda = _build_addenda(plan, n)
+async def _load_or_run_survey(
+    resolved_env: Path, opts: GenerateOptions
+) -> tuple[dict[str, Any], Path]:
+    if opts.survey_file is not None:
+        return _survey.load_survey(opts.survey_file), opts.survey_file
+    return await _survey.survey(
+        resolved_env,
+        opts.agent,
+        opts.model,
+        opts.src,
+        opts.env_type,
+        opts.jobs_dir,
+        opts.quiet,
+        pack=opts.pack,
+    )
+
+
+def _write_ungated(tasks: list[Path], record: dict[str, Any], opts: GenerateOptions) -> None:
+    changed = policy.overrides(min_mutants=opts.min_mutants, max_words=opts.max_words)
+    manifest = {**record, **({"policy": changed} if changed else {})}
+    for task in tasks:
+        (task / "generation.json").write_text(json.dumps(manifest, indent=2))
+        console.print(f"[blue]Written (ungated):[/blue] {task}")
+
+
+async def _run_generate(opts: GenerateOptions) -> None:
+    loaded_pack = load_pack(opts.pack) if opts.pack is not None else None
+    resolved_env = resolve_env(opts.env, loaded_pack)
+    plan, survey_job = await _load_or_run_survey(resolved_env, opts)
+    addenda = _build_addenda(plan, opts.n)
     produced, author_job = await _author.author(
-        resolved_env, agent, model, src, addenda, env_type, jobs_dir, quiet, concurrent, **pack_kw
+        resolved_env,
+        opts.agent,
+        opts.model,
+        opts.src,
+        addenda,
+        opts.env_type,
+        opts.jobs_dir,
+        opts.quiet,
+        opts.concurrent,
+        pack=opts.pack,
+        min_mutants=opts.min_mutants,
     )
     if not produced:
         console.print(f"[red]No task written (job: {author_job})[/red]")
         raise SystemExit(1)
-    tasks = _collect_and_fence(
-        produced, out, src, plan["internals"], plan["shape"] == "service"
-    )
+    tasks = _collect_and_fence(produced, opts, plan["internals"], plan["shape"] == "service")
     record = {
         "environment": resolved_env.resolve().name,
-        "material": material_hashes(src),
-        "agent": agent,
-        "model": model,
+        "material": material_hashes(opts.src),
+        "agent": opts.agent,
+        "model": opts.model,
         "survey": plan,
         "survey_job": str(survey_job),
         "author_job": str(author_job),
         **({"pack": loaded_pack.root.name} if loaded_pack is not None else {}),
     }
-    _report(
-        await _gate.gate(
-            tasks,
-            env_type,
-            jobs_dir,
-            quiet,
-            record,
-            concurrent,
-            attempts,
-            solver,
-            solver_k,
-            stress,
-            **pack_kw,
-        )
+    if opts.no_gate:
+        _write_ungated(tasks, record, opts)
+        return
+    verdicts = await _gate.gate(
+        tasks,
+        opts.env_type,
+        opts.jobs_dir,
+        opts.quiet,
+        record,
+        opts.concurrent,
+        opts.attempts,
+        opts.solver,
+        opts.solver_k,
+        opts.stress,
+        pack=opts.pack,
+        failed_dir=opts.failed_dir,
+        min_mutants=opts.min_mutants,
+        max_words=opts.max_words,
     )
+    _report(verdicts)
 
 
-@app.command()
+@app.command(short_help="Survey an environment, author tasks, fence, and gate them.")
 def generate(
     out: Annotated[Path, Option("-o", "--out", help="Directory to write kept tasks.")],
-    agent: Annotated[str, Option("-a", "--agent", help="Agent that authors the task.")],
-    env: Annotated[
-        Path | None,
-        Option(
-            "-e",
-            "--env",
-            help="Task or environment directory (default: pack's environment/ when --pack is set).",
-        ),
-    ] = None,
-    model: Annotated[
-        str | None, Option("-m", "--model", help="Model for the agent.")
-    ] = None,
-    src: Annotated[
-        Path | None,
-        Option(
-            "--from",
-            help="Privileged material, mounted read-only for the teacher only.",
-        ),
-    ] = None,
+    agent: AgentOption,
+    env: EnvOption = None,
+    model: ModelOption = None,
+    src: FromOption = None,
     n: Annotated[
         int | None,
-        Option(
-            "-n", help="Tasks to author, one per surveyed job (default: every job)."
-        ),
+        Option("-n", help="Tasks to author, one per surveyed job (default: every job)."),
     ] = None,
-    env_type: Annotated[
-        EnvironmentType, Option("--env-type", help="Environment type for the runs.")
-    ] = EnvironmentType.DOCKER,
-    jobs_dir: Annotated[
-        Path | None,
-        Option("--jobs-dir", help="Directory for job results (default: jobs)."),
-    ] = None,
-    quiet: Annotated[
-        bool, Option("-q", "--quiet", help="Suppress trial progress.")
-    ] = False,
-    concurrent: Annotated[
-        int | None,
-        Option("--n-concurrent", min=1, help="Trials to run at once in each phase."),
-    ] = None,
-    attempts: Annotated[
-        int,
-        Option("--attempts", min=1, help="Times the gate runs each control."),
-    ] = policy.ATTEMPTS,
+    env_type: EnvTypeOption = EnvironmentType.DOCKER,
+    jobs_dir: JobsDirOption = None,
+    quiet: QuietOption = False,
+    concurrent: ConcurrentOption = None,
+    attempts: AttemptsOption = policy.ATTEMPTS,
     solver_agent: SolverAgent = policy.SOLVER.name or "",
     solver_model: SolverModel = None,
     solver_k: SolverK = policy.SOLVER_K,
@@ -251,73 +277,67 @@ def generate(
             help="A survey.json from an earlier run to reuse instead of surveying again.",
         ),
     ] = None,
-    pack: Annotated[
-        Path | None,
-        Option(
-            "--pack",
-            help="Pack directory (optional environment/, survey.md, author.md, tools/).",
-        ),
-    ] = None,
+    pack: PackOption = None,
+    no_gate: Annotated[
+        bool,
+        Option("--no-gate", help="Stop after collect and fence without running the gate."),
+    ] = False,
+    failed_dir: FailedDirOption = None,
+    min_mutants: MinMutantsOption = policy.MIN_MUTANTS,
+    max_words: MaxWordsOption = policy.MAX_WORDS,
 ) -> None:
     """Survey ENV, author one task per job in a privileged copy of it, fence, then gate."""
+    opts = GenerateOptions(
+        env=env,
+        out=out,
+        agent=agent,
+        model=model,
+        src=src,
+        n=n,
+        env_type=env_type,
+        jobs_dir=jobs_dir,
+        quiet=quiet,
+        concurrent=concurrent,
+        attempts=attempts,
+        solver=resolve_solver(no_solver, solver_agent, solver_model),
+        solver_k=solver_k,
+        survey_file=survey_file,
+        stress=stress,
+        pack=pack,
+        no_gate=no_gate,
+        failed_dir=failed_dir,
+        min_mutants=min_mutants,
+        max_words=max_words,
+    )
     try:
-        run_async(
-            _run_generate(
-                env,
-                out,
-                agent,
-                model,
-                src,
-                n,
-                env_type,
-                jobs_dir,
-                quiet,
-                concurrent,
-                attempts,
-                _solver(no_solver, solver_agent, solver_model),
-                solver_k,
-                survey_file,
-                stress,
-                pack,
-            )
-        )
+        run_async(_run_generate(opts))
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
         console.print(f"[red]Error: {e}[/red]")
         raise SystemExit(1) from None
 
 
-@app.command()
+@app.command(
+    short_help="Verify tasks against controls, probes, and a solver.",
+    help=_GATE_HELP,
+)
 def gate(
     tasks: Annotated[list[Path], Argument(help="Task directories to check.")],
-    env_type: Annotated[
-        EnvironmentType, Option("--env-type", help="Environment type for the runs.")
-    ] = EnvironmentType.DOCKER,
-    jobs_dir: Annotated[
-        Path | None,
-        Option("--jobs-dir", help="Directory for job results (default: jobs)."),
-    ] = None,
-    quiet: Annotated[
-        bool, Option("-q", "--quiet", help="Suppress trial progress.")
-    ] = False,
-    attempts: Annotated[
-        int,
-        Option("--attempts", min=1, help="Times the gate runs each control."),
-    ] = policy.ATTEMPTS,
+    env_type: EnvTypeOption = EnvironmentType.DOCKER,
+    jobs_dir: JobsDirOption = None,
+    quiet: QuietOption = False,
+    concurrent: ConcurrentOption = None,
+    attempts: AttemptsOption = policy.ATTEMPTS,
     solver_agent: SolverAgent = policy.SOLVER.name or "",
     solver_model: SolverModel = None,
     solver_k: SolverK = policy.SOLVER_K,
     no_solver: NoSolver = False,
     stress: Stress = policy.STRESS,
-    pack: Annotated[
-        Path | None,
-        Option("--pack", help="Pack directory; tests/ copies of its tools/ libraries must match."),
-    ] = None,
+    pack: PackOption = None,
+    failed_dir: FailedDirOption = None,
+    min_mutants: MinMutantsOption = policy.MIN_MUTANTS,
+    max_words: MaxWordsOption = policy.MAX_WORDS,
 ) -> None:
-    """Keep each task only if, in every run, oracle scores 1, nop scores 0, the wrong
-    attempt and every mutant exit 0 and score 0, the generic cheat scores 0, the
-    alternate solution scores 1, the reference solution passes the stress runs, and the
-    cheap solver does not pass it on every run; delete the rest."""
-    solver = _solver(no_solver, solver_agent, solver_model)
+    solver = resolve_solver(no_solver, solver_agent, solver_model)
     try:
         _report(
             run_async(
@@ -326,11 +346,15 @@ def gate(
                     env_type,
                     jobs_dir,
                     quiet,
+                    concurrent=concurrent,
                     attempts=attempts,
                     solver=solver,
                     solver_k=solver_k,
                     stress=stress,
                     pack=pack,
+                    failed_dir=failed_dir,
+                    min_mutants=min_mutants,
+                    max_words=max_words,
                 )
             )
         )

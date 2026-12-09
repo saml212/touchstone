@@ -145,19 +145,21 @@ def _mutant_fate(key: Key, runs: Runs) -> str:
     return "killed"
 
 
-def _mutant_reason(tally: dict[str, list[str]]) -> str:
+def _mutant_reason(tally: dict[str, list[str]], min_mutants: int = MIN_MUTANTS) -> str:
     if tally["survived"]:
         return f"the test accepts a wrong solution: {', '.join(tally['survived'])} scored above 0"
-    if len(tally["killed"]) < MIN_MUTANTS:
+    if len(tally["killed"]) < min_mutants:
         total = sum(len(v) for v in tally.values())
         return (
             f"only {len(tally['killed'])} of {total} mutants ran to the end and scored 0 "
-            f"(need {MIN_MUTANTS}; invalid: {', '.join(tally['invalid']) or 'none'})"
+            f"(need {min_mutants}; invalid: {', '.join(tally['invalid']) or 'none'})"
         )
     return ""
 
 
-async def _probe_mutants(probed: list[Path], harness: Harness, card: Scorecard) -> None:
+async def _probe_mutants(
+    probed: list[Path], harness: Harness, card: Scorecard, min_mutants: int = MIN_MUTANTS
+) -> None:
     """Run every mutant once in place of the solution. Record how many the test killed;
     drop the task when one survives or too few are valid."""
     names = {
@@ -173,7 +175,7 @@ async def _probe_mutants(probed: list[Path], harness: Harness, card: Scorecard) 
             fate = _mutant_fate((twins[names[task, m]], "oracle"), runs)
             tally[fate].append(m.name)
         card.scores[task]["mutants"] = {k: len(v) for k, v in tally.items()}
-        reason = _mutant_reason(tally)
+        reason = _mutant_reason(tally, min_mutants)
         if reason:
             card.reasons[task] = [f"{reason} (mutant job: {job_dir})"]
 
