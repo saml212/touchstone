@@ -675,7 +675,7 @@ async def _finish_unit_survivors(
     try:
         if survivors:
             await _evaluate_survivors(survivors, rt, state, hb, author_job, outcomes)
-    except asyncio.CancelledError:
+    except BaseException:
         if any(o["status"] in _FINALIZED_STATUSES for o in outcomes):
             await _commit_unit_outcomes(hb, outcomes, author_job)
         raise

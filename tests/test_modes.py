@@ -1486,3 +1486,110 @@ class TestLeaseOutcomesErrorsAndAsyncLedger:
             assert "job-2" in authored_addenda[-1]
         finally:
             raw_ledger.close()
+
+    @pytest.mark.asyncio
+    async def test_survivor_exception_commits_earlier_kept_outcome_and_resume_skips_unit(
+        self, tmp_path: Path
+    ) -> None:
+        env = _env(tmp_path)
+        survey_file = tmp_path / "survey.json"
+        survey_file.write_text(_survey_json(shape="code"), encoding="utf-8")
+        ledger = open_ledger(f"sqlite:///{tmp_path / 'ledger.db'}")
+        assert ledger is not None
+        bank = tmp_path / "bank-exc"
+        authored_addenda: list[str] = []
+        call_count = 0
+
+        async def fake_author(
+            env_arg, agent, model, material, addenda, env_type, jobs_dir, quiet, *rest, **kw
+        ):
+            nonlocal call_count
+            authored_addenda.extend(addenda)
+            call_count += 1
+            if call_count == 1:
+                t_kept = _code_task(
+                    tmp_path / "authored" / "k1", "sib-kept", instruction="First survivor kept"
+                )
+                t_boom = _code_task(
+                    tmp_path / "authored" / "b1",
+                    "sib-boom",
+                    instruction="Second survivor raises",
+                )
+                return [t_kept, t_boom], tmp_path / "jobs" / "a-1"
+            t_next = _code_task(
+                tmp_path / "authored" / "n1", "sib-next", instruction="Second unit kept on resume"
+            )
+            return [t_next], tmp_path / "jobs" / f"a-{call_count}"
+
+        rewards = {
+            ("sib-kept", "anthropic/opus"): [0.0, 0.0, 0.0],
+            ("sib-boom", "anthropic/opus"): [(None, "missing api key")] * 3,
+            ("sib-next", "anthropic/opus"): [0.0, 0.0, 0.0],
+        }
+        backend = _FakePipelineBackend(tmp_path, solver_rewards=rewards)
+        opts = EngineOptions(
+            mode="factory",
+            env=env,
+            out=bank,
+            agent="claude-code",
+            targets=parse_targets(["opus=claude-code:anthropic/opus"]),
+            condition=Condition.parse("fails(opus, 3)", {"opus"}),
+            max_tasks=1,
+            survey_file=survey_file,
+            jobs_dir=tmp_path / "jobs",
+            quiet=True,
+            concurrent=1,
+            attempts=1,
+            solver_k=3,
+            stress=0,
+            min_mutants=0,
+            backend=backend,
+            ledger=ledger,
+        )
+        try:
+            with (
+                patch("touchstone.author.author", side_effect=fake_author),
+                pytest.raises(RuntimeError, match="solver never reached grading"),
+            ):
+                await run_engine(opts)
+            assert (bank / "sib-kept").is_dir()
+            assert not (bank / "sib-boom").exists()
+            author_recs = ledger.list(kind="author")
+            assert len(author_recs) == 1
+            rec = author_recs[0]
+            assert rec.status == "done"
+            assert rec.payload["kept"] is True
+            assert rec.payload["tasks"] == ["sib-kept"]
+            assert [o["status"] for o in rec.payload["outcomes"]] == ["kept"]
+
+            resume_opts = EngineOptions(
+                mode="factory",
+                env=env,
+                out=bank,
+                agent="claude-code",
+                targets=parse_targets(["opus=claude-code:anthropic/opus"]),
+                condition=Condition.parse("fails(opus, 3)", {"opus"}),
+                max_kept=1,
+                max_tasks=1,
+                survey_file=survey_file,
+                jobs_dir=tmp_path / "jobs",
+                quiet=True,
+                concurrent=1,
+                attempts=1,
+                solver_k=3,
+                stress=0,
+                min_mutants=0,
+                backend=backend,
+                ledger=ledger,
+            )
+            with patch("touchstone.author.author", side_effect=fake_author):
+                resumed = await run_engine(resume_opts)
+            assert resumed.ledger_hits == 1
+            assert resumed.existing_kept == 1
+            assert resumed.added_kept == 1
+            assert resumed.total_kept == 2
+            assert call_count == 2
+            assert "job-1" in authored_addenda[-1]
+            assert (bank / "sib-next").is_dir()
+        finally:
+            ledger.close()
