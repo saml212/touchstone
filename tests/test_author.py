@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from Harbor's generator tests to exercise the Touchstone package and CLI.
 """Stage 2: authoring, collecting, and per-job prompt addenda."""
 
 from unittest.mock import patch
@@ -15,7 +17,7 @@ from touchstone.survey import SURVEY
 
 class TestAuthor:
     @pytest.mark.asyncio
-    async def test_builds_authoring_task_and_returns_produced_dirs(self, tmp_path):
+    async def test_builds_authoring_task_and_returns_produced_dirs(self, tmp_path, capsys):
         env = _env(tmp_path)
         trial = _trial("shop-1", "claude-code", 1.0)
         create, job = _job(tmp_path, [trial])
@@ -58,6 +60,10 @@ class TestAuthor:
         assert config.environment.mounts[1]["source"] == str(SCIGRADE.resolve())
         assert all(m["read_only"] for m in config.environment.mounts)
         assert produced == [produced_root / "refund-twice"]
+        said = capsys.readouterr().out
+        assert "Skipped seven-mutants: 7 mutants (need 8)" in said
+        assert "Skipped no-wrong-attempt: missing solution/wrong.sh" in said
+        assert "Skipped half-written: missing instruction.md" in said
         assert job_dir == job.job_dir
         check = (TEMPLATE / "tests" / "test.sh").read_text()
         assert all(f in check for f in REQUIRED)
@@ -237,14 +243,6 @@ class TestAuthorAddenda:
 
 
 class TestAuthorDiagnostics:
-    def test_says_why_an_authored_task_is_skipped(self, tmp_path, capsys):
-        from touchstone.author import _incomplete
-
-        task = tmp_path / "half"
-        (task / "solution").mkdir(parents=True)
-        (task / "instruction.md").write_text("x")
-        assert _incomplete(task).startswith("missing task.toml")
-
     def test_collect_says_when_every_name_is_taken(self, tmp_path):
         from touchstone.author import _collect_one
 

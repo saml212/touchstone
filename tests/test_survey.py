@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from Harbor's generator tests to exercise the Touchstone package and CLI.
 """Stage 1: survey validation, the job mix, and reusing a saved survey."""
 
 import json

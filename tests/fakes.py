@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from Harbor's generator tests to exercise the Touchstone package and CLI.
 """Fake tasks, trials and Harbor jobs shared by the pipeline tests."""
 
 import json

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from Harbor's generator tests to exercise the Touchstone package and CLI.
 """Stage 4: the gate's controls and probes, and what it records."""
 
 import json
