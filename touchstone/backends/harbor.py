@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -78,6 +77,36 @@ def _validate_ec2_options(kwargs: Mapping[str, Any]) -> None:
         raise FileNotFoundError(f"EC2 ssh_key_path not found: {ssh_key}")
 
 
+def _is_ephemeral_ec2(env_type: EnvironmentType, opts: Mapping[str, Any]) -> bool:
+    return env_type == EnvironmentType.EC2 and opts.get("launch_mode", "ephemeral") == "ephemeral"
+
+
+def _parse_optional_bool(value: Any, name: str) -> bool | None:
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise ValueError(f"Option '{name}' must be a boolean, got {value!r}.")
+    return value
+
+
+def _resolve_keep_instances(
+    env_type: EnvironmentType, opts: dict[str, Any], delete: bool | None
+) -> tuple[bool, bool | None]:
+    if env_type != EnvironmentType.EC2:
+        return False, delete
+    raw_keep = opts.pop("keep_instances", False)
+    if not isinstance(raw_keep, bool):
+        raise ValueError(f"Option 'keep_instances' must be a boolean, got {raw_keep!r}.")
+    if raw_keep and delete is None:
+        return True, False
+    if delete is False and not raw_keep and _is_ephemeral_ec2(env_type, opts):
+        raise ValueError(
+            "EC2 'delete = false' conflicts with Touchstone's instance guard; "
+            "set 'keep_instances = true' in [backend.ec2] to leave instances running."
+        )
+    return raw_keep, delete
+
+
 def _mounts_to_uploads(mounts: list[ServiceVolumeConfig]) -> list[dict[str, Any]]:
     uploads: list[dict[str, Any]] = []
     for mount in mounts:
@@ -111,11 +140,13 @@ class HarborBackend:
         opts = dict(options or {})
         raw_arch = opts.pop("arch", None)
         self._arch_override: str | None = normalize_arch(raw_arch) if raw_arch else None
-        self.delete: bool | None = opts.pop("delete", None)
-        self.force_build: bool | None = opts.pop("force_build", None)
-        # Touchstone terminates every EC2 instance a run launched when the run ends;
-        # keep_instances = true in [backend.ec2] leaves them for debugging.
-        self.keep_instances: bool = bool(opts.pop("keep_instances", False))
+        delete = _parse_optional_bool(opts.pop("delete", None), "delete")
+        self.force_build: bool | None = _parse_optional_bool(
+            opts.pop("force_build", None), "force_build"
+        )
+        # Touchstone terminates every ephemeral EC2 instance a run launched when the run ends;
+        # keep_instances = true in [backend.ec2] leaves them running for debugging.
+        self.keep_instances, self.delete = _resolve_keep_instances(env_type, opts, delete)
         # An EC2 trial boots a VM and installs Docker before the task's own build starts,
         # so the task's build_timeout_sec is stretched by this factor there.
         is_ec2 = env_type == EnvironmentType.EC2
@@ -237,26 +268,13 @@ class HarborBackend:
         return Path(job.job_dir), result
 
     async def _run_ec2(self, config: JobConfig) -> tuple[Path, JobResult]:
-        """Tag every instance with this run's id and terminate them all when it ends."""
-        run_id = ec2_guard.new_run_id()
+        """Tag ephemeral EC2 instances with this run's id and terminate them when it ends."""
         kwargs = {**self._env_kwargs, **config.environment.kwargs}
+        if kwargs.get("launch_mode", "ephemeral") != "ephemeral":
+            return await self._start(self._prepare_config(config))
+        run_id = ec2_guard.new_run_id()
         env = config.environment.model_copy(update={"kwargs": ec2_guard.tagged(kwargs, run_id)})
         prepared = self._prepare_config(config.model_copy(update={"environment": env}))
-        try:
+        if self.keep_instances:
             return await self._start(prepared)
-        finally:
-            if not self.keep_instances:
-                await asyncio.to_thread(_reap, kwargs, run_id)
-
-
-def _reap(kwargs: Mapping[str, Any], run_id: str) -> None:
-    try:
-        left = ec2_guard.terminate_run(ec2_guard.ec2_client(kwargs), run_id)
-    except Exception as exc:  # never hide the job's own error; say what to clean up
-        print(
-            f"WARNING: could not check for EC2 instances left by run {run_id}: {exc}. "
-            f"Terminate any instance tagged {ec2_guard.RUN_TAG}={run_id}."
-        )
-        return
-    if left:
-        print(f"Terminated {len(left)} EC2 instance(s) left by run {run_id}: {', '.join(left)}")
+        return await ec2_guard.run_guarded(run_id, kwargs, lambda: self._start(prepared))

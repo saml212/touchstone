@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from typing import Any
 
 import pytest
 
+from touchstone.backends import ec2_guard
 from touchstone.backends.base import CommandResult
 
 
@@ -39,3 +41,23 @@ def _offline_local_docker_preflight(
         monkeypatch.setenv("TOUCHSTONE_CONFIG", str(empty))
         monkeypatch.delenv("TOUCHSTONE_SOLVER_AGENT", raising=False)
         monkeypatch.delenv("TOUCHSTONE_SOLVER_MODEL", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _offline_ec2_guard_isolation(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Ensure offline unit tests never reach real boto3/IMDS or leak active runs."""
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    unexpected: list[dict[str, Any]] = []
+
+    def _forbidden_ec2_client(kwargs: Mapping[str, Any]) -> Any:
+        unexpected.append(dict(kwargs))
+        raise AssertionError("Offline test attempted to create a real EC2 client")
+
+    monkeypatch.setattr("touchstone.backends.ec2_guard.ec2_client", _forbidden_ec2_client)
+    yield
+    leaked = list(ec2_guard._ACTIVE_RUNS)
+    ec2_guard._ACTIVE_RUNS.clear()
+    assert not unexpected, (
+        f"Offline test reached ec2_guard.ec2_client without stubbing it: {unexpected}"
+    )
+    assert not leaked, f"Test left active EC2 runs registered: {leaked}"

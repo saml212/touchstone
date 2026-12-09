@@ -38,12 +38,15 @@ Use **one or more long-lived EC2 Docker hosts over `ssh`** as the primary AWS pa
 Keep Harbor's **ephemeral `ec2`** backend as an opt-in path when you specifically need per-trial VM isolation:
 
 - Because fenced tasks set `verifier.environment_mode = "separate"`, ephemeral `ec2` launches **two** EC2 VMs per trial — roughly **660 VMs for a 10-task gate** across all phases — incurring repeated `instance_status_ok` boot waits, cold `docker compose build`s with no layer cache, and vCPU quota pressure.
-- Every instance a run launches is tagged `project=touchstone` and `touchstone:run=<run id>`,
-  plus any `tags` you set. When the run ends, normally, on an error, or on Ctrl-C,
-  Touchstone terminates every instance with that run id that is still alive. Set
-  `keep_instances = true` to leave them for debugging. A controller killed with `kill -9` or
-  a lost machine cannot clean up after itself, so in a shared account also run a scheduled
-  reaper on the `project=touchstone` tag.
+- Every instance an ephemeral run launches is tagged `project=touchstone` and
+  `touchstone:run=<run id>` (on top of any `tags` you set; user tags cannot override
+  either key). When the run ends — normally, on an error, on cancellation, or on Ctrl-C —
+  Touchstone terminates every still-live instance matching **both** `project=touchstone`
+  and that run's `touchstone:run` id (leaving other workloads in the account and
+  `launch_mode = "attach"` hosts untouched). Set `keep_instances = true` in `[backend.ec2]`
+  to leave ephemeral instances running for debugging (this also defaults `delete = false`).
+  A controller killed with `kill -9` or a lost machine cannot clean up after itself, so in
+  a shared account also run a scheduled reaper on the `project=touchstone` tag.
 - Pre-baking Docker into the AMI (`bootstrap_docker = false`) avoids repeating Docker installation on every VM. `launch_mode = "attach"` is rejected when `n_concurrent_trials > 1` because concurrent trials share `/logs/*` on the attached host.
 
 ## Configuration examples
