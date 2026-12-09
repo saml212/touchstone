@@ -22,6 +22,7 @@ from .. import policy
 from .. import survey as _survey
 from ..agents import agent_config
 from ..harness import material_hashes
+from ..packs import load_pack, resolve_env
 from . import app
 
 console = Console()
@@ -129,7 +130,7 @@ def _collect_and_fence(
 
 
 async def _run_generate(
-    env: Path,
+    env: Path | None,
     out: Path,
     agent: str,
     model: str | None,
@@ -144,16 +145,20 @@ async def _run_generate(
     solver_k: int = policy.SOLVER_K,
     survey_file: Path | None = None,
     stress: int = policy.STRESS,
+    pack: Path | None = None,
 ) -> None:
+    loaded_pack = load_pack(pack) if pack is not None else None
+    resolved_env = resolve_env(env, loaded_pack)
+    pack_kw = {"pack": pack} if pack is not None else {}
     if survey_file is not None:
         plan, survey_job = _survey.load_survey(survey_file), survey_file
     else:
         plan, survey_job = await _survey.survey(
-            env, agent, model, src, env_type, jobs_dir, quiet
+            resolved_env, agent, model, src, env_type, jobs_dir, quiet, **pack_kw
         )
     addenda = _build_addenda(plan, n)
     produced, author_job = await _author.author(
-        env, agent, model, src, addenda, env_type, jobs_dir, quiet, concurrent
+        resolved_env, agent, model, src, addenda, env_type, jobs_dir, quiet, concurrent, **pack_kw
     )
     if not produced:
         console.print(f"[red]No task written (job: {author_job})[/red]")
@@ -162,13 +167,14 @@ async def _run_generate(
         produced, out, src, plan["internals"], plan["shape"] == "service"
     )
     record = {
-        "environment": env.resolve().name,
+        "environment": resolved_env.resolve().name,
         "material": material_hashes(src),
         "agent": agent,
         "model": model,
         "survey": plan,
         "survey_job": str(survey_job),
         "author_job": str(author_job),
+        **({"pack": loaded_pack.root.name} if loaded_pack is not None else {}),
     }
     _report(
         await _gate.gate(
@@ -182,20 +188,23 @@ async def _run_generate(
             solver,
             solver_k,
             stress,
+            **pack_kw,
         )
     )
 
 
 @app.command()
 def generate(
-    env: Annotated[
-        Path,
-        Option(
-            "-e", "--env", help="Task or environment directory the teacher works in."
-        ),
-    ],
     out: Annotated[Path, Option("-o", "--out", help="Directory to write kept tasks.")],
     agent: Annotated[str, Option("-a", "--agent", help="Agent that authors the task.")],
+    env: Annotated[
+        Path | None,
+        Option(
+            "-e",
+            "--env",
+            help="Task or environment directory (default: pack's environment/ when --pack is set).",
+        ),
+    ] = None,
     model: Annotated[
         str | None, Option("-m", "--model", help="Model for the agent.")
     ] = None,
@@ -242,6 +251,13 @@ def generate(
             help="A survey.json from an earlier run to reuse instead of surveying again.",
         ),
     ] = None,
+    pack: Annotated[
+        Path | None,
+        Option(
+            "--pack",
+            help="Pack directory (optional environment/, survey.md, author.md, tools/).",
+        ),
+    ] = None,
 ) -> None:
     """Survey ENV, author one task per job in a privileged copy of it, fence, then gate."""
     try:
@@ -262,6 +278,7 @@ def generate(
                 solver_k,
                 survey_file,
                 stress,
+                pack,
             )
         )
     except (OSError, ValueError, RuntimeError, ValidationError) as e:

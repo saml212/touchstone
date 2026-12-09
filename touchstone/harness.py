@@ -204,6 +204,7 @@ async def _run_template(
     material: Path | None,
     harness: Harness,
     addenda: list[str],
+    extra_mounts: list[ServiceVolumeConfig] | None = None,
 ) -> tuple[list[Path], Path, Any]:
     """Run one template task per addendum in a privileged copy of env."""
     env_dir = env / "environment" if (env / "environment").is_dir() else env
@@ -216,6 +217,8 @@ async def _run_template(
     ]
     if material is not None:
         mounts.append(_mount(material, "/privileged/material"))
+    if extra_mounts:
+        mounts.extend(extra_mounts)
     job, result = await harness.run(task_dirs, [agent], mounts=mounts)
     outs = [
         Path(job.job_dir) / trial.trial_name / "artifacts" / "out" for trial in result.trial_results

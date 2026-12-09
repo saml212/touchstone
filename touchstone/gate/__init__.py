@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -13,6 +12,7 @@ from typing import Any
 from harbor.models.trial.config import AgentConfig
 
 from ..harness import Harness, _reward_runs, _trial_errors, _verdict
+from ..packs import load_pack
 from ..policy import ATTEMPTS, SOLVER_K
 from .probes import (
     ALTERNATE_PROBE,
@@ -56,20 +56,9 @@ def _judge_controls(tasks: list[Path], result: Any, attempts: int) -> Scorecard:
     return card
 
 
-def _pinned(sha_file: Path) -> tuple[str, str]:
-    digest, _, name = sha_file.read_text().strip().partition(" ")
-    return digest, name.strip().lstrip("*") or sha_file.stem
-
-
 def _vendored_reasons(task: Path, pack: Path) -> list[str]:
     """Reasons for each pack library the task vendored but changed."""
-    reasons = []
-    for sha_file in sorted((pack / "tools").glob("*.sha256")):
-        digest, name = _pinned(sha_file)
-        vendored = task / "tests" / name
-        if vendored.is_file() and hashlib.sha256(vendored.read_bytes()).hexdigest() != digest:
-            reasons.append(f"tests/{name} differs from the pack's library")
-    return reasons
+    return load_pack(pack).vendored_reasons(task)
 
 
 async def _run_probes(
@@ -122,11 +111,12 @@ async def gate(
     all solver_k runs. Write generation.json for each kept task.
     """
     _check_gate_args(tasks, attempts, solver_k)
+    loaded_pack = load_pack(pack) if pack is not None else None
     harness = Harness(env_type, jobs_dir, quiet, concurrent)
     job, result = await harness.run(tasks, [ORACLE, NOP], attempts)
     card = _judge_controls(tasks, result, attempts)
-    for t in tasks if pack else []:
-        card.reasons[t] += _vendored_reasons(t, pack)
+    for t in tasks if loaded_pack is not None else []:
+        card.reasons[t] += loaded_pack.vendored_reasons(t)
     await _run_probes(tasks, harness, card, attempts, stress)
     solved = {}
     if solver:

@@ -9,8 +9,11 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from harbor.models.trial.config import ServiceVolumeConfig
+
 from .agents import agent_config
 from .harness import Harness, _files, _run_template, material_hashes
+from .packs import combine_prompt, load_pack
 from .policy import MIN_MUTANTS
 from .survey import NAME
 
@@ -28,6 +31,17 @@ REQUIRED = (
 EMPTY = hashlib.sha256(b"").hexdigest()
 
 
+def _apply_pack(
+    addenda: list[str], pack: Path | None
+) -> tuple[list[str], list[ServiceVolumeConfig]]:
+    if pack is None:
+        return addenda, []
+    loaded = load_pack(pack)
+    overlay = loaded.author_prompt()
+    combined = [combine_prompt(overlay, a) for a in addenda] if overlay else addenda
+    return combined, loaded.author_mounts()
+
+
 async def author(
     env: Path,
     agent: str,
@@ -38,11 +52,20 @@ async def author(
     jobs_dir: Path | None,
     quiet: bool,
     concurrent: int | None = None,
+    *,
+    pack: Path | None = None,
 ) -> tuple[list[Path], Path]:
     """Run the author template once per addendum; return the produced task dirs."""
+    effective_addenda, extra_mounts = _apply_pack(addenda, pack)
     harness = Harness(env_type, jobs_dir, quiet, concurrent)
     outs, job_dir, _ = await _run_template(
-        TEMPLATE, env, agent_config(agent, model), material, harness, addenda
+        TEMPLATE,
+        env,
+        agent_config(agent, model),
+        material,
+        harness,
+        effective_addenda,
+        extra_mounts=extra_mounts,
     )
     written = [p for out in outs if out.is_dir() for p in sorted(out.iterdir()) if p.is_dir()]
     produced = []
