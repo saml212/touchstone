@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -14,6 +15,7 @@ from harbor.models.job.config import JobConfig
 from harbor.models.job.result import JobResult
 from harbor.models.trial.config import EnvironmentConfig, ServiceVolumeConfig
 
+from touchstone.backends import ec2_guard
 from touchstone.backends.base import CommandRunner, normalize_arch, run_subprocess
 
 PRIVILEGED_IMPORT_PATH = "touchstone.backends.privileged:PrivilegedUploadEnvironment"
@@ -110,6 +112,9 @@ class HarborBackend:
         self._arch_override: str | None = normalize_arch(raw_arch) if raw_arch else None
         self.delete: bool | None = opts.pop("delete", None)
         self.force_build: bool | None = opts.pop("force_build", None)
+        # Touchstone terminates every EC2 instance a run launched when the run ends;
+        # keep_instances = true in [backend.ec2] leaves them for debugging.
+        self.keep_instances: bool = bool(opts.pop("keep_instances", False))
         self._env_kwargs: dict[str, Any] = opts
         self._cached_arch: str | None = None
         self._runner = runner
@@ -212,7 +217,36 @@ class HarborBackend:
         return prepared
 
     async def run(self, config: JobConfig) -> tuple[Path, JobResult]:
-        prepared = self._prepare_config(config)
+        if self.env_type != EnvironmentType.EC2:
+            return await self._start(self._prepare_config(config))
+        return await self._run_ec2(config)
+
+    async def _start(self, prepared: JobConfig) -> tuple[Path, JobResult]:
         job = await harbor.job.Job.create(prepared)
         result = await job.run()
         return Path(job.job_dir), result
+
+    async def _run_ec2(self, config: JobConfig) -> tuple[Path, JobResult]:
+        """Tag every instance with this run's id and terminate them all when it ends."""
+        run_id = ec2_guard.new_run_id()
+        kwargs = {**self._env_kwargs, **config.environment.kwargs}
+        env = config.environment.model_copy(update={"kwargs": ec2_guard.tagged(kwargs, run_id)})
+        prepared = self._prepare_config(config.model_copy(update={"environment": env}))
+        try:
+            return await self._start(prepared)
+        finally:
+            if not self.keep_instances:
+                await asyncio.to_thread(_reap, kwargs, run_id)
+
+
+def _reap(kwargs: Mapping[str, Any], run_id: str) -> None:
+    try:
+        left = ec2_guard.terminate_run(ec2_guard.ec2_client(kwargs), run_id)
+    except Exception as exc:  # never hide the job's own error; say what to clean up
+        print(
+            f"WARNING: could not check for EC2 instances left by run {run_id}: {exc}. "
+            f"Terminate any instance tagged {ec2_guard.RUN_TAG}={run_id}."
+        )
+        return
+    if left:
+        print(f"Terminated {len(left)} EC2 instance(s) left by run {run_id}: {', '.join(left)}")

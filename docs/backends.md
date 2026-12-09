@@ -25,7 +25,12 @@ Use **one or more long-lived EC2 Docker hosts over `ssh`** as the primary AWS pa
 Keep Harbor's **ephemeral `ec2`** backend as an opt-in path when you specifically need per-trial VM isolation:
 
 - Because fenced tasks set `verifier.environment_mode = "separate"`, ephemeral `ec2` launches **two** EC2 VMs per trial — roughly **660 VMs for a 10-task gate** across all phases — incurring repeated `instance_status_ok` boot waits, cold `docker compose build`s with no layer cache, and vCPU quota pressure.
-- If the local controller process crashes or is killed before `stop(delete=True)`, ephemeral instances can remain running. Tag ephemeral instances (`tags = { touchstone = "ephemeral" }`) and run an AWS scheduled reaper (e.g. Lambda/EventBridge terminating tagged instances older than your max trial duration) if you use ephemeral `ec2`.
+- Every instance a run launches is tagged `project=touchstone` and `touchstone:run=<run id>`,
+  plus any `tags` you set. When the run ends, normally, on an error, or on Ctrl-C,
+  Touchstone terminates every instance with that run id that is still alive. Set
+  `keep_instances = true` to leave them for debugging. A controller killed with `kill -9` or
+  a lost machine cannot clean up after itself, so in a shared account also run a scheduled
+  reaper on the `project=touchstone` tag.
 - Pre-baking Docker into the AMI (`bootstrap_docker = false`) avoids repeating Docker installation on every VM. `launch_mode = "attach"` is rejected when `n_concurrent_trials > 1` because concurrent trials share `/logs/*` on the attached host.
 
 ## Configuration examples
@@ -108,7 +113,7 @@ ssh_key_path = "~/.ssh/touchstone-ci.pem"
 ssh_user = "ubuntu"
 bootstrap_docker = false
 root_volume_size_gb = 50
-tags = { touchstone = "ephemeral" }
+tags = { owner = "your-team" }   # added to project=touchstone and the run tag
 
 [ledger]
 url = "s3://your-bucket/touchstone-ledger"
