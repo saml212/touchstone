@@ -9,8 +9,11 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from harbor.models.trial.config import ServiceVolumeConfig
+
 from .agents import agent_config
-from .harness import Harness, _files, _run_template, material_hashes
+from .harness import Harness, _files, _run_template, _unique_dest, material_hashes
+from .packs import combine_prompt, load_pack
 from .policy import MIN_MUTANTS
 from .survey import NAME
 
@@ -28,6 +31,17 @@ REQUIRED = (
 EMPTY = hashlib.sha256(b"").hexdigest()
 
 
+def _apply_pack(
+    addenda: list[str], pack: Path | None
+) -> tuple[list[str], list[ServiceVolumeConfig]]:
+    if pack is None:
+        return addenda, []
+    loaded = load_pack(pack)
+    overlay = loaded.author_prompt()
+    combined = [combine_prompt(overlay, a) for a in addenda] if overlay else addenda
+    return combined, loaded.author_mounts()
+
+
 async def author(
     env: Path,
     agent: str,
@@ -38,16 +52,28 @@ async def author(
     jobs_dir: Path | None,
     quiet: bool,
     concurrent: int | None = None,
+    *,
+    pack: Path | None = None,
+    min_mutants: int = MIN_MUTANTS,
 ) -> tuple[list[Path], Path]:
     """Run the author template once per addendum; return the produced task dirs."""
+    if min_mutants < 0:
+        raise ValueError("min_mutants must be at least 0")
+    effective_addenda, extra_mounts = _apply_pack(addenda, pack)
     harness = Harness(env_type, jobs_dir, quiet, concurrent)
     outs, job_dir, _ = await _run_template(
-        TEMPLATE, env, agent_config(agent, model), material, harness, addenda
+        TEMPLATE,
+        env,
+        agent_config(agent, model),
+        material,
+        harness,
+        effective_addenda,
+        extra_mounts=extra_mounts,
     )
     written = [p for out in outs if out.is_dir() for p in sorted(out.iterdir()) if p.is_dir()]
     produced = []
     for task in written:
-        why = _incomplete(task)
+        why = _incomplete(task, min_mutants)
         if why:
             print(f"Skipped {task.name}: {why}")
         else:
@@ -55,13 +81,13 @@ async def author(
     return produced, job_dir
 
 
-def _incomplete(task: Path) -> str:
+def _incomplete(task: Path, min_mutants: int = MIN_MUTANTS) -> str:
     """Why an authored task cannot be gated, or "" when it has every required file."""
     missing = [f for f in REQUIRED if not (task / f).is_file()]
     if missing:
         return f"missing {', '.join(missing)}"
-    if len(mutants(task)) < MIN_MUTANTS:
-        return f"{len(mutants(task))} mutants (need {MIN_MUTANTS})"
+    if len(mutants(task)) < min_mutants:
+        return f"{len(mutants(task))} mutants (need {min_mutants})"
     return ""
 
 
@@ -77,10 +103,7 @@ def _collect_one(src: Path, out: Path, banned: set[str]) -> Path:
     name = src.name
     if not NAME.match(name):
         raise ValueError(f"bad task name: {name}")
-    candidates = (out / name, *(out / f"{name}-{i}" for i in range(2, 100)))
-    dest = next((d for d in candidates if not d.exists()), None)
-    if dest is None:
-        raise ValueError(f"{out} already holds 99 tasks named {name}")
+    dest = _unique_dest(out, name)
     copies = {file: (dest / file.relative_to(src)).resolve() for file in _files(src)}
     _validate_copies(copies, dest, banned)
     for file, target in copies.items():

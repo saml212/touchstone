@@ -370,3 +370,16 @@ class TestFence:
         cfg = tomllib.loads((task / "task.toml").read_text())
         assert cfg["agent"]["timeout_sec"] == want
         assert cfg["verifier"]["environment_mode"] == "separate"
+
+    def test_honors_custom_max_words(self, tmp_path):
+        task_150 = _task(tmp_path, "long", **{"instruction.md": "word " * 150})
+        fence(task_150, [], True, max_words=200)
+        assert (task_150 / "tests" / "Dockerfile").exists()
+
+        task_60 = _task(tmp_path, "short", **{"instruction.md": "word " * 60})
+        with pytest.raises(ValueError, match="60 words; a request is at most 50"):
+            fence(task_60, [], True, max_words=50)
+        assert not (task_60 / "tests" / "Dockerfile").exists()
+
+        with pytest.raises(ValueError, match="max_words"):
+            fence(task_60, [], True, max_words=0)

@@ -11,6 +11,7 @@ from typing import Any
 
 from .agents import agent_config
 from .harness import Harness, _reward_runs, _run_template
+from .packs import load_pack
 
 SURVEY = Path(__file__).parent / "prompts" / "survey"
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -92,11 +93,14 @@ async def survey(
     env_type: Any,
     jobs_dir: Path | None,
     quiet: bool,
+    *,
+    pack: Path | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Ask the agent what the system's interface, internals and jobs are."""
+    addendum = load_pack(pack).survey_prompt() if pack is not None else ""
     harness = Harness(env_type, jobs_dir, quiet)
     outs, job_dir, result = await _run_template(
-        SURVEY, env, agent_config(agent, model), material, harness, [""]
+        SURVEY, env, agent_config(agent, model), material, harness, [addendum]
     )
     plan = next((o / "survey.json" for o in outs if (o / "survey.json").is_file()), None)
     if plan is None or not any(1.0 in r for r in _reward_runs(result).values()):

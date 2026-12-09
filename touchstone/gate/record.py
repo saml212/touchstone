@@ -14,6 +14,7 @@ from typing import Any
 import toml
 
 from ..agents import AGENT_ALIASES
+from ..harness import _unique_dest
 
 
 @dataclass
@@ -75,24 +76,77 @@ def _earlier_manifest(task: Path) -> dict[str, Any]:
     return earlier if isinstance(earlier, dict) else {}
 
 
+def move_failed(task: Path, failed_dir: Path) -> Path:
+    """Move a failed task directory into failed_dir, suffixing on name collisions."""
+    resolved = task.resolve()
+    target_root = failed_dir.resolve()
+    if resolved == target_root or resolved in target_root.parents:
+        raise ValueError(f"failed_dir {failed_dir} cannot be inside task {task}")
+    target_root.mkdir(parents=True, exist_ok=True)
+    dest = _unique_dest(target_root, resolved.name)
+    shutil.move(str(resolved), str(dest))
+    return dest
+
+
+def _dispose_failed(task: Path, why: str, job: str, failed_dir: Path | None) -> dict[str, Any]:
+    verdict: dict[str, Any] = {"kept": False, "reason": why, "job": job}
+    if failed_dir is None:
+        shutil.rmtree(task)
+    else:
+        verdict["moved_to"] = str(move_failed(task, failed_dir))
+    return verdict
+
+
+def _merge_policy(
+    earlier: dict[str, Any], record: dict[str, Any], gate_policy: dict[str, int]
+) -> dict[str, int]:
+    merged: dict[str, int] = {}
+    for source in (earlier.get("policy"), record.get("policy")):
+        if isinstance(source, dict):
+            merged.update(source)
+    if "min_mutants" in gate_policy:
+        merged["min_mutants"] = gate_policy["min_mutants"]
+    else:
+        merged.pop("min_mutants", None)
+    return merged
+
+
+def _merge_manifest(
+    task: Path,
+    record: dict[str, Any],
+    scores: dict[str, Any],
+    gate_policy: dict[str, int],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    earlier = _earlier_manifest(task)
+    rates = _solve_rates(earlier.get("solve_rates") or [], record, scores)
+    manifest = {**earlier, **record, "rewards": scores}
+    merged_policy = _merge_policy(earlier, record, gate_policy)
+    if merged_policy:
+        manifest["policy"] = merged_policy
+    else:
+        manifest.pop("policy", None)
+    if rates:
+        manifest["solve_rates"] = rates
+    return manifest, rates
+
+
 def _apply_gate_verdicts(
-    tasks: list[Path], card: Scorecard, record: dict[str, Any]
+    tasks: list[Path],
+    card: Scorecard,
+    record: dict[str, Any],
+    failed_dir: Path | None = None,
+    gate_policy: dict[str, int] | None = None,
 ) -> dict[Path, dict[str, Any]]:
-    """Delete failed tasks. For a kept one, write generation.json (what an earlier gate
-    run recorded stays unless this run measured it again) and publish the checks and
-    solve rates in task.toml."""
+    """Delete failed tasks (or move them into failed_dir). For a kept one, write
+    generation.json (what an earlier gate run recorded stays unless this run measured
+    it again) and publish the checks and solve rates in task.toml."""
     verdicts: dict[Path, dict[str, Any]] = {}
     for task in tasks:
         why, scores = "; ".join(card.reasons[task]), card.scores[task]
         if why:
-            shutil.rmtree(task)
-            verdicts[task] = {"kept": False, "reason": why, "job": record["gate_job"]}
+            verdicts[task] = _dispose_failed(task, why, record["gate_job"], failed_dir)
             continue
-        earlier = _earlier_manifest(task)
-        rates = _solve_rates(earlier.get("solve_rates") or [], record, scores)
-        manifest = {**earlier, **record, "rewards": scores}
-        if rates:
-            manifest["solve_rates"] = rates
+        manifest, rates = _merge_manifest(task, record, scores, gate_policy or {})
         (task / "generation.json").write_text(json.dumps(manifest, indent=2))
         _publish(task, record["attempts"], scores, rates)
         verdicts[task] = {"kept": True, "rewards": scores}

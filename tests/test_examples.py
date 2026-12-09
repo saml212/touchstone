@@ -14,8 +14,9 @@ import yaml
 
 from touchstone.author import REQUIRED
 from touchstone.fence import _mounts, _snapshot_sound, fence
-from touchstone.gate import _pinned, _vendored_reasons
+from touchstone.gate import _vendored_reasons
 from touchstone.gate.probes import same_script
+from touchstone.packs import _pinned
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 

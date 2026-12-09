@@ -21,3 +21,13 @@ MIN_MUTANTS = 8
 # An alternate solution this close to solve.sh (ratio of matching code lines) is the same
 # script reformatted, not a different approach.
 SAME_SCRIPT = 0.95
+
+
+def overrides(*, min_mutants: int = MIN_MUTANTS, max_words: int = MAX_WORDS) -> dict[str, int]:
+    """Return only the thresholds that differ from the defaults in this module."""
+    changed: dict[str, int] = {}
+    if min_mutants != MIN_MUTANTS:
+        changed["min_mutants"] = min_mutants
+    if max_words != MAX_WORDS:
+        changed["max_words"] = max_words
+    return changed

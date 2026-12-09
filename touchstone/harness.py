@@ -38,6 +38,15 @@ def _mkdir(jobs_dir: Path | None) -> Path:
     return path
 
 
+def _unique_dest(root: Path, name: str) -> Path:
+    """Return `root / name` or the first unused `root / f'{name}-2' .. '-99'`."""
+    candidates = (root / name, *(root / f"{name}-{i}" for i in range(2, 100)))
+    dest = next((d for d in candidates if not d.exists()), None)
+    if dest is None:
+        raise ValueError(f"{root} already holds 99 tasks named {name}")
+    return dest
+
+
 def _files(root: Path) -> list[Path]:
     if root.is_file():
         return [root]
@@ -204,6 +213,7 @@ async def _run_template(
     material: Path | None,
     harness: Harness,
     addenda: list[str],
+    extra_mounts: list[ServiceVolumeConfig] | None = None,
 ) -> tuple[list[Path], Path, Any]:
     """Run one template task per addendum in a privileged copy of env."""
     env_dir = env / "environment" if (env / "environment").is_dir() else env
@@ -216,6 +226,8 @@ async def _run_template(
     ]
     if material is not None:
         mounts.append(_mount(material, "/privileged/material"))
+    if extra_mounts:
+        mounts.extend(extra_mounts)
     job, result = await harness.run(task_dirs, [agent], mounts=mounts)
     outs = [
         Path(job.job_dir) / trial.trial_name / "artifacts" / "out" for trial in result.trial_results

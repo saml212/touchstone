@@ -686,3 +686,174 @@ class TestAgentAliases:
             import_path="touchstone.agents.agy_host:AgyHost",
             model_name="gemini-4-neon-xhigh",
         )
+
+    def test_agent_config_resolves_module_colon_class_import_paths(self) -> None:
+        custom = g.agent_config("my_pkg.custom:MyAgent", "my-model")
+        assert custom == AgentConfig(
+            import_path="my_pkg.custom:MyAgent",
+            model_name="my-model",
+        )
+        assert custom.name is None
+
+        direct_host = g.agent_config("touchstone.agents.agy_host:AgyHost")
+        assert direct_host == AgentConfig(
+            import_path="touchstone.agents.agy_host:AgyHost",
+            model_name=None,
+        )
+        assert AgentFactory.get_agent_class_from_config(direct_host) is AgyHost
+
+    @pytest.mark.asyncio
+    async def test_survey_and_author_accept_module_colon_class_agents(
+        self, tmp_path: Path
+    ) -> None:
+        env = tmp_path / "shop" / "environment"
+        env.mkdir(parents=True)
+        (env / "Dockerfile").write_text("FROM python:3.13\n", encoding="utf-8")
+
+        seen: list[AgentConfig] = []
+
+        async def create(config):
+            seen.append(config.agents[0])
+            job_dir = tmp_path / "jobs" / f"j-{len(seen)}"
+            trial = NS(
+                task_name="shop-1",
+                trial_name="shop-1__t",
+                trial_uri="file:///nonexistent",
+                config=NS(
+                    task=NS(path=config.tasks[0].path),
+                    agent=NS(name=config.agents[0].name),
+                ),
+                verifier_result=NS(rewards={"reward": 1.0}),
+                exception_info=None,
+            )
+            out = job_dir / trial.trial_name / "artifacts" / "out"
+            out.mkdir(parents=True)
+            (out / "survey.json").write_text(
+                json.dumps(
+                    {
+                        "shape": "code",
+                        "internals": [],
+                        "jobs": [
+                            {"name": f"j-{i}", "description": f"do {i}"} for i in range(5)
+                        ],
+                    }
+                )
+            )
+            return NS(
+                job_dir=job_dir, run=AsyncMock(return_value=NS(trial_results=[trial]))
+            )
+
+        with patch.object(g.Job, "create", create):
+            await g.survey(
+                tmp_path / "shop",
+                "pkg.agents:SurveyBot",
+                "m-survey",
+                None,
+                "docker",
+                tmp_path / "jobs",
+                True,
+            )
+            await g.author(
+                tmp_path / "shop",
+                "pkg.agents:AuthorBot",
+                "m-author",
+                None,
+                ["Assigned job: a"],
+                "docker",
+                tmp_path / "jobs",
+                True,
+            )
+
+        assert seen == [
+            AgentConfig(import_path="pkg.agents:SurveyBot", model_name="m-survey"),
+            AgentConfig(import_path="pkg.agents:AuthorBot", model_name="m-author"),
+        ]
+
+    def test_cli_gate_and_generate_accept_module_colon_class_agents(
+        self, tmp_path: Path
+    ) -> None:
+        task = tmp_path / "t"
+        task.mkdir()
+        fake_gate = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
+        with patch("touchstone.gate.gate", fake_gate):
+            r1 = CliRunner().invoke(
+                app,
+                [
+                    "gate",
+                    str(task),
+                    "--solver-agent",
+                    "pkg.solvers:FastSolver",
+                    "--solver-model",
+                    "m-1",
+                ],
+            )
+            with_model = fake_gate.call_args.kwargs["solver"]
+            r2 = CliRunner().invoke(
+                app, ["gate", str(task), "--solver-agent", "pkg.solvers:FastSolver"]
+            )
+            without_model = fake_gate.call_args.kwargs["solver"]
+        assert r1.exit_code == 0, r1.output
+        assert r2.exit_code == 0, r2.output
+        assert with_model == AgentConfig(
+            import_path="pkg.solvers:FastSolver", model_name="m-1"
+        )
+        assert without_model == AgentConfig(
+            import_path="pkg.solvers:FastSolver", model_name=None
+        )
+
+        env = tmp_path / "shop" / "environment"
+        env.mkdir(parents=True)
+        (env / "Dockerfile").write_text("FROM python:3.13\n", encoding="utf-8")
+        authored = tmp_path / "out" / "job-0"
+        for rel, text in {
+            "instruction.md": "do it",
+            "task.toml": (
+                'schema_version = "1.4"\nartifacts = ["/app"]\n'
+                "metadata = { expert_time_estimate_hours = 2 }\n"
+            ),
+            "environment/Dockerfile": "FROM python:3.13\n",
+            "tests/test.sh": "echo 1 > /logs/verifier/reward.txt\n",
+            "solution/solve.sh": "true\n",
+            "solution/wrong.sh": "true\n",
+        }.items():
+            (authored / rel).parent.mkdir(parents=True, exist_ok=True)
+            (authored / rel).write_text(text, encoding="utf-8")
+        plan = {
+            "shape": "code",
+            "internals": [],
+            "jobs": [{"name": f"job-{i}", "description": f"d {i}"} for i in range(5)],
+        }
+        survey_mock = AsyncMock(return_value=(plan, tmp_path / "s"))
+        author_mock = AsyncMock(return_value=([authored], tmp_path / "a"))
+        gate_mock = AsyncMock(return_value={authored: {"kept": True, "rewards": {}}})
+        with (
+            patch("touchstone.survey.survey", survey_mock),
+            patch("touchstone.author.author", author_mock),
+            patch("touchstone.gate.gate", gate_mock),
+        ):
+            res = CliRunner().invoke(
+                app,
+                [
+                    "generate",
+                    "-e",
+                    str(tmp_path / "shop"),
+                    "-o",
+                    str(tmp_path / "out2"),
+                    "-a",
+                    "pkg.agents:CustomAuthor",
+                    "-m",
+                    "m-author",
+                    "-n",
+                    "1",
+                    "--solver-agent",
+                    "pkg.agents:CustomSolver",
+                    "--solver-model",
+                    "m-solver",
+                ],
+            )
+        assert res.exit_code == 0, res.output
+        assert survey_mock.call_args.args[1:3] == ("pkg.agents:CustomAuthor", "m-author")
+        assert author_mock.call_args.args[1:3] == ("pkg.agents:CustomAuthor", "m-author")
+        assert gate_mock.call_args.args[7] == AgentConfig(
+            import_path="pkg.agents:CustomSolver", model_name="m-solver"
+        )
