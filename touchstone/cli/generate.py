@@ -24,7 +24,7 @@ from .. import fence as _fence
 from .. import gate as _gate
 from .. import policy
 from .. import survey as _survey
-from ..author import TEMPLATE
+from ..author import JOB_LABELS, TEMPLATE, AuthorUnit, job_addendum
 from ..backends import Backend
 from ..gate.record import move_failed
 from ..harness import SCIGRADE, material_hashes
@@ -46,10 +46,9 @@ from . import app
 from . import common as _cli
 from .common import console
 
-RULE_LABEL = "Rule (for your test; see when it may appear in instruction.md)"
-REQUEST_LABEL = "Assigned request (all that instruction.md says about the job)"
-EVIDENCE_LABEL = "Evidence (where the student finds the rest; check it is there)"
-LABELS = {"request": REQUEST_LABEL, "rule": RULE_LABEL, "evidence": EVIDENCE_LABEL}
+LABELS = JOB_LABELS
+_addendum = job_addendum
+_AuthorUnit = AuthorUnit
 
 _GATE_HELP = """\
 Verify tasks and keep only those that pass every gate rule (see docs/gate.md).
@@ -111,28 +110,6 @@ def _report(verdicts: dict[Path, dict[str, Any]]) -> None:
     all_busy = bool(verdicts) and all(v.get("busy") for v in verdicts.values())
     if not all_busy and not any(v["kept"] for v in verdicts.values()):
         raise SystemExit(1)
-
-
-def _addendum(job: dict[str, Any], shape: str, internals: list[str]) -> str:
-    lines = [f"Assigned job: {job['name']}: {job['description']}"]
-    for key, label in LABELS.items():
-        value = job.get(key)
-        if isinstance(value, str) and value.strip():
-            lines.append(f"{label}: {value.strip()}")
-    lines += [f"Shape: {shape}", f"Internals: {', '.join(internals) or 'none'}"]
-    return "\n".join(lines)
-
-
-@dataclass(frozen=True)
-class _AuthorUnit:
-    job: dict[str, Any]
-    occurrence: int
-    addendum: str
-
-    @property
-    def label(self) -> str:
-        name = str(self.job["name"])
-        return f"{name}#{self.occurrence}" if self.occurrence > 0 else name
 
 
 def _build_units(plan: dict[str, Any], n: int | None) -> list[_AuthorUnit]:

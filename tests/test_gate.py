@@ -773,11 +773,11 @@ class TestPackLibrary:
 def test_every_temp_task_prefix_is_known_to_agy_host():
     from touchstone.author import TEMPLATE
     from touchstone.gate.probes import ALTERNATE_PROBE, CHEAT_PROBE, WRONG_PROBE
-    from touchstone.harness import TEMP_TASK_PREFIXES
+    from touchstone.harness import STAGE_PREFIX, TEMP_TASK_PREFIXES
     from touchstone.survey import SURVEY
 
     used = {f"{p.name}-" for p in (WRONG_PROBE, CHEAT_PROBE, ALTERNATE_PROBE)}
-    used |= {"mutant-", f"{TEMPLATE.name}-", f"{SURVEY.name}-"}
+    used |= {"mutant-", f"{TEMPLATE.name}-", f"{SURVEY.name}-", STAGE_PREFIX}
     assert used == set(TEMP_TASK_PREFIXES)
 
 

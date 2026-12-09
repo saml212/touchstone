@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,36 @@ REQUIRED = (
     ALTERNATE,
 )
 EMPTY = hashlib.sha256(b"").hexdigest()
+
+RULE_LABEL = "Rule (for your test; see when it may appear in instruction.md)"
+REQUEST_LABEL = "Assigned request (all that instruction.md says about the job)"
+EVIDENCE_LABEL = "Evidence (where the student finds the rest; check it is there)"
+JOB_LABELS = {"request": REQUEST_LABEL, "rule": RULE_LABEL, "evidence": EVIDENCE_LABEL}
+
+
+@dataclass(frozen=True)
+class AuthorUnit:
+    """One surveyed job occurrence ready to be authored."""
+
+    job: dict[str, Any]
+    occurrence: int
+    addendum: str
+
+    @property
+    def label(self) -> str:
+        name = str(self.job["name"])
+        return f"{name}#{self.occurrence}" if self.occurrence > 0 else name
+
+
+def job_addendum(job: dict[str, Any], shape: str, internals: list[str]) -> str:
+    """Build the per-job author instruction addendum from one surveyed job."""
+    lines = [f"Assigned job: {job['name']}: {job['description']}"]
+    for key, label in JOB_LABELS.items():
+        value = job.get(key)
+        if isinstance(value, str) and value.strip():
+            lines.append(f"{label}: {value.strip()}")
+    lines += [f"Shape: {shape}", f"Internals: {', '.join(internals) or 'none'}"]
+    return "\n".join(lines)
 
 
 def _apply_pack(
