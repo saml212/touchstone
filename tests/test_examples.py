@@ -1,0 +1,111 @@
+"""Fast static checks for the repository's minimal examples."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import shutil
+import unittest
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from touchstone.author import REQUIRED
+from touchstone.fence import _mounts, _snapshot_sound, fence
+from touchstone.gate import _pinned, _vendored_reasons
+from touchstone.gate.probes import same_script
+
+EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
+
+
+def _load_module(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_code_env_structure_and_unit_tests() -> None:
+    env = EXAMPLES / "code-env"
+    dockerfile = env / "Dockerfile"
+    assert dockerfile.is_file()
+    assert "FROM " in dockerfile.read_text()
+    for name in ("README.md", "inventory.py", "test_inventory.py"):
+        assert (env / name).is_file()
+
+    suite = unittest.defaultTestLoader.discover(str(env), pattern="test_*.py")
+    result = unittest.TestResult()
+    suite.run(result)
+    assert result.wasSuccessful(), result.errors + result.failures
+    assert result.testsRun >= 2
+
+
+def test_service_env_compose_and_snapshot_isolation(tmp_path: Path) -> None:
+    env = EXAMPLES / "service-env"
+    for dockerfile in (env / "Dockerfile", env / "service" / "Dockerfile"):
+        assert dockerfile.is_file()
+        assert "FROM " in dockerfile.read_text()
+
+    compose = yaml.safe_load((env / "docker-compose.yaml").read_text())
+    services = compose["services"]
+    assert "main" in services and "store" in services
+    assert not services["store"].get("volumes")
+    assert not services["store"].get("volumes_from")
+
+    mounts = _mounts(env)
+    artifact = {"source": "/tmp/state.json", "service": "store"}
+    assert _snapshot_sound(artifact, mounts, "python3 -c \"open('/tmp/state.json')\"")
+
+    server = _load_module("example_service_server", env / "service" / "server.py")
+    db_path = tmp_path / "store.db"
+    server.init_db(db_path)
+    snap = server.dump_db(db_path)
+    assert len(snap["items"]) == 3
+    assert len(snap["orders"]) == 3
+
+
+def test_pack_minimal_overlay_and_sha256_pins(tmp_path: Path) -> None:
+    pack = EXAMPLES / "pack-minimal"
+    assert (pack / "author.md").read_text().strip()
+
+    sha_files = sorted((pack / "tools").glob("*.sha256"))
+    assert sha_files
+    for sha_file in sha_files:
+        digest, name = _pinned(sha_file)
+        helper = pack / "tools" / name
+        assert helper.is_file()
+        assert hashlib.sha256(helper.read_bytes()).hexdigest() == digest
+
+    task = tmp_path / "task"
+    (task / "tests").mkdir(parents=True)
+    helper = pack / "tools" / "check_json.py"
+    vendored = task / "tests" / "check_json.py"
+    shutil.copy2(helper, vendored)
+    assert _vendored_reasons(task, pack) == []
+
+    vendored.write_text(vendored.read_text() + "# tampered\n")
+    assert _vendored_reasons(task, pack) == ["tests/check_json.py differs from the pack's library"]
+
+    check_json = _load_module("example_check_json", helper)
+    data = tmp_path / "state.json"
+    reward = tmp_path / "reward.txt"
+    data.write_text(json.dumps({"status": "shipped", "stock": 6}))
+    assert check_json.grade_json(data, {"status": "shipped", "stock": 6}, reward) == 1
+    assert reward.read_text() == "1\n"
+    assert check_json.grade_json(data, {"status": "pending"}, reward) == 0
+    assert reward.read_text() == "0\n"
+
+
+def test_count_the_lines_smoke_task_is_ready_for_gate(tmp_path: Path) -> None:
+    src = EXAMPLES / "count-the-lines"
+    for rel in REQUIRED:
+        assert (src / rel).is_file(), f"missing {rel}"
+    assert not same_script(src / "solution" / "alternate.sh", src / "solution" / "solve.sh")
+
+    copy = tmp_path / "count-the-lines"
+    shutil.copytree(src, copy)
+    fence(copy, [])
+    assert (copy / "tests" / "Dockerfile").is_file()
