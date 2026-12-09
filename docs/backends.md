@@ -2,16 +2,13 @@
 
 Touchstone runs Harbor jobs through one backend selected by configuration.
 `touchstone.toml` (in the current directory or at `TOUCHSTONE_CONFIG`) holds only
-`[backend]`, `[ledger]`, and `[gate]` (`solver_agent` and `solver_model` only).
-Keep rules and numeric thresholds are never configured here (they live in
-`touchstone/policy.py` and CLI flags).
+`[backend]` and `[ledger]`. Keep rules, thresholds, and the solver are never
+configured here (thresholds live in `touchstone/policy.py` and CLI flags; the
+solver is always explicit via `--solver-agent` / `--solver-model` or `--no-solver`).
 
-Precedence: CLI flags (`--backend`, `--ledger` / `--no-ledger`, `--solver-agent` /
-`--solver-model`) > environment (`TOUCHSTONE_BACKEND`, `TOUCHSTONE_LEDGER`,
-`TOUCHSTONE_SOLVER_AGENT`, `TOUCHSTONE_SOLVER_MODEL`) > `touchstone.toml` > defaults
-(`local`, `sqlite:///.touchstone/ledger.db`, and no implicit default solver — pass
-`--solver-agent` / `--solver-model`, configure `[gate]` or `TOUCHSTONE_SOLVER_*`, or pass
-`--no-solver`).
+Precedence: CLI flags (`--backend`, `--ledger` / `--no-ledger`) > environment
+(`TOUCHSTONE_BACKEND`, `TOUCHSTONE_LEDGER`) > `touchstone.toml` > defaults
+(`local`, `sqlite:///.touchstone/ledger.db`).
 
 ## CLI flags
 
@@ -19,7 +16,6 @@ Precedence: CLI flags (`--backend`, `--ledger` / `--no-ledger`, `--solver-agent`
 - **`--env-type TYPE`** on `survey`, `generate`, and `gate`: Harbor environment type alias for `--backend` (`docker` maps to `local`; any other type selects that Harbor backend). Pass either `--backend` or `--env-type`, not both.
 - **Preflight:** `backend.preflight()` runs once at the start of `survey`, `generate`, and `gate` (never in `inspect`), exiting with code 1 and a concise error if the backend is unusable.
 - **`--ledger URL` / `--no-ledger`** on `generate` and `gate`: overrides `TOUCHSTONE_LEDGER` and `[ledger].url`. The default is `sqlite:///.touchstone/ledger.db` in the current directory so reruns skip finished work and print `(ledger hit)` without calling Harbor. Records are committed per task as each finishes; infrastructure outages leave task directories untouched and release active leases instead of writing terminal records.
-- **`[gate]` solver defaults:** set `solver_agent` and/or `solver_model` in `[gate]` (or `TOUCHSTONE_SOLVER_AGENT` / `TOUCHSTONE_SOLVER_MODEL`). Any numeric threshold in `[gate]` is rejected, and overriding `--solver-agent` on the CLI never inherits a `solver_model` configured for a different agent.
 
 ## Backends
 
@@ -66,11 +62,6 @@ delete = true
 
 [ledger]
 url = "sqlite:///.touchstone/ledger.db"
-
-[gate]
-# Optional default solver calibration instrument (numeric thresholds are rejected here).
-solver_agent = "terminus-2"
-solver_model = "deepseek/deepseek-v4-pro"
 ```
 
 ### Remote Docker host over SSH / Tailscale (single host)
@@ -92,11 +83,6 @@ delete = true
 
 [ledger]
 url = "sqlite:///.touchstone/ledger.db"
-
-[gate]
-# Optional default solver calibration instrument (numeric thresholds are rejected here).
-solver_agent = "terminus-2"
-solver_model = "deepseek/deepseek-v4-pro"
 ```
 
 ### AWS EC2 host pool over `ssh` (recommended for AWS at scale, `linux/amd64`)

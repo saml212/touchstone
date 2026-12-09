@@ -11,7 +11,7 @@ Touchstone turns an environment into gated Harbor tasks: `survey -> author -> fe
     touchstone/fence.py        stage 3: strip internals, configure the separate verifier
     touchstone/gate/           stage 4: controls, probes, cheat.sh, solver filter, records
     touchstone/policy.py       every threshold, with its reason
-    touchstone/settings.py     touchstone.toml and TOUCHSTONE_* env ([backend], [ledger], [gate] solver)
+    touchstone/settings.py     touchstone.toml and TOUCHSTONE_* env ([backend], [ledger])
     touchstone/packs.py        pack layout, prompt overlays, tool mounts, hash pins
     touchstone/prompts/        survey/ and author/ prompts as Harbor task templates
     touchstone/helpers/        author-mountable grading helpers (scigrade.py; never gate probes)
@@ -30,7 +30,7 @@ Touchstone turns an environment into gated Harbor tasks: `survey -> author -> fe
 - Prompts (`touchstone/prompts/`) are owned by the people who run the task loop; change them one lesson per commit and state the observation behind the change.
 - `touchstone/helpers/scigrade.py` stays stdlib-only (it is copied into arbitrary task containers).
 - Keep the positional signatures of `survey`, `author`, `collect`, `fence`, and `gate` intact (`gate()` Python defaults `concurrent=1`, `stress=0`; CLI `gate` defaults `--n-concurrent 1`, `STRESS=10`); add new options as keyword arguments with defaults.
-- No implicit default solver: require explicit `--solver-agent` (plus `--solver-model` for named Harbor agents), `TOUCHSTONE_SOLVER_*`, `[gate]` in `touchstone.toml`, or `--no-solver`.
+- No implicit default solver: require explicit `--solver-agent` (plus `--solver-model` for named Harbor agents) or `--no-solver`.
 - Solver failures fail closed: auth, tool, or infra crashes never make a task count as hard.
 - Every fenced task grades in a separate verifier container (`verifier.environment_mode = "separate"`).
 - Keep the `agy-host` alias pointing to `touchstone.agents.agy_host:AgyHost` and keep `harness.TEMP_TASK_PREFIXES` synced with all template and probe temp-dir prefixes.

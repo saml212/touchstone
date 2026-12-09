@@ -21,8 +21,7 @@ Start with the tiny code-shape example in [`examples/code-env/`](examples/code-e
 
 `--no-solver` skips the solver filter so your first run only needs credentials for your
 authoring agent. There is no implicit default solver: for later runs, pass
-`--solver-agent` and `--solver-model` (or configure `[gate]` in `touchstone.toml` or
-`TOUCHSTONE_SOLVER_AGENT` / `TOUCHSTONE_SOLVER_MODEL`):
+`--solver-agent` and `--solver-model`:
 
     touchstone generate -e examples/code-env -o ./tasks -a claude-code -m <model> \
       --solver-agent terminus-2 --solver-model <solver-model>
@@ -50,7 +49,7 @@ its own so you can inspect `survey.json` before authoring.
 
     touchstone gate ./tasks/* --solver-agent <agent> --solver-model <model>
 
-(Or configure `[gate]` in `touchstone.toml` / `TOUCHSTONE_SOLVER_*`, or pass `--no-solver`.)
+(Or pass `--no-solver`.)
 You can smoke-test the gate without model calls on a copy of
 [`examples/count-the-lines/`](examples/count-the-lines/) using `--no-solver --stress 0`.
 A task is kept only if local pre-checks pass (vendored pack libraries match their `.sha256`
@@ -89,8 +88,7 @@ The output directory is a Harbor dataset:
   pins, and optional static lint rules in `lint/` or `lint.py` (see
   [`examples/pack-minimal/`](examples/pack-minimal/)). Pass `--pack DIR` to `survey`,
   `generate`, or `gate`. See [docs/packs.md](docs/packs.md).
-- **Solver and agents.** Point `--solver-agent` and `--solver-model` (or
-  `TOUCHSTONE_SOLVER_AGENT` / `TOUCHSTONE_SOLVER_MODEL`, or `[gate]` in `touchstone.toml`)
+- **Solver and agents.** Point `--solver-agent` and `--solver-model`
   at the model your benchmark should stay ahead of. Any agent flag accepts a Harbor agent
   name, a Touchstone alias (`agy-host`), or `package.module:Class`.
 - **Thresholds.** Every default lives in [`touchstone/policy.py`](touchstone/policy.py)
@@ -105,8 +103,8 @@ The output directory is a Harbor dataset:
   `TOUCHSTONE_LEDGER`, or `--ledger` on `generate` and `gate`; defaults to
   `sqlite:///.touchstone/ledger.db`, or S3 across workers; `--no-ledger` turns it off)
   commits per task and prints `(ledger hit)` on reruns without re-running Harbor.
-  `touchstone.toml` configures `[backend]`, `[ledger]`, and `[gate]` solver defaults
-  only — never keep rules or numeric thresholds. See [docs/backends.md](docs/backends.md).
+  `touchstone.toml` configures `[backend]` and `[ledger]`
+  only — never keep rules, thresholds, or the solver. See [docs/backends.md](docs/backends.md).
 
 ## Develop
 

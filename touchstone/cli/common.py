@@ -90,19 +90,13 @@ SolverAgent = Annotated[
         "--solver-agent",
         help=(
             "Agent for the solver filter (name, alias, or module.path:ClassName). "
-            "Required unless configured in \\[gate] / TOUCHSTONE_SOLVER_AGENT or --no-solver."
+            "Required unless --no-solver."
         ),
     ),
 ]
 SolverModel = Annotated[
     str | None,
-    Option(
-        "--solver-model",
-        help=(
-            "Model for the solver filter. "
-            "Overrides TOUCHSTONE_SOLVER_MODEL and \\[gate].solver_model."
-        ),
-    ),
+    Option("--solver-model", help="Model for the solver filter."),
 ]
 SolverK = Annotated[
     int,
@@ -224,15 +218,11 @@ def load_cli_settings(
     env_type: EnvironmentType | None = None,
     ledger: str | None = None,
     no_ledger: bool = False,
-    solver_agent: str | None = None,
-    solver_model: str | None = None,
 ) -> Settings:
-    """Resolve Touchstone settings from CLI backend/env_type, ledger, and solver flags."""
+    """Resolve Touchstone settings from CLI backend/env_type and ledger flags."""
     return load_settings(
         backend=resolve_backend_name(backend, env_type),
         ledger=resolve_ledger_override(ledger, no_ledger),
-        solver_agent=solver_agent,
-        solver_model=solver_model,
     )
 
 
@@ -292,25 +282,14 @@ def resolve_solver(
     skip: bool,
     agent: str | None,
     model: str | None,
-    *,
-    settings: Settings | None = None,
 ) -> AgentConfig | None:
     if skip:
         return None
-    gate_cfg = (
-        settings.gate
-        if settings is not None
-        else load_settings(solver_agent=agent, solver_model=model).gate
-    )
-    if not gate_cfg.solver_agent:
-        raise ValueError(
-            "pass --solver-agent (and --solver-model), configure [gate] / "
-            "TOUCHSTONE_SOLVER_AGENT, or pass --no-solver"
-        )
-    cfg = agent_config(gate_cfg.solver_agent, gate_cfg.solver_model)
+    if not agent or not agent.strip():
+        raise ValueError("pass --solver-agent (and --solver-model), or pass --no-solver")
+    cfg = agent_config(agent.strip(), model.strip() if model and model.strip() else None)
     if not cfg.model_name and cfg.import_path is None:
         raise ValueError(
-            f"--solver-agent {gate_cfg.solver_agent} requires --solver-model "
-            "(or pass --no-solver)"
+            f"--solver-agent {agent.strip()} requires --solver-model (or pass --no-solver)"
         )
     return cfg

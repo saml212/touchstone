@@ -39,8 +39,6 @@ def _offline_local_docker_preflight(
         empty = request.getfixturevalue("tmp_path_factory").mktemp("cfg") / "touchstone.toml"
         empty.write_text("")
         monkeypatch.setenv("TOUCHSTONE_CONFIG", str(empty))
-        monkeypatch.delenv("TOUCHSTONE_SOLVER_AGENT", raising=False)
-        monkeypatch.delenv("TOUCHSTONE_SOLVER_MODEL", raising=False)
 
 
 @pytest.fixture(autouse=True)

@@ -90,10 +90,10 @@ Keep rules (every applicable check must pass):
   - Red-team (opt-in --red-team AGENT[:MODEL]): runs after model-free probes
     with an adversarial prompt; any task it passes (> 0) is dropped. Crashed
     or ungraded trials are recorded without dropping the task.
-  - Solver (explicit --solver-agent / \\[gate] / TOUCHSTONE_SOLVER_AGENT, or
-    --no-solver): runs sequentially up to --solver-k times, early-stopping on
-    2/2 clean passes under --fast-kill-sec (default 1500s) or passes exceeding
-    floor(solver_k * --max-pass-rate) (default 0.34); fails closed on errors.
+  - Solver (explicit --solver-agent, or --no-solver): runs sequentially up to
+    --solver-k times, early-stopping on 2/2 clean passes under --fast-kill-sec
+    (default 1500s) or passes exceeding floor(solver_k * --max-pass-rate)
+    (default 0.34); fails closed on errors.
 
 With --probe-first, the solver runs before mutants, alternate.sh, stress, and
 red-team. Failed task directories are deleted unless --keep-on-drop or
@@ -413,19 +413,7 @@ def generate(
     """Survey ENV, author one task per job in a privileged copy of it, fence, then gate."""
     try:
         validate_drop_disposition(failed_dir, keep_on_drop)
-        settings = load_cli_settings(
-            backend=backend,
-            env_type=env_type,
-            ledger=ledger,
-            no_ledger=no_ledger,
-            solver_agent=solver_agent,
-            solver_model=solver_model,
-        )
-        solver = (
-            None
-            if no_gate
-            else resolve_solver(no_solver, solver_agent, solver_model, settings=settings)
-        )
+        solver = None if no_gate else resolve_solver(no_solver, solver_agent, solver_model)
         red_team_cfg = resolve_red_team(red_team)
         opts = GenerateOptions(
             env=env,
@@ -493,16 +481,14 @@ def gate(
 ) -> None:
     try:
         validate_drop_disposition(failed_dir, keep_on_drop)
+        solver = resolve_solver(no_solver, solver_agent, solver_model)
+        red_team_cfg = resolve_red_team(red_team)
         settings = load_cli_settings(
             backend=backend,
             env_type=env_type,
             ledger=ledger,
             no_ledger=no_ledger,
-            solver_agent=solver_agent,
-            solver_model=solver_model,
         )
-        solver = resolve_solver(no_solver, solver_agent, solver_model, settings=settings)
-        red_team_cfg = resolve_red_team(red_team)
         active_backend = prepare_backend(backend, env_type, settings=settings)
         eff_env_type = effective_env_type(active_backend, env_type)
         active_ledger = open_settings_ledger(settings)
