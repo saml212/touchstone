@@ -645,8 +645,7 @@ class TestGateLedgerWiring:
             "from harbor.lint.rules import Finding, Location, rule\n"
             '@rule(name="demo/no-todo", description="no TODO")\n'
             "def no_todo(task: Path) -> list[Finding]:\n"
-            '    text = (task / "instruction.md").read_text()\n'
-            '    if "TODO" not in text:\n'
+            '    if "TODO" not in (task / "instruction.md").read_text():\n'
             "        return []\n"
             '    loc = Location(file="instruction.md", line=1)\n'
             '    return [Finding(message="TODO found", location=loc)]\n',
@@ -655,54 +654,22 @@ class TestGateLedgerWiring:
         task = _task(tmp_path, "linted", **{"instruction.md": "TODO fix\n"})
         ledger_url = f"sqlite:///{tmp_path / 'ledger.db'}"
         no_harbor = AsyncMock(side_effect=AssertionError("lint drop must not start Harbor"))
+        base = [
+            "gate", str(task), "--pack", str(pack), "--no-solver",
+            "--attempts", "1", "--stress", "0", "--ledger", ledger_url,
+        ]
 
-        # First run drops in lint precheck with 0 Harbor calls and records failed in ledger.
+        # First run drops in lint precheck with 0 Harbor calls; second hits ledger.
         with patch.object(Job, "create", no_harbor):
-            r1 = CliRunner().invoke(
-                app,
-                [
-                    "gate",
-                    str(task),
-                    "--pack",
-                    str(pack),
-                    "--no-solver",
-                    "--attempts",
-                    "1",
-                    "--stress",
-                    "0",
-                    "--keep-on-drop",
-                    "--ledger",
-                    ledger_url,
-                ],
-            )
+            r1 = CliRunner().invoke(app, [*base, "--keep-on-drop"])
             assert r1.exit_code == 1
             assert "lint [demo/no-todo] instruction.md:1: TODO found" in r1.output
+            r2 = CliRunner().invoke(app, [*base, "--keep-on-drop"])
+            assert r2.exit_code == 1 and "Dropped (ledger hit):" in r2.output
 
-            # Same task + same pack hits ledger without invoking Harbor.
-            r2 = CliRunner().invoke(
-                app,
-                [
-                    "gate",
-                    str(task),
-                    "--pack",
-                    str(pack),
-                    "--no-solver",
-                    "--attempts",
-                    "1",
-                    "--stress",
-                    "0",
-                    "--keep-on-drop",
-                    "--ledger",
-                    ledger_url,
-                ],
-            )
-            assert r2.exit_code == 1
-            assert "Dropped (ledger hit):" in r2.output
-
-        # Relaxing the pack lint rule changes pack_hash -> invalidates gate_key -> task passes!
+        # Editing the pack lint rule changes pack_hash -> invalidates gate_key -> task passes.
         rule_file.write_text(
-            "from pathlib import Path\n"
-            "from harbor.lint.rules import rule\n"
+            "from pathlib import Path\nfrom harbor.lint.rules import rule\n"
             '@rule(name="demo/no-todo", description="no FIXME")\n'
             "def no_todo(task: Path) -> list[str]:\n"
             '    return ["FIXME"] if "FIXME" in (task / "instruction.md").read_text() else []\n',
@@ -710,22 +677,7 @@ class TestGateLedgerWiring:
         )
         seen: list = []
         with patch.object(Job, "create", _passing_controls_and_probes(tmp_path, seen)):
-            r3 = CliRunner().invoke(
-                app,
-                [
-                    "gate",
-                    str(task),
-                    "--pack",
-                    str(pack),
-                    "--no-solver",
-                    "--attempts",
-                    "1",
-                    "--stress",
-                    "0",
-                    "--ledger",
-                    ledger_url,
-                ],
-            )
+            r3 = CliRunner().invoke(app, base)
         assert r3.exit_code == 0, r3.output
         assert "Kept:" in r3.output and "ledger hit" not in r3.output
         assert len(seen) >= 2

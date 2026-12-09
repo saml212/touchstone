@@ -19,10 +19,10 @@ reason.
 1. **Pre-checks (local, before any container starts).**
    - With `--pack DIR`, every `DIR/tools/<name>.sha256` pins a grading library; if the
      task vendored that library under `tests/`, its hash must match.
-   - With `--pack DIR`, any enabled Harbor `@rule` lint rules under `DIR/lint/` or
-     `DIR/lint.py` run statically against the task directory (see [packs.md](packs.md)).
-     Any finding drops the task with its rule name, location, and message before
-     controls start. Without `--pack`, no pack lint rules run.
+   - With `--pack DIR`, any enabled Harbor `@rule` lint rules under `DIR/lint/` run
+     statically against the task directory (see [packs.md](packs.md)). Any finding drops
+     the task with its rule name, location, and message before controls start. Without
+     `--pack`, no pack lint rules run.
    - `solution/solve.sh` must exist and contain at least one non-comment line.
    - `solution/wrong.sh`, when present, must contain at least one non-comment line.
    Tasks failing pre-checks drop immediately with zero Harbor jobs.

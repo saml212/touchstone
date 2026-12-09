@@ -101,19 +101,18 @@ def test_pack_minimal_overlay_and_sha256_pins(tmp_path: Path) -> None:
 
 
 def test_pack_minimal_lint_rule(tmp_path: Path) -> None:
-    pack = load_pack(EXAMPLES / "pack-minimal")
+    pack = load_pack(EXAMPLES / "pack-minimal", load_lint=True)
     assert pack.lint_dir == (EXAMPLES / "pack-minimal" / "lint").resolve()
-    rules = pack.load_lint_rules()
-    assert [r.name for r in rules] == ["pack-minimal/no-todo"]
+    assert [r.name for r in pack.lint_rules] == ["pack-minimal/no-todo"]
 
     # Clean smoke task passes.
-    assert pack.lint_reasons(EXAMPLES / "count-the-lines", rules=rules) == []
+    assert pack.lint_reasons(EXAMPLES / "count-the-lines") == []
 
     # Task with TODO / FIXME in instruction.md fails with line numbers.
     dirty = tmp_path / "dirty"
     dirty.mkdir()
     (dirty / "instruction.md").write_text("Step 1\nTODO: fill this in\nFIXME later\n")
-    reasons = pack.lint_reasons(dirty, rules=rules)
+    reasons = pack.lint_reasons(dirty)
     assert len(reasons) == 2
     assert reasons[0].startswith("lint [pack-minimal/no-todo] instruction.md:2:")
     assert reasons[1].startswith("lint [pack-minimal/no-todo] instruction.md:3:")

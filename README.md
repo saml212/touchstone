@@ -83,7 +83,7 @@ The output directory is a Harbor dataset:
 
 - **Packs.** A pack directory can hold `environment/` (used when `-e` is omitted),
   `survey.md` and `author.md` prompt overlays, `tools/` grading libraries with `.sha256`
-  pins, and optional static lint rules in `lint/` or `lint.py` (see
+  pins, and optional static lint rules in `lint/` (see
   [`examples/pack-minimal/`](examples/pack-minimal/)). Pass `--pack DIR` to `survey`,
   `generate`, or `gate`. See [docs/packs.md](docs/packs.md).
 - **Solver and agents.** Point `--solver-agent` and `--solver-model`

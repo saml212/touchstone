@@ -104,7 +104,7 @@ def _opt_tree(path: Path) -> str:
 
 
 def pack_hash(pack: Path | None) -> str:
-    """Hash gate-relevant pack inputs (``tools/*.sha256`` pins and ``lint`` rules), or ``""``."""
+    """Hash gate-relevant pack inputs (``tools/*.sha256`` pins and ``lint/`` rules), or ``""``."""
     if pack is None:
         return ""
     pack_dir = Path(pack)
@@ -114,12 +114,10 @@ def pack_hash(pack: Path | None) -> str:
         if tools.is_dir()
         else []
     )
-    lint_dir_hash, lint_file_hash = _opt_tree(pack_dir / "lint"), _opt_file(pack_dir / "lint.py")
-    if not pins and not lint_dir_hash and not lint_file_hash:
+    lint_dir_hash = _opt_tree(pack_dir / "lint")
+    if not pins and not lint_dir_hash:
         return ""
-    return _hash_obj(
-        {"v": 1, "pins": pins, "lint_dir_hash": lint_dir_hash, "lint_file_hash": lint_file_hash}
-    )
+    return _hash_obj({"v": 1, "pins": pins, "lint_dir_hash": lint_dir_hash})
 
 
 def canonical_job_key(job: Mapping[str, Any]) -> tuple[str, ...]:

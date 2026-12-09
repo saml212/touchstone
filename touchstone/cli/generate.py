@@ -56,7 +56,7 @@ Verify tasks and keep only those that pass every gate rule (see docs/gate.md).
 \b
 Keep rules (every applicable check must pass):
   - Pre-checks (local, before any container): vendored --pack libraries match
-    tools/<name>.sha256, any --pack lint rules (lint/ or lint.py) report no
+    tools/<name>.sha256, any --pack lint rules (lint/) report no
     findings, solution/solve.sh exists and is non-empty, and
     solution/wrong.sh (if present) is non-empty.
   - Controls (--attempts runs): oracle exits 0 and scores 1, nop scores 0,

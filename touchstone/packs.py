@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,27 +34,25 @@ def _vendored_mismatch(tests_root: Path, digest: str, name: str) -> bool:
     return hashlib.sha256(vendored.read_bytes()).hexdigest() != digest
 
 
-def _relative_lint_path(root: Path, raw_path: str) -> str:
-    try:
-        rel = Path(raw_path).resolve().relative_to(root)
-    except ValueError:
-        return raw_path
-    return "" if rel == Path(".") else rel.as_posix()
-
-
-def _format_lint_location(root: Path, finding: LintFinding) -> str:
-    rel = _relative_lint_path(root, finding.path)
-    if not rel or finding.line is None:
-        return rel
-    if finding.column is None:
-        return f"{rel}:{finding.line}"
-    return f"{rel}:{finding.line}:{finding.column}"
-
-
 def _format_lint_finding(root: Path, finding: LintFinding) -> str:
-    loc = _format_lint_location(root, finding)
-    prefix = f"lint [{finding.rule}] {loc}" if loc else f"lint [{finding.rule}]"
-    return f"{prefix}: {finding.message}"
+    path = Path(finding.path).resolve()
+    rel = path.relative_to(root).as_posix() if path.is_relative_to(root) else finding.path
+    parts = [] if rel in ("", ".") else [rel]
+    if parts and finding.line is not None:
+        parts.append(str(finding.line))
+        if finding.column is not None:
+            parts.append(str(finding.column))
+    loc = f" {':'.join(parts)}" if parts else ""
+    return f"lint [{finding.rule}]{loc}: {finding.message}"
+
+
+def _load_lint_dir(lint_dir: Path | None) -> tuple[RuleSpec, ...]:
+    if lint_dir is None:
+        return ()
+    try:
+        return tuple(load_rules([lint_dir]))
+    except RuleError as exc:
+        raise ValueError(str(exc)) from None
 
 
 @dataclass(frozen=True)
@@ -68,7 +65,7 @@ class Pack:
     author_md: Path | None
     tools_dir: Path | None
     lint_dir: Path | None = None
-    lint_file: Path | None = None
+    lint_rules: tuple[RuleSpec, ...] = ()
 
     def survey_prompt(self) -> str:
         if self.survey_md is None:
@@ -104,49 +101,33 @@ class Pack:
             if _vendored_mismatch(tests_root, digest, name)
         ]
 
-    def lint_paths(self) -> list[Path]:
-        """Return existing pack lint sources (``lint.py`` and/or ``lint/``)."""
-        return [p for p in (self.lint_file, self.lint_dir) if p is not None]
-
-    def load_lint_rules(self) -> list[RuleSpec]:
-        """Load Harbor ``@rule`` lint rules from ``lint.py`` and/or ``lint/``."""
-        paths = self.lint_paths()
-        if not paths:
-            return []
-        try:
-            return load_rules(paths)
-        except RuleError as exc:
-            raise ValueError(str(exc)) from None
-
-    def lint_reasons(
-        self, task: Path, rules: Sequence[RuleSpec] | None = None
-    ) -> list[str]:
-        """Run enabled pack lint rules statically on ``task`` and return drop reasons."""
-        loaded = self.load_lint_rules() if rules is None else list(rules)
-        selected = {spec.name for spec in loaded if spec.enabled}
+    def lint_reasons(self, task: Path) -> list[str]:
+        """Run enabled loaded pack lint rules statically on ``task`` and return drop reasons."""
+        selected = {spec.name for spec in self.lint_rules if spec.enabled}
         if not selected:
             return []
         resolved = task.resolve()
         try:
-            findings = lint_task(resolved, selected_rules=selected, rules=loaded)
+            findings = lint_task(resolved, selected_rules=selected, rules=list(self.lint_rules))
         except RuleError as exc:
             raise ValueError(str(exc)) from None
         return [_format_lint_finding(resolved, finding) for finding in findings]
 
 
-def load_pack(path: Path) -> Pack:
-    """Validate and describe a pack directory."""
+def load_pack(path: Path, *, load_lint: bool = False) -> Pack:
+    """Validate and describe a pack directory (importing ``lint/`` only when ``load_lint=True``)."""
     root = Path(path).resolve()
     if not root.is_dir():
         raise ValueError(f"pack directory not found: {path}")
+    lint_dir = root / "lint" if (root / "lint").is_dir() else None
     return Pack(
         root=root,
         environment=root / "environment" if (root / "environment").is_dir() else None,
         survey_md=root / "survey.md" if (root / "survey.md").is_file() else None,
         author_md=root / "author.md" if (root / "author.md").is_file() else None,
         tools_dir=root / "tools" if (root / "tools").is_dir() else None,
-        lint_dir=root / "lint" if (root / "lint").is_dir() else None,
-        lint_file=root / "lint.py" if (root / "lint.py").is_file() else None,
+        lint_dir=lint_dir,
+        lint_rules=_load_lint_dir(lint_dir) if load_lint else (),
     )
 
 

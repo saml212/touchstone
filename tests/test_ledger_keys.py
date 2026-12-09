@@ -309,22 +309,22 @@ def test_gate_key_tracks_pack_lint_and_thresholds(tmp_path: Path) -> None:
     pack.mkdir()
     assert pack_hash(pack) == ""
 
-    # Adding pack/lint/ rules changes pack_hash and gate_key even without tools/*.sha256.
+    # Adding or editing pack/lint/ rules changes pack_hash and gate_key even without tools/*.sha256.
     base = gate_key(task_dir, arch="linux/amd64", cheat=cheat, pack=pack)
     (pack / "lint").mkdir()
-    (pack / "lint" / "rule_a.py").write_text("RULE = 1\n")
+    rule_file = pack / "lint" / "rule_a.py"
+    rule_file.write_text("RULE = 1\n")
     assert pack_hash(pack).startswith("sha256:")
-    with_lint_dir = gate_key(task_dir, arch="linux/amd64", cheat=cheat, pack=pack)
-    assert with_lint_dir != base
-
-    (pack / "lint.py").write_text("RULES = []\n")
-    with_lint_file = gate_key(task_dir, arch="linux/amd64", cheat=cheat, pack=pack)
-    assert with_lint_file != with_lint_dir
+    with_lint = gate_key(task_dir, arch="linux/amd64", cheat=cheat, pack=pack)
+    assert with_lint != base
+    rule_file.write_text("RULE = 2\n")
+    with_lint_v2 = gate_key(task_dir, arch="linux/amd64", cheat=cheat, pack=pack)
+    assert with_lint_v2 != with_lint
 
     # Non-default thresholds change gate_key, while {} matches None.
     assert (
         gate_key(task_dir, arch="linux/amd64", cheat=cheat, pack=pack, thresholds={})
-        == with_lint_file
+        == with_lint_v2
     )
     with_thresholds = gate_key(
         task_dir,
@@ -333,7 +333,7 @@ def test_gate_key_tracks_pack_lint_and_thresholds(tmp_path: Path) -> None:
         pack=pack,
         thresholds={"max_words": 200, "min_mutants": 12},
     )
-    assert with_thresholds != with_lint_file
+    assert with_thresholds != with_lint_v2
 
     # max_pass_rate and fast_kill_sec change solver_key.
     sol_default = solver_key(task_dir, arch="linux/amd64", agent="terminus-2", model="m")

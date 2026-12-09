@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from harbor.lint.rules import RuleSpec
 from harbor.models.trial.config import AgentConfig
 
 from ..backends import Backend
@@ -41,7 +40,6 @@ class GateOptions:
     stress: int
     pack: Path | None
     loaded_pack: Pack | None
-    lint_rules: tuple[RuleSpec, ...]
     failed_dir: Path | None
     min_mutants: int
     record: dict[str, Any]

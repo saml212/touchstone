@@ -4,12 +4,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import Any
 
-from harbor.lint.rules import RuleSpec
 from harbor.models.trial.config import AgentConfig
 
 from ..backends import Backend
@@ -76,24 +75,13 @@ def _vendored_reasons(task: Path, pack: Path) -> list[str]:
     return load_pack(pack).vendored_reasons(task)
 
 
-def _pack_precheck_reasons(
-    task: Path, loaded_pack: Pack | None, lint_rules: Sequence[RuleSpec]
-) -> list[str]:
-    if loaded_pack is None:
-        return []
-    reasons = loaded_pack.vendored_reasons(task)
-    if lint_rules:
-        reasons.extend(loaded_pack.lint_reasons(task, rules=lint_rules))
-    return reasons
-
-
-def _precheck_reasons(
-    task: Path,
-    loaded_pack: Pack | None,
-    lint_rules: Sequence[RuleSpec] = (),
-) -> list[str]:
+def _precheck_reasons(task: Path, loaded_pack: Pack | None) -> list[str]:
     """Cheap local checks run before any Harbor container starts."""
-    reasons = _pack_precheck_reasons(task, loaded_pack, lint_rules)
+    reasons = (
+        loaded_pack.vendored_reasons(task) + loaded_pack.lint_reasons(task)
+        if loaded_pack is not None
+        else []
+    )
     solve = task / "solution/solve.sh"
     if not solve.is_file():
         reasons.append("solution/solve.sh is missing")
@@ -277,7 +265,7 @@ async def _run_controls_stage(
     active: list[Path], cfg: GateOptions, harness: Harness, card: Scorecard, meta: dict[str, Any]
 ) -> tuple[list[Path], str | None]:
     for task in active:
-        card.reasons[task] = _precheck_reasons(task, cfg.loaded_pack, cfg.lint_rules)
+        card.reasons[task] = _precheck_reasons(task, cfg.loaded_pack)
     ready = card.passing(active)
     gate_job = await _run_controls(ready, harness, card, cfg.attempts)
     if active:
@@ -332,7 +320,7 @@ async def gate(
     owner: str | None = None,
 ) -> dict[Path, dict[str, Any]]:
     """Keep each task only if any pack library it vendors under tests/ is unchanged (given
-    a pack directory; see tools/<name>.sha256) and any pack lint rules (lint/ or lint.py)
+    a pack directory; see tools/<name>.sha256) and any pack lint rules (lint/)
     report no findings; in every one of `attempts` runs, oracle exits 0, scores 1, nop
     scores 0 and nothing raises; the task's wrong attempt (solution/wrong.sh, when
     present) exits 0 and scores 0; the generic cheat attempt (cheat.sh) scores 0; no
@@ -357,8 +345,7 @@ async def gate(
         concurrent,
         keep_on_drop,
     )
-    loaded_pack = load_pack(pack) if pack is not None else None
-    lint_rules = tuple(loaded_pack.load_lint_rules()) if loaded_pack is not None else ()
+    loaded_pack = load_pack(pack, load_lint=True) if pack is not None else None
     harness = Harness(env_type, jobs_dir, quiet, concurrent, backend=backend)
     cfg = GateOptions(
         attempts=attempts,
@@ -367,7 +354,6 @@ async def gate(
         stress=stress,
         pack=pack,
         loaded_pack=loaded_pack,
-        lint_rules=lint_rules,
         failed_dir=failed_dir,
         min_mutants=min_mutants,
         max_pass_rate=max_pass_rate,

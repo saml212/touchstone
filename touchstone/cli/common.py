@@ -135,10 +135,7 @@ PackOption = Annotated[
     Path | None,
     Option(
         "--pack",
-        help=(
-            "Pack directory (optional environment/, survey.md, author.md, "
-            "tools/, lint/ or lint.py)."
-        ),
+        help="Pack directory (optional environment/, survey.md, author.md, tools/, lint/).",
     ),
 ]
 ProbeFirstOption = Annotated[

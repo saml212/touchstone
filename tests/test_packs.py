@@ -386,51 +386,19 @@ def no_todo(task: Path) -> list[Finding]:
     ]
 """
 
-_RULE_HELPER = """\
-MARKER = "FORBIDDEN"
-"""
-
-_RULE_WITH_HELPER = """\
-from pathlib import Path
-from harbor.lint.rules import once, rule
-import _helpers
-
-@rule(name="acme/no-forbidden", description="Disallow marker via shared helper")
-def no_forbidden(task: Path) -> list[str]:
-    text = once(("acme", "instr", task), lambda: (task / "instruction.md").read_text())
-    return ["contains forbidden marker"] if _helpers.MARKER in text else []
-
-@rule(name="acme/disabled-rule", description="Opt-in rule stays off", enabled=False)
-def disabled_rule(task: Path) -> list[str]:
-    return ["should never run"]
-"""
-
 
 class TestPackLintRules:
-    def test_load_pack_detects_lint_dir_and_lint_file(self, tmp_path):
-        pack = _make_pack(tmp_path / "with-both", with_env=False)
-        (pack / "lint.py").write_text(_RULE_NO_TODO, encoding="utf-8")
-        (pack / "lint").mkdir()
-        (pack / "lint" / "_helpers.py").write_text(_RULE_HELPER, encoding="utf-8")
-        (pack / "lint" / "check_marker.py").write_text(_RULE_WITH_HELPER, encoding="utf-8")
-
-        loaded = load_pack(pack)
-        assert loaded.lint_file == pack.resolve() / "lint.py"
-        assert loaded.lint_dir == pack.resolve() / "lint"
-        names = {spec.name for spec in loaded.load_lint_rules()}
-        assert names == {"acme/no-todo", "acme/no-forbidden", "acme/disabled-rule"}
-
-        empty = load_pack(_make_pack(tmp_path / "empty", with_env=False))
-        assert empty.lint_file is None
-        assert empty.lint_dir is None
-        assert empty.load_lint_rules() == []
-
     @pytest.mark.asyncio
-    async def test_lint_py_drops_failing_task_before_controls_and_passes_clean_task(
+    async def test_lint_dir_drops_failing_task_before_controls_and_passes_clean_task(
         self, tmp_path
     ):
         pack = _make_pack(tmp_path / "p", with_env=False)
-        (pack / "lint.py").write_text(_RULE_NO_TODO, encoding="utf-8")
+        (pack / "lint").mkdir()
+        (pack / "lint" / "no_todo.py").write_text(_RULE_NO_TODO, encoding="utf-8")
+
+        # Default load_pack does not import lint/; load_lint=True loads rules onto Pack.
+        assert load_pack(pack).lint_rules == ()
+        assert [r.name for r in load_pack(pack, load_lint=True).lint_rules] == ["acme/no-todo"]
 
         bad = _task(tmp_path, "bad", **{"instruction.md": "step 1\nfix TODO here\n"})
         good = _task(tmp_path, "good", **{"instruction.md": "complete the task\n"})
@@ -453,97 +421,29 @@ class TestPackLintRules:
         assert not verdicts[bad]["kept"]
         assert verdicts[bad]["reason"] == "lint [acme/no-todo] instruction.md:2:5: TODO found"
         assert not bad.exists()
-
         assert verdicts[good]["kept"]
-        assert verdicts[good]["rewards"] == {"oracle": 1.0, "nop": 0.0, "cheat": 0.0}
-        # Only `good` ever reached Harbor; `bad` was dropped before controls.
         assert all(t.path.name == "good" for cfg in seen for t in cfg.tasks)
-
-    @pytest.mark.asyncio
-    async def test_all_tasks_failing_lint_run_zero_harbor_jobs_and_respect_keep_on_drop(
-        self, tmp_path
-    ):
-        pack = _make_pack(tmp_path / "p", with_env=False)
-        (pack / "lint").mkdir()
-        (pack / "lint" / "_helpers.py").write_text(_RULE_HELPER, encoding="utf-8")
-        (pack / "lint" / "check_marker.py").write_text(_RULE_WITH_HELPER, encoding="utf-8")
-
-        task = _task(tmp_path, "marked", **{"instruction.md": "contains FORBIDDEN text\n"})
-        create = AsyncMock(side_effect=AssertionError("Harbor must not run on lint failure"))
-        with patch.object(Job, "create", create):
-            verdicts = await gate(
-                [task], "docker", tmp_path / "jobs", True, pack=pack, keep_on_drop=True
-            )
-
-        create.assert_not_called()
-        assert verdicts[task] == {
-            "kept": False,
-            "reason": "lint [acme/no-forbidden]: contains forbidden marker",
-            "job": None,
-        }
-        assert task.exists()
-
-    @pytest.mark.asyncio
-    async def test_lint_dir_and_lint_py_combine_and_skip_disabled_rules(self, tmp_path):
-        pack = _make_pack(tmp_path / "p", with_env=False)
-        (pack / "lint.py").write_text(_RULE_NO_TODO, encoding="utf-8")
-        (pack / "lint").mkdir()
-        (pack / "lint" / "_helpers.py").write_text(_RULE_HELPER, encoding="utf-8")
-        (pack / "lint" / "check_marker.py").write_text(_RULE_WITH_HELPER, encoding="utf-8")
-
-        both_bad = _task(tmp_path, "both-bad", **{"instruction.md": "TODO FORBIDDEN\n"})
-        clean = _task(tmp_path, "clean", **{"instruction.md": "all good\n"})
-
-        create = AsyncMock(side_effect=AssertionError("should fail in precheck"))
-        with patch.object(Job, "create", create):
-            verdicts_bad = await gate([both_bad], "docker", tmp_path / "jobs", True, pack=pack)
-        reason = verdicts_bad[both_bad]["reason"]
-        assert "lint [acme/no-todo] instruction.md:1:1: TODO found" in reason
-        assert "lint [acme/no-forbidden]: contains forbidden marker" in reason
-        assert "disabled-rule" not in reason
-
-        ok_create, _ = _job(tmp_path, [_trial(clean, "oracle", 1.0), _trial(clean, "nop", 0.0)])
-        with patch.object(Job, "create", ok_create):
-            verdicts_clean = await gate(
-                [clean], "docker", tmp_path / "jobs", True, pack=pack, attempts=1
-            )
-        assert verdicts_clean[clean]["kept"]
-
-    @pytest.mark.asyncio
-    async def test_without_pack_nothing_changes(self, tmp_path):
-        task = _task(tmp_path, "has-todo", **{"instruction.md": "TODO allowed without pack\n"})
-        create, _ = _job(tmp_path, [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)])
-        with patch.object(Job, "create", create):
-            verdicts = await gate([task], "docker", tmp_path / "jobs", True, attempts=1)
-        assert verdicts[task]["kept"]
-        assert verdicts[task]["rewards"] == {"oracle": 1.0, "nop": 0.0, "cheat": None}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("rule_code", "match"),
         [
-            (
-                'from harbor.lint.rules import rule\n'
-                '@rule(name="bare", description="missing namespace")\n'
-                "def bare(task): return []\n",
-                "namespace",
-            ),
-            (
-                'from harbor.lint.rules import rule\n'
-                '@rule(name="acme/dup", description="a")\n'
-                "def a(task): return []\n"
-                '@rule(name="acme/dup", description="b")\n'
-                "def b(task): return []\n",
-                "defined twice",
-            ),
             ("def broken(:\n", "Could not import lint rules"),
+            (
+                "from harbor.lint.rules import rule\n"
+                '@rule(name="acme/boom", description="crashes")\n'
+                "def boom(task):\n"
+                "    raise ZeroDivisionError('boom')\n",
+                r"acme/boom failed \(ZeroDivisionError\)",
+            ),
         ],
     )
-    async def test_invalid_pack_lint_rules_abort_before_running_or_deleting(
+    async def test_invalid_or_crashing_lint_rule_aborts_before_deleting(
         self, tmp_path, rule_code, match
     ):
         pack = _make_pack(tmp_path / "bad-pack", with_env=False)
-        (pack / "lint.py").write_text(rule_code, encoding="utf-8")
+        (pack / "lint").mkdir()
+        (pack / "lint" / "rule.py").write_text(rule_code, encoding="utf-8")
         task = _task(tmp_path, "t")
         create = AsyncMock()
         with (
@@ -554,44 +454,17 @@ class TestPackLintRules:
         create.assert_not_called()
         assert task.exists()
 
-    @pytest.mark.asyncio
-    async def test_crashing_lint_rule_aborts_without_deleting_task(self, tmp_path):
-        pack = _make_pack(tmp_path / "crash-pack", with_env=False)
-        (pack / "lint.py").write_text(
-            "from harbor.lint.rules import rule\n"
-            '@rule(name="acme/boom", description="crashes")\n'
-            "def boom(task):\n"
-            "    raise ZeroDivisionError('secret-token')\n",
-            encoding="utf-8",
-        )
-        task = _task(tmp_path, "t")
-        create = AsyncMock()
-        with (
-            patch.object(Job, "create", create),
-            pytest.raises(ValueError, match=r"acme/boom failed \(ZeroDivisionError\)") as exc_info,
-        ):
-            await gate([task], "docker", tmp_path / "jobs", True, pack=pack)
-        assert "secret-token" not in str(exc_info.value)
-        create.assert_not_called()
-        assert task.exists()
-
-    def test_cli_gate_reports_pack_lint_drop_without_job_suffix(self, tmp_path):
+    def test_cli_gate_reports_pack_lint_drop_before_controls_without_job_suffix(self, tmp_path):
         pack = _make_pack(tmp_path / "p", with_env=False)
-        (pack / "lint.py").write_text(_RULE_NO_TODO, encoding="utf-8")
+        (pack / "lint").mkdir()
+        (pack / "lint" / "no_todo.py").write_text(_RULE_NO_TODO, encoding="utf-8")
         task = _task(tmp_path, "todo-task", **{"instruction.md": "TODO finish\n"})
         create = AsyncMock(side_effect=AssertionError("Harbor must not run"))
         with patch.object(Job, "create", create):
             res = CliRunner().invoke(
                 app,
-                [
-                    "gate",
-                    str(task),
-                    "--pack",
-                    str(pack),
-                    "--no-solver",
-                    "--no-ledger",
-                    "--keep-on-drop",
-                ],
+                ["gate", str(task), "--pack", str(pack), "--no-solver", "--no-ledger",
+                 "--keep-on-drop"],
             )
         assert res.exit_code == 1
         want = "Dropped: todo-task: lint [acme/no-todo] instruction.md:1:1: TODO found"

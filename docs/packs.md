@@ -22,7 +22,6 @@ my-pack/
     my_grade.py.sha256      SHA-256 pin checked by the gate against tests/my_grade.py
   lint/                     optional directory of Harbor @rule Python modules (*.py; _*.py ignored)
     no_todo.py              example static lint rule run in gate pre-checks
-  lint.py                   optional single-file alternative (or complement) to lint/
 ```
 
 ## How each piece works
@@ -68,11 +67,11 @@ When `-e/--env` is not given to `touchstone generate --pack DIR` or
   (cd my-pack/tools && shasum -a 256 my_grade.py > my_grade.py.sha256)
   ```
 
-### `lint/` and `lint.py` (static gate lint rules)
+### `lint/` (static gate lint rules)
 
 A pack may include static lint rules in `DIR/lint/*.py` (files starting with `_` are
-treated as helper modules and not scanned directly) and/or `DIR/lint.py`, using Harbor's
-`harbor.lint.rules` `@rule` API:
+treated as helper modules and not scanned directly), using Harbor's `harbor.lint.rules`
+`@rule` API:
 
 ```python
 from pathlib import Path
@@ -108,12 +107,11 @@ def no_todo(task: Path) -> list[Finding]:
   reason such as `lint [my-pack/no-todo] instruction.md:3: TODO left in instruction.md.`
   and zero Harbor jobs.
 - **Trust & errors:** Passing `--pack DIR` to `touchstone gate` or `touchstone generate`
-  imports and executes Python code from `DIR/lint/` and `DIR/lint.py` on the local
-  machine; use only packs you trust. Invalid rule files (import errors, unnamespaced or
-  duplicate rule names, or exceptions raised inside a rule) abort the gate run before
-  deleting tasks.
-- **Ledger caching:** Both `DIR/lint/` and `DIR/lint.py` are hashed into the gate ledger
-  key, so adding or editing a rule automatically re-runs gating.
+  imports and executes Python code from `DIR/lint/` on the local machine; use only packs
+  you trust. Invalid rule files (import errors, unnamespaced or duplicate rule names, or
+  exceptions raised inside a rule) abort the gate run before deleting tasks.
+- **Ledger caching:** `DIR/lint/` is hashed into the gate ledger key, so adding or
+  editing a rule automatically re-runs gating.
 - See [`examples/pack-minimal/lint/no_todo.py`](../examples/pack-minimal/lint/no_todo.py)
   for a working example.
 
