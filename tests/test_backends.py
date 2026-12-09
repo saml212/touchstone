@@ -46,6 +46,7 @@ from touchstone.backends import (
     LocalBackend,
     PrivilegedUploadEnvironment,
     RemoteSSHBackend,
+    ec2_guard,
     load_backend,
     normalize_arch,
 )
@@ -548,6 +549,15 @@ class TestHarborCloudBackend:
         import harbor.job
 
         captured: list[JobConfig] = []
+        reaped_filters: list[list[dict[str, Any]]] = []
+
+        class _FakeEC2Client:
+            def get_paginator(self, _name: str) -> Any:
+                def paginate(Filters: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                    reaped_filters.append(Filters)
+                    return [{"Reservations": []}]
+
+                return SimpleNamespace(paginate=paginate)
 
         async def fake_create(config: JobConfig) -> Any:
             captured.append(config)
@@ -561,6 +571,7 @@ class TestHarborCloudBackend:
             return _J()
 
         monkeypatch.setattr(harbor.job.Job, "create", fake_create)
+        monkeypatch.setattr(ec2_guard, "ec2_client", lambda kwargs: _FakeEC2Client())
         backend = HarborBackend(
             EnvironmentType.EC2,
             {"region": "us-west-2", "ami_id": "ami-123", "instance_type": "m7i-flex.large"},
@@ -570,6 +581,8 @@ class TestHarborCloudBackend:
         assert captured[0].environment.type == EnvironmentType.EC2
         assert captured[0].environment.import_path is None
         assert captured[0].environment.kwargs["region"] == "us-west-2"
+        assert captured[0].environment.kwargs["tags"]["project"] == "touchstone"
+        assert captured[0].environment.kwargs["tags"]["touchstone:run"]
 
         # With mounts: wrapped with PrivilegedUploadEnvironment.
         src_dir = tmp_path / "material"
@@ -595,6 +608,9 @@ class TestHarborCloudBackend:
         assert env_cfg.mounts is None
         assert env_cfg.kwargs["inner_type"] == "ec2"
         assert env_cfg.kwargs["inner_kwargs"]["ami_id"] == "ami-123"
+        assert env_cfg.kwargs["inner_kwargs"]["tags"]["project"] == "touchstone"
+        assert env_cfg.kwargs["inner_kwargs"]["tags"]["touchstone:run"]
+        assert len(reaped_filters) == 2
         assert env_cfg.kwargs["uploads"] == [
             {
                 "source": str(src_dir.resolve()),
