@@ -83,28 +83,35 @@ PROFILES: dict[str, Profile] = {
         survey_overlay=REALISM_SURVEY_OVERLAY,
         author_overlay=REALISM_AUTHOR_OVERLAY,
         removed_signals=(
-            "Agent container paths: /logs/verifier, /logs/artifacts, /tests, /solution, "
-            "/privileged (plus /logs/agent and empty /logs for host-side agents like agy-host)",
+            "Harbor-created agent log dirs: /logs/verifier and /logs/artifacts (plus /logs/agent "
+            "and empty /logs for host-side agents like agy-host; empty /tests and /solution on "
+            "cloud sandboxes that pre-create them), removed with rmdir so image-owned files are "
+            "never deleted",
             "Host bind auto-mounting of trial directories (auto_mounting=False)",
             "Compose project/container/network names leaking task/trial names and __env "
-            "(replaced with opaque ws-<hex> and environment_name='workspace')",
-            "Container hostname set to neutral 'workstation' (Docker/Podman compose overlay)",
+            "(replaced with opaque ws-<hex> session_id and per-environment ws-<hash> name)",
+            "Container hostname set to neutral 'workstation' via neutral "
+            "ws-cfg-*/compose.override.json overlay (Docker/Podman backends)",
             "Evaluation env vars (HARBOR_*, TOUCHSTONE_*, EVAL_*, BENCHMARK_*, REWARD_*, "
             "VERIFIER_*, TASK_NAME, TRIAL_NAME, *_VERIFIER_LOGS_PATH, *_AGENT_LOGS_PATH, "
             "*_ARTIFACTS_PATH) stripped from startup and exec calls",
-            "Host-side agent wrapper wording (agy-host drops '--- Task Instruction ---')",
-            "Eval-signaling wording in instruction.md and eval files/envs in environment/ "
-            "(enforced by survey/author overlays and fence realism audit)",
+            "Host-side agent wrapper wording and scratch cwd (agy-host drops "
+            "'--- Task Instruction ---' and runs in an empty ws-work-* temp dir outside jobs_dir)",
+            "Eval-signaling wording in instruction.md and environment/ files, filenames, and "
+            "env/ARG/LABEL/Compose declarations (enforced by overlays and fence audit)",
         ),
         residual_signals=(
             "Harbor in-container installed agents (claude-code, codex, gemini-cli, aider, etc.) "
-            "still create /installed-agent and write their own logs under /logs/agent during "
-            "Harbor's BaseInstalledAgent.setup()/run() (use host-side agy-host to eliminate "
-            "/logs and /installed-agent completely)",
+            "still create /installed-agent, write logs under /logs/agent, and inject adapter env "
+            "vars required by the CLI (such as IS_SANDBOX=1 and "
+            "CLAUDE_CONFIG_DIR=/logs/agent/sessions for claude-code)",
+            "Host-side agents given the Docker CLI (such as agy-host) can inspect the host daemon "
+            "via docker ps/inspect and see sibling verifier containers, hb__* image tags, or "
+            "Compose config labels on a shared daemon",
             "Harbor's terminus-2 built-in system prompt still mentions "
             "'solving command-line tasks'",
             "Host-side Docker image tags (hb__<hash>) exist on the host daemon but are not "
-            "visible inside the container",
+            "visible from inside the container",
         ),
     ),
 }
@@ -154,9 +161,13 @@ def apply_profile_to_env(
     env_cfg: EnvironmentConfig,
     profile: Profile,
     agents: list[AgentConfig],
+    *,
+    force_wrap: bool = False,
 ) -> EnvironmentConfig:
     """Wrap ``env_cfg`` in ``ProfiledEnvironment`` when ``profile`` hides eval signals."""
-    if not profile.hide_eval_signals or env_cfg.mounts or is_control_job(agents):
+    if not profile.hide_eval_signals or env_cfg.mounts:
+        return env_cfg
+    if not force_wrap and is_control_job(agents):
         return env_cfg
     if env_cfg.import_path is not None:
         return env_cfg

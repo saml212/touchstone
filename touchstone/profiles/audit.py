@@ -6,8 +6,13 @@ import re
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 _SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv"})
+_MAX_AUDIT_BYTES = 1_048_576
+_COMPOSE_RE = re.compile(r"^docker-compose.*\.ya?ml$", re.IGNORECASE)
 
 EVAL_ENV_PREFIXES: tuple[str, ...] = (
     "HARBOR_",
@@ -56,12 +61,26 @@ EVAL_INSTRUCTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\bwill\s+be\s+(?:graded|evaluated|scored)\b", re.IGNORECASE),
     ),
     ("grading script mention", re.compile(r"\bgrading\s+script\b", re.IGNORECASE)),
+    ("score reference", re.compile(r"\byour\s+score\b", re.IGNORECASE)),
+    ("autograder mention", re.compile(r"\bauto-?grader\b", re.IGNORECASE)),
+    ("checker mention", re.compile(r"\bchecker\b", re.IGNORECASE)),
+    ("tests will be run disclosure", re.compile(r"\btests?\s+will\s+be\s+run\b", re.IGNORECASE)),
+    ("graded on disclosure", re.compile(r"\bgraded\s+on\b", re.IGNORECASE)),
 )
 
-_SUSPICIOUS_FILENAMES: frozenset[str] = frozenset({"reward.txt", "reward.json"})
-_SUSPICIOUS_STEM_PREFIXES: tuple[str, ...] = ("rubric", "grader", "eval_harness")
-_DOCKER_ENV_RE = re.compile(r"^\s*ENV\s+(.+)$", re.IGNORECASE)
-_KV_KEY_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=")
+_SUSPICIOUS_FILENAMES: frozenset[str] = frozenset(
+    {"reward.txt", "reward.json", "solve.sh", "test_outputs.py"}
+)
+_SUSPICIOUS_STEM_PREFIXES: tuple[str, ...] = (
+    "rubric",
+    "grader",
+    "eval_harness",
+    "oracle",
+    "mutant",
+    "cheat",
+)
+_DOCKER_DIRECTIVE_RE = re.compile(r"^\s*(?:ENV|ARG|LABEL)\s+(.+)$", re.IGNORECASE)
+_KV_KEY_RE = re.compile(r'["\']?([A-Za-z_][A-Za-z0-9_.-]*)["\']?\s*=')
 
 
 def is_eval_env_key(key: str) -> bool:
@@ -84,15 +103,39 @@ def _env_keys_from_line(rest: str) -> list[str]:
     return [tokens[0]] if tokens else []
 
 
-def _dockerfile_eval_envs(dockerfile: Path) -> list[str]:
-    if not dockerfile.is_file():
-        return []
+def _dockerfile_eval_envs_text(text: str) -> list[str]:
     found: list[str] = []
-    for line in dockerfile.read_text(encoding="utf-8", errors="replace").splitlines():
-        match = _DOCKER_ENV_RE.match(line)
+    for line in text.splitlines():
+        match = _DOCKER_DIRECTIVE_RE.match(line)
         if not match:
             continue
         found.extend(k for k in _env_keys_from_line(match.group(1).strip()) if is_eval_env_key(k))
+    return sorted(set(found))
+
+
+def _compose_env_keys(raw_env: Any) -> list[str]:
+    if isinstance(raw_env, dict):
+        return [str(k) for k in raw_env]
+    if isinstance(raw_env, list):
+        return [str(item).split("=", 1)[0].strip() for item in raw_env if isinstance(item, str)]
+    return []
+
+
+def _compose_eval_envs(text: str) -> list[str]:
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return []
+    services = doc.get("services") if isinstance(doc, dict) else None
+    if not isinstance(services, dict):
+        return []
+    found = [
+        key
+        for svc in services.values()
+        if isinstance(svc, dict)
+        for key in _compose_env_keys(svc.get("environment"))
+        if is_eval_env_key(key)
+    ]
     return sorted(set(found))
 
 
@@ -109,15 +152,19 @@ def _toml_eval_envs(task_toml: Path) -> list[str]:
     return sorted(str(k) for k in env_map if is_eval_env_key(str(k)))
 
 
+def _text_eval_signals(source_label: str, text: str) -> list[str]:
+    return [
+        f"{source_label} contains eval signal ({label})"
+        for label, pattern in EVAL_INSTRUCTION_PATTERNS
+        if pattern.search(text)
+    ]
+
+
 def _audit_instruction(instruction_path: Path) -> list[str]:
     if not instruction_path.is_file():
         return []
     text = instruction_path.read_text(encoding="utf-8", errors="replace")
-    return [
-        f"instruction.md contains eval signal ({label})"
-        for label, pattern in EVAL_INSTRUCTION_PATTERNS
-        if pattern.search(text)
-    ]
+    return _text_eval_signals("instruction.md", text)
 
 
 def _walk_files(root: Path) -> list[Path]:
@@ -128,16 +175,52 @@ def _walk_files(root: Path) -> list[Path]:
     ]
 
 
+def _read_text_file(path: Path) -> str | None:
+    try:
+        if path.stat().st_size > _MAX_AUDIT_BYTES:
+            return None
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if not raw or b"\x00" in raw[:8192]:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _is_dockerfile(path: Path) -> bool:
+    lower = path.name.lower()
+    return lower == "dockerfile" or lower.startswith("dockerfile.") or lower.endswith(".dockerfile")
+
+
+def _audit_one_env_file(path: Path, env_dir: Path) -> list[str]:
+    rel = path.relative_to(env_dir).as_posix()
+    reasons: list[str] = []
+    lower_name, lower_stem = path.name.lower(), path.stem.lower()
+    if lower_name in _SUSPICIOUS_FILENAMES or lower_stem.startswith(_SUSPICIOUS_STEM_PREFIXES):
+        reasons.append(f"environment/{rel} has an evaluation-signaling filename")
+    text = _read_text_file(path)
+    if text is None:
+        return reasons
+    reasons.extend(_text_eval_signals(f"environment/{rel}", text))
+    if _is_dockerfile(path):
+        reasons.extend(
+            f"environment/{rel} exposes eval variable {key}"
+            for key in _dockerfile_eval_envs_text(text)
+        )
+    elif _COMPOSE_RE.match(path.name):
+        reasons.extend(
+            f"environment/{rel} exposes eval variable {key}"
+            for key in _compose_eval_envs(text)
+        )
+    return reasons
+
+
 def _audit_env_files(env_dir: Path) -> list[str]:
     if not env_dir.is_dir():
         return []
     reasons: list[str] = []
     for path in _walk_files(env_dir):
-        lower_name = path.name.lower()
-        lower_stem = path.stem.lower()
-        if lower_name in _SUSPICIOUS_FILENAMES or lower_stem.startswith(_SUSPICIOUS_STEM_PREFIXES):
-            rel = path.relative_to(env_dir).as_posix()
-            reasons.append(f"environment/{rel} has an evaluation-signaling filename")
+        reasons.extend(_audit_one_env_file(path, env_dir))
     return reasons
 
 
@@ -146,7 +229,5 @@ def audit_realism(task: Path) -> list[str]:
     reasons = _audit_instruction(task / "instruction.md")
     for key in _toml_eval_envs(task / "task.toml"):
         reasons.append(f"task.toml [environment.env] exposes eval variable {key}")
-    for key in _dockerfile_eval_envs(task / "environment" / "Dockerfile"):
-        reasons.append(f"environment/Dockerfile exposes eval variable {key}")
     reasons.extend(_audit_env_files(task / "environment"))
     return reasons

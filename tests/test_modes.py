@@ -529,13 +529,22 @@ class TestBenchmarkAndFactoryCli:
         assert (bank / "real-2" / "task.toml").is_file()
         cfg = tomllib.loads((bank / "real-2" / "task.toml").read_text(encoding="utf-8"))
         assert cfg["metadata"]["profile"] == "realism"
-        # Solver jobs used ProfiledEnvironment; controls did NOT!
+        # Solver jobs and the profiled-oracle gate control used ProfiledEnvironment;
+        # standard controls (oracle+nop, cheat) did NOT!
         solver_cfgs = [c for c in backend.configs if c.agents[0].name in ("claude-code", "codex")]
-        control_cfgs = [c for c in backend.configs if c.agents[0].name in ("oracle", "nop")]
+        pair_controls = [c for c in backend.configs if len(c.agents) == 2]
+        profiled_controls = [
+            c
+            for c in backend.configs
+            if len(c.agents) == 1
+            and c.agents[0].name == "oracle"
+            and c.environment.import_path == PROFILED_IMPORT_PATH
+        ]
         assert solver_cfgs and all(
             c.environment.import_path == PROFILED_IMPORT_PATH for c in solver_cfgs
         )
-        assert control_cfgs and all(c.environment.import_path is None for c in control_cfgs)
+        assert pair_controls and all(c.environment.import_path is None for c in pair_controls)
+        assert len(profiled_controls) == 1
 
     def test_ec2_backend_scales_concurrency_in_benchmark_mode(self, tmp_path: Path) -> None:
         env = _env(tmp_path)

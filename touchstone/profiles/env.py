@@ -12,6 +12,7 @@ signals from the agent container while passing separate verifier containers
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
 import tempfile
@@ -30,19 +31,22 @@ from pydantic import Field, model_validator
 
 from .audit import strip_eval_env
 
+_SKIP_HASH_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv"})
+
 PROFILED_IMPORT_PATH = "touchstone.profiles.env:ProfiledEnvironment"
 DEFAULT_REALISM_HOSTNAME = "workstation"
 HIDDEN_EVAL_PATHS: tuple[str, ...] = (
     "/logs/verifier",
     "/logs/artifacts",
-    "/tests",
-    "/solution",
-    "/privileged",
 )
+_CLOUD_HARBOR_DIRS: tuple[str, ...] = ("/tests", "/solution")
 _OPTION_KEYS = frozenset(
     {"inner_type", "inner_kwargs", "profile", "hostname", "hide_agent_logs", "auto_mounting"}
 )
 _COMPOSE_TYPES = frozenset({EnvironmentType.DOCKER, EnvironmentType.PODMAN})
+_COMPOSE_LIKE_TYPES = frozenset(
+    {EnvironmentType.DOCKER, EnvironmentType.PODMAN, EnvironmentType.EC2}
+)
 
 
 class ProfiledEnvironmentOptions(EnvironmentOptions):
@@ -63,11 +67,39 @@ class ProfiledEnvironmentOptions(EnvironmentOptions):
 
 
 def _is_verifier_session(session_id: Any) -> bool:
-    return "__verifier__" in str(session_id or "")
+    sid = str(session_id or "")
+    return bool(sid) and not sid.endswith("__env") and "__verifier__" in sid
 
 
 def _neutral_session_id() -> str:
     return f"ws-{uuid.uuid4().hex[:12]}"
+
+
+def _dir_digest(root: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel = path.relative_to(root)
+        if not _SKIP_HASH_DIRS.isdisjoint(rel.parts):
+            continue
+        digest.update(rel.as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\n")
+    return digest.hexdigest()[:12]
+
+
+def _neutral_env_name(environment_dir: Any) -> str:
+    if not environment_dir:
+        return "workspace"
+    path = Path(environment_dir)
+    digest = (
+        _dir_digest(path)
+        if path.is_dir()
+        else hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12]
+    )
+    return f"ws-{digest}"
 
 
 def _filter_auto_mounts(
@@ -96,8 +128,8 @@ def _scrub_task_env_config(task_env_config: Any) -> Any:
 
 
 def _write_hostname_compose(hostname: str) -> tuple[tempfile.TemporaryDirectory[str], Path]:
-    tmp_dir = tempfile.TemporaryDirectory(prefix="ts-realism-")
-    compose_path = Path(tmp_dir.name) / "docker-compose-realism.json"
+    tmp_dir = tempfile.TemporaryDirectory(prefix="ws-cfg-")
+    compose_path = Path(tmp_dir.name) / "compose.override.json"
     compose_path.write_text(
         json.dumps({"services": {"main": {"hostname": hostname}}}, indent=2),
         encoding="utf-8",
@@ -105,15 +137,18 @@ def _write_hostname_compose(hostname: str) -> tuple[tempfile.TemporaryDirectory[
     return tmp_dir, compose_path
 
 
-def _cleanup_eval_paths_cmd(hide_agent_logs: bool) -> str:
+def _cleanup_targets(inner_type: EnvironmentType, *, hide_agent_logs: bool) -> list[str]:
     targets = list(HIDDEN_EVAL_PATHS)
+    if inner_type not in _COMPOSE_LIKE_TYPES:
+        targets.extend(_CLOUD_HARBOR_DIRS)
     if hide_agent_logs:
-        targets.append("/logs/agent")
-    quoted = " ".join(shlex.quote(p) for p in targets)
-    cmd = f"rm -rf -- {quoted}"
-    if hide_agent_logs:
-        cmd += " && (rmdir /logs 2>/dev/null || true)"
-    return cmd
+        targets.extend(("/logs/agent", "/logs"))
+    return targets
+
+
+def _cleanup_eval_paths_cmd(inner_type: EnvironmentType, hide_agent_logs: bool) -> str:
+    targets = _cleanup_targets(inner_type, hide_agent_logs=hide_agent_logs)
+    return "; ".join(f"rmdir -- {shlex.quote(p)} 2>/dev/null || true" for p in targets)
 
 
 def _cleanup_temp_dir(tmp_dir: tempfile.TemporaryDirectory[str] | None) -> None:
@@ -124,16 +159,31 @@ def _cleanup_temp_dir(tmp_dir: tempfile.TemporaryDirectory[str] | None) -> None:
             pass
 
 
+def _wrap_ensure_dirs(env: BaseEnvironment, hidden: set[str]) -> None:
+    orig_ensure_dirs = getattr(env, "ensure_dirs", None)
+    if not callable(orig_ensure_dirs):
+        return
+
+    async def ensure_dirs_filtered(dirs: Sequence[Any], *args: Any, **kwargs: Any) -> Any:
+        kept = [d for d in dirs if str(PurePosixPath(str(d))) not in hidden]
+        return await orig_ensure_dirs(kept, *args, **kwargs) if kept else None
+
+    env.ensure_dirs = ensure_dirs_filtered  # type: ignore[method-assign]
+
+
 def _attach_realism_hooks(
     env: BaseEnvironment,
     *,
+    inner_type: EnvironmentType,
     hide_agent_logs: bool,
     compose_tmp_dir: tempfile.TemporaryDirectory[str] | None,
 ) -> BaseEnvironment:
     orig_start = env.start
     orig_exec = env.exec
     orig_stop = env.stop
-    cleanup_cmd = _cleanup_eval_paths_cmd(hide_agent_logs)
+    targets = _cleanup_targets(inner_type, hide_agent_logs=hide_agent_logs)
+    cleanup_cmd = _cleanup_eval_paths_cmd(inner_type, hide_agent_logs)
+    _wrap_ensure_dirs(env, set(targets))
 
     async def start_hidden(force_build: bool) -> None:
         await orig_start(force_build)
@@ -180,7 +230,7 @@ class ProfiledEnvironment(BaseEnvironment):
             return EnvironmentFactory.create_environment(type=parsed.inner_type, **inner_kwargs)
 
         inner_kwargs["session_id"] = _neutral_session_id()
-        inner_kwargs["environment_name"] = "workspace"
+        inner_kwargs["environment_name"] = _neutral_env_name(inner_kwargs.get("environment_dir"))
         inner_kwargs["auto_mounting"] = False
         inner_kwargs["auto_mounts"] = _filter_auto_mounts(
             inner_kwargs.get("auto_mounts"), hide_agent_logs=parsed.hide_agent_logs
@@ -204,7 +254,10 @@ class ProfiledEnvironment(BaseEnvironment):
             _cleanup_temp_dir(compose_tmp)
             raise
         return _attach_realism_hooks(
-            inner, hide_agent_logs=parsed.hide_agent_logs, compose_tmp_dir=compose_tmp
+            inner,
+            inner_type=parsed.inner_type,
+            hide_agent_logs=parsed.hide_agent_logs,
+            compose_tmp_dir=compose_tmp,
         )
 
     @staticmethod

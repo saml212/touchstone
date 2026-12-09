@@ -121,16 +121,45 @@ async def _run_probe_steps(
             await probe(probed, harness, card)
 
 
+def _judge_profiled_oracle(
+    tasks: list[Path], result: Any, profile: str, job_dir: Path, card: Scorecard
+) -> None:
+    """Score the profiled-environment oracle control: must exit 0 and score 1."""
+    runs, errors, exits = _reward_runs(result), _trial_errors(result), _exit_codes(result)
+    label = f"{profile} oracle"
+    for task in tasks:
+        path = task.resolve()
+        score, why = _verdict(runs.get((path, "oracle"), []), 1, 1)
+        card.scores[task]["profiled_oracle"] = score
+        reason = _control_reason(
+            label, why, errors.get((path, "oracle")), exits.get((path, "oracle"))
+        )
+        if reason:
+            card.reasons[task].append(f"{reason} ({profile}-oracle job: {job_dir})")
+
+
+async def _run_profiled_oracle(
+    probed: list[Path], harness: Harness, card: Scorecard
+) -> None:
+    """Run oracle once through the profiled container so hiding cannot break tasks."""
+    if not probed or not get_profile(harness.profile).hide_eval_signals:
+        return
+    job_dir, result = await harness.run(probed, [ORACLE], 1, profile_env=True)
+    require_no_infra_error(result.trial_results, "profiled-oracle", job_dir, allow_empty=False)
+    _judge_profiled_oracle(probed, result, harness.profile, job_dir, card)
+
+
 async def _run_controls(
     ready: list[Path], harness: Harness, card: Scorecard, attempts: int
 ) -> str | None:
-    """Run controls (oracle, nop) and fast probes (wrong.sh, cheat.sh) on tasks that
-    passed static pre-checks."""
+    """Run controls (oracle, nop, plus profiled oracle under hiding profiles) and fast
+    probes (wrong.sh, cheat.sh) on tasks that passed static pre-checks."""
     if not ready:
         return None
     job_dir, result = await harness.run(ready, [ORACLE, NOP], attempts)
     require_no_infra_error(result.trial_results, "controls", job_dir, allow_empty=False)
     _judge_controls(ready, result, attempts, card)
+    await _run_profiled_oracle(card.passing(ready), harness, card)
     await _run_probe_steps(ready, _fast_probe_steps(attempts), harness, card)
     return str(job_dir)
 

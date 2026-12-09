@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import re
 import shutil
 import tempfile
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -155,6 +157,16 @@ def _tail(output: str) -> str:
     return "\n".join(output.splitlines()[-_TAIL_LINES:]).strip()
 
 
+@contextlib.contextmanager
+def _scratch_dir(logs_dir: Path, *, realism: bool) -> Iterator[Path]:
+    """Empty scratch cwd: under logs_dir by default, or in system temp under realism."""
+    if not realism:
+        yield Path(tempfile.mkdtemp(prefix="scratch-", dir=logs_dir))
+        return
+    with tempfile.TemporaryDirectory(prefix="ws-work-") as tmp:
+        yield Path(tmp)
+
+
 async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is not None:
         return
@@ -253,7 +265,6 @@ class AgyHost(BaseAgent):
     ) -> None:
         container_id = await _resolve_main_container(environment)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
-        scratch_dir = Path(tempfile.mkdtemp(prefix="scratch-", dir=self.logs_dir))
         trial_cfg = _read_trial_config(environment, self.logs_dir)
         timeout_sec = self._resolve_timeout_sec(environment, trial_cfg)
         prompt = _build_prompt(container_id, instruction, realism=self._realism)
@@ -270,20 +281,21 @@ class AgyHost(BaseAgent):
             "--print-timeout",
             f"{timeout_sec}s",
         ]
-        with log_path.open("wb") as log_file:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=scratch_dir,
-                env=self._subprocess_env(),
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=log_file,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            try:
-                returncode = await proc.wait()
-            except BaseException:
-                await _terminate_process(proc)
-                raise
+        with _scratch_dir(self.logs_dir, realism=self._realism) as scratch_dir:
+            with log_path.open("wb") as log_file:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    cwd=scratch_dir,
+                    env=self._subprocess_env(),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=log_file,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                try:
+                    returncode = await proc.wait()
+                except BaseException:
+                    await _terminate_process(proc)
+                    raise
         output = log_path.read_text(encoding="utf-8", errors="replace")
         _check_contamination(output, _forbidden_host_paths(environment, trial_cfg))
         if returncode != 0:

@@ -249,7 +249,7 @@ def _check_profile(task: Path, cfg: dict[str, Any], profile: str) -> None:
         return
     issues = audit_realism(task)
     if issues:
-        raise ValueError(f"{active.name} profile rejected {task.name}: {issues[0]}")
+        raise ValueError(f"{active.name} profile rejected {task.name}: {'; '.join(issues)}")
     cfg.setdefault("metadata", {})["profile"] = active.name
 
 

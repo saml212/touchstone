@@ -51,19 +51,26 @@ TEMP_TASK_PREFIXES = (
 SCIGRADE = Path(__file__).parent / "helpers" / "scigrade.py"
 
 
-def _mkdir(jobs_dir: Path | None) -> Path:
+def ensure_jobs_dir(jobs_dir: Path | None) -> Path:
+    """Create and return the Harbor jobs directory (defaulting to ``jobs``)."""
     path = Path(jobs_dir or "jobs")
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
-def _unique_dest(root: Path, name: str) -> Path:
+_mkdir = ensure_jobs_dir
+
+
+def unique_dest(root: Path, name: str) -> Path:
     """Return `root / name` or the first unused `root / f'{name}-2' .. '-99'`."""
     candidates = (root / name, *(root / f"{name}-{i}" for i in range(2, 100)))
     dest = next((d for d in candidates if not d.exists()), None)
     if dest is None:
         raise ValueError(f"{root} already holds 99 tasks named {name}")
     return dest
+
+
+_unique_dest = unique_dest
 
 
 def _files(root: Path) -> list[Path]:
@@ -92,12 +99,16 @@ def material_hashes(root: Path | None) -> dict[str, str]:
 Key = tuple[Path, str]
 
 
-def _trial_key(trial: TrialResult) -> Key:
+def trial_key(trial: TrialResult) -> Key:
+    """Return ``(resolved_task_path, agent_name)`` identifying a Harbor trial."""
     # A Harbor package name can differ from the directory name, especially for copied tasks.
     path = trial.config.task.path
     if path is None:
         raise ValueError(f"Harbor trial did not report a local path for {trial.task_name}")
     return path.resolve(), trial.config.agent.name or ""
+
+
+_trial_key = trial_key
 
 
 def _trial_reward(trial: Any) -> float | None:
@@ -210,6 +221,8 @@ class Harness:
         agents: list[AgentConfig],
         attempts: int = 1,
         mounts: list[ServiceVolumeConfig] | None = None,
+        *,
+        profile_env: bool = False,
     ) -> tuple[Path, Any]:
         """Run agents on tasks through the active backend; return job_dir and result."""
         env_cfg_type = self.env_type or EnvironmentType.DOCKER
@@ -218,11 +231,13 @@ class Harness:
         base_env = EnvironmentConfig(
             type=env_cfg_type, **({"mounts": mounts} if mounts else {})
         )
-        eff_env = apply_profile_to_env(base_env, active_profile, eff_agents)
+        eff_env = apply_profile_to_env(
+            base_env, active_profile, eff_agents, force_wrap=profile_env
+        )
         config = JobConfig(
             job_name=_job_name(),
             quiet=self.quiet,
-            jobs_dir=_mkdir(self.jobs_dir),
+            jobs_dir=ensure_jobs_dir(self.jobs_dir),
             agents=eff_agents,
             environment=eff_env,
             tasks=[TaskConfig(path=t) for t in tasks],

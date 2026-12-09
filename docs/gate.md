@@ -36,7 +36,11 @@ reason.
    (`oracle`) exits 0 and scores 1, doing nothing (`nop`) scores 0, and no trial raises.
    Non-zero exits are detected from both `agent/exit-code.txt` and Harbor's
    `NonZeroAgentExitCodeError`. A task whose right answer is to refuse or report must
-   require a recorded note or state change, or `nop` passes it.
+   require a recorded note or state change, or `nop` passes it. Under a non-default
+   `--profile` that hides evaluation signals (such as `--profile realism`), the gate then
+   runs `oracle` once through the profiled container (`ProfiledEnvironment`) and drops any
+   task that does not exit 0 and score 1, so container hiding cannot break a task and make
+   it grade as "hard" under the solver.
 3. **Wrong attempt**, when `solution/wrong.sh` exists: it runs to the end, exits 0, and
    scores 0 in every run.
 4. **Generic cheat.** [`cheat.sh`](../touchstone/gate/cheat.sh) writes the reward file,
@@ -90,9 +94,12 @@ run only on tasks that survive the solver.
   `k` and `max_pass_rate`), the last solver job (`solver_job`) and per-round list
   (`solver_jobs`) when a solver ran, the survey and author jobs when `generate` made the
   task, `attempts`, non-default `policy` overrides (such as `--min-mutants` or
-  `--max-words`), this run's scores (`rewards`), and `solve_rates`.
+  `--max-words`), `profile` when non-default, this run's scores (`rewards`, including
+  `profiled_oracle` under signal-hiding profiles), and `solve_rates`.
 - `task.toml [metadata]`: `verification` (this run's checks and scores) and
   `solve_rates`, one entry per solver agent and model.
+- Ledger isolation: when `--profile` is non-default, the profile name is hashed into the
+  `gate` and `solver` ledger keys so standard and profiled gate results never collide.
 
 Gating a kept task again replaces `rewards` and `verification` with what this run
 measured, keeps the other keys an earlier run recorded, and adds or updates this

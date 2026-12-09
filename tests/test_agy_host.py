@@ -178,6 +178,32 @@ class TestAgyHostRun:
         assert "trace stderr" in log_text
 
     @pytest.mark.asyncio
+    async def test_realism_uses_neutral_scratch_dir_outside_logs_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        _install_fake_docker(bin_dir, "deadbeef9999")
+        agy_rec = _install_fake_agy(bin_dir)
+        _prepend_path(monkeypatch, bin_dir)
+
+        task_root = tmp_path / "secret-task-dir"
+        logs_dir = tmp_path / "jobs" / "2026-trial" / "secret-task__1" / "agent"
+        env = _make_fake_env(task_root, session_id="ws-1234567890ab")
+        agent = AgyHost(logs_dir=logs_dir, realism=True)
+        await agent.run("Fix /app/main.py.", env, AgentContext())
+
+        call = json.loads(agy_rec.read_text())
+        cwd = Path(call["cwd"])
+        assert cwd.name.startswith("ws-work-")
+        assert logs_dir.resolve() not in cwd.resolve().parents
+        assert "secret-task" not in str(cwd)
+        assert "jobs" not in cwd.name
+        assert call["entries_on_start"] == []
+        # Temp scratch directory is cleaned up after the run.
+        assert not cwd.exists()
+
+    @pytest.mark.asyncio
     async def test_respects_explicit_model_and_harbor_timeout(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
