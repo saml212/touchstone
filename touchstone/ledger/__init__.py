@@ -5,6 +5,16 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlparse
 
+from touchstone.ledger.claims import (
+    AuthorClaim,
+    claim_author_unit,
+    commit_heartbeat,
+    offload_claim,
+    plan_digest,
+    release_heartbeat,
+    resolve_env_dir,
+    run_survey_with_ledger,
+)
 from touchstone.ledger.heartbeat import LeaseHeartbeat
 from touchstone.ledger.keys import (
     author_key,
@@ -42,6 +52,7 @@ from touchstone.settings import load_settings
 
 __all__ = [
     "DEFAULT_LEASE_TTL_SEC",
+    "AuthorClaim",
     "ClaimOutcome",
     "ClaimResult",
     "LeaseHeartbeat",
@@ -54,6 +65,8 @@ __all__ = [
     "SqliteLedgerStore",
     "author_key",
     "canonical_job_key",
+    "claim_author_unit",
+    "commit_heartbeat",
     "eval_key",
     "eval_satisfies",
     "file_sha256",
@@ -62,9 +75,14 @@ __all__ = [
     "gate_satisfies",
     "is_lease_active",
     "make_owner",
+    "offload_claim",
     "open_ledger",
     "pack_hash",
     "parse_utc",
+    "plan_digest",
+    "release_heartbeat",
+    "resolve_env_dir",
+    "run_survey_with_ledger",
     "solver_key",
     "solver_satisfies",
     "survey_key",

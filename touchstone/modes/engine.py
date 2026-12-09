@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 import shutil
 import signal
 import tempfile
@@ -30,14 +28,16 @@ from ..harness import (
     unique_dest,
 )
 from ..ledger import (
-    DEFAULT_LEASE_TTL_SEC,
     LeaseHeartbeat,
     LedgerStore,
     RecordStatus,
-    author_key,
     canonical_job_key,
+    claim_author_unit,
+    commit_heartbeat,
     make_owner,
-    survey_key,
+    release_heartbeat,
+    resolve_env_dir,
+    run_survey_with_ledger,
     task_content_hash,
 )
 from ..packs import Pack, load_pack, resolve_env
@@ -209,16 +209,6 @@ def _emit(opts: EngineOptions, message: str) -> None:
         opts.on_event(message)
 
 
-def _plan_digest(plan: dict[str, Any]) -> str:
-    encoded = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return "sha256:" + hashlib.sha256(encoded).hexdigest()
-
-
-def _commit_hb(hb: LeaseHeartbeat | None, status: RecordStatus, payload: dict[str, Any]) -> None:
-    if hb is not None:
-        hb.commit(status, payload)
-
-
 def _validate_options(opts: EngineOptions) -> None:
     if opts.keep_on_drop and opts.failed_dir is not None:
         raise ValueError("Pass either --keep-on-drop or --failed-dir, not both.")
@@ -253,57 +243,28 @@ async def _run_survey(
     backend: Backend,
     owner: str,
 ) -> tuple[dict[str, Any], Path, str]:
-    if opts.survey_file is not None:
-        plan = survey.load_survey(opts.survey_file)
-        return plan, opts.survey_file, _plan_digest(plan)
-    if opts.ledger is None:
-        plan, job_dir = await survey.survey(
+    return await run_survey_with_ledger(
+        opts.survey_file,
+        lambda: survey.survey(
             resolved_env, opts.agent, opts.model, opts.src,
             eff_env_type, opts.jobs_dir, opts.quiet,
             pack=opts.pack, backend=backend, profile=opts.profile,
-        )
-        return plan, job_dir, ""
-    return await _run_ledger_survey(opts, resolved_env, env_dir, eff_env_type, backend, owner)
-
-
-async def _run_ledger_survey(
-    opts: EngineOptions,
-    resolved_env: Path,
-    env_dir: Path,
-    eff_env_type: EnvironmentType,
-    backend: Backend,
-    owner: str,
-) -> tuple[dict[str, Any], Path, str]:
-    assert opts.ledger is not None
-    s_key = survey_key(
-        env_dir, survey_template=SURVEY, material=opts.src, pack=opts.pack, profile=opts.profile
+        ),
+        load_survey=survey.load_survey,
+        check_survey=survey.check_survey,
+        ledger=opts.ledger,
+        env_dir=env_dir,
+        survey_template=SURVEY,
+        material=opts.src,
+        pack=opts.pack,
+        profile=opts.profile,
+        owner=owner,
+        arch=backend.arch(),
+        backend_name=backend.name,
+        on_hit=lambda plan: _emit(
+            opts, f"Ledger hit (survey): {len(plan['jobs'])} jobs, shape: {plan['shape']}"
+        ),
     )
-    claim = opts.ledger.try_claim(
-        "survey", s_key, owner, DEFAULT_LEASE_TTL_SEC, arch=backend.arch(), backend=backend.name
-    )
-    if claim.outcome == "already_done":
-        if claim.record.status == "done" and "plan" in claim.record.payload:
-            plan = survey.check_survey(claim.record.payload["plan"])
-            _emit(opts, f"Ledger hit (survey): {len(plan['jobs'])} jobs, shape: {plan['shape']}")
-            return plan, Path(str(claim.record.payload.get("survey_job") or "ledger")), s_key
-        reason = claim.record.payload.get("reason") or "earlier survey failed"
-        raise ValueError(f"survey failed in ledger: {reason}")
-    if claim.outcome == "busy":
-        raise RuntimeError(f"survey is currently claimed by {claim.record.owner}")
-    hb = LeaseHeartbeat(opts.ledger, claim).start()
-    try:
-        plan, survey_job = await survey.survey(
-            resolved_env, opts.agent, opts.model, opts.src,
-            eff_env_type, opts.jobs_dir, opts.quiet,
-            pack=opts.pack, backend=backend, profile=opts.profile,
-        )
-        hb.commit("done", {"plan": plan, "survey_job": str(survey_job)})
-        return plan, survey_job, s_key
-    except ValueError as exc:
-        hb.commit("failed", {"reason": str(exc)})
-        raise
-    finally:
-        hb.release()
 
 
 def _resolve_active_targets(opts: EngineOptions) -> tuple[tuple[TargetSpec, ...], dict[str, int]]:
@@ -315,48 +276,84 @@ def _resolve_active_targets(opts: EngineOptions) -> tuple[tuple[TargetSpec, ...]
     return selected, min_runs
 
 
-def _try_claim_unit(
+async def _try_claim_unit(
     rt: _EngineRuntime, unit: AuthorUnit, state: _EngineState, job_count: int
 ) -> tuple[str, LeaseHeartbeat | None]:
-    if rt.ledger is None:
-        return "claimed", None
-    a_key = author_key(
-        rt.survey_id, unit.job, author_template=TEMPLATE, scigrade=SCIGRADE,
-        addendum=unit.addendum, env_dir=rt.env_dir, material=rt.opts.src,
-        pack=rt.opts.pack, occurrence=unit.occurrence, profile=rt.opts.profile,
-    )
-    claim = rt.ledger.try_claim(
-        "author", a_key, rt.owner, DEFAULT_LEASE_TTL_SEC, arch=rt.arch, backend=rt.backend.name
+    claim = await claim_author_unit(
+        rt.ledger,
+        rt.survey_id,
+        unit.job,
+        occurrence=unit.occurrence,
+        addendum=unit.addendum,
+        author_template=TEMPLATE,
+        scigrade=SCIGRADE,
+        env_dir=rt.env_dir,
+        material=rt.opts.src,
+        pack=rt.opts.pack,
+        profile=rt.opts.profile,
+        owner=rt.owner,
+        arch=rt.arch,
+        backend_name=rt.backend.name,
     )
     if claim.outcome == "already_done":
         state.ledger_hits += 1
         state.consecutive_busy = 0
-        _emit(rt.opts, f"Ledger hit (author): {unit.label} ({claim.record.status})")
+        status = claim.record.status if claim.record is not None else "done"
+        _emit(rt.opts, f"Ledger hit (author): {unit.label} ({status})")
         return "skip", None
     if claim.outcome == "busy":
         state.busy_skips += 1
         state.consecutive_busy += 1
-        _emit(rt.opts, f"Ledger busy (author): {unit.label} ({claim.record.owner})")
+        who = claim.record.owner if claim.record is not None else "unknown"
+        _emit(rt.opts, f"Ledger busy (author): {unit.label} ({who})")
         return ("all_busy" if state.consecutive_busy >= job_count else "skip"), None
     state.consecutive_busy = 0
-    return "claimed", LeaseHeartbeat(rt.ledger, claim).start()
+    return "claimed", claim.heartbeat
 
 
-def _claim_author_unit(
+async def _overshot_budget(
+    rt: _EngineRuntime, state: _EngineState, hb: LeaseHeartbeat | None
+) -> bool:
+    reason = state.budget_exhausted(rt.deadline)
+    if not state.stop_event.is_set() and not state.cap_reached() and not reason:
+        return False
+    if reason:
+        state.record_stop_reason(reason)
+    await release_heartbeat(hb)
+    return True
+
+
+async def _claim_next_step(
+    rt: _EngineRuntime, stream: _JobStream, state: _EngineState
+) -> tuple[str, tuple[int, AuthorUnit, LeaseHeartbeat | None] | None]:
+    if state.cap_reached():
+        state.record_stop_reason(_stop_reason_for_cap(rt.opts))
+        return "stop", None
+    if reason := state.budget_exhausted(rt.deadline):
+        state.record_stop_reason(reason)
+        return "stop", None
+    seq, unit = stream.next_unit()
+    outcome, hb = await _try_claim_unit(rt, unit, state, stream.job_count)
+    if outcome == "all_busy":
+        state.record_stop_reason("all_busy")
+        return "stop", None
+    if outcome != "claimed":
+        return "skip", None
+    if await _overshot_budget(rt, state, hb):
+        return "stop", None
+    state.attempted += 1
+    return "claimed", (seq, unit, hb)
+
+
+async def _claim_author_unit(
     rt: _EngineRuntime, stream: _JobStream, state: _EngineState
 ) -> tuple[int, AuthorUnit, LeaseHeartbeat | None] | None:
     while not state.stop_event.is_set():
-        if reason := state.budget_exhausted(rt.deadline):
-            state.record_stop_reason(reason)
+        status, claimed = await _claim_next_step(rt, stream, state)
+        if status == "stop":
             return None
-        seq, unit = stream.next_unit()
-        outcome, hb = _try_claim_unit(rt, unit, state, stream.job_count)
-        if outcome == "all_busy":
-            state.record_stop_reason("all_busy")
-            return None
-        if outcome == "claimed":
-            state.attempted += 1
-            return seq, unit, hb
+        if status == "claimed":
+            return claimed
     return None
 
 
@@ -428,6 +425,38 @@ def _stop_reason_for_cap(opts: EngineOptions) -> str:
     return "target_reached" if opts.target_kept is not None else "max_kept_reached"
 
 
+def _publish_locked(
+    task: Path,
+    kept: bool,
+    drop_reason: str,
+    stats_map: dict[str, ModelStats],
+    rt: _EngineRuntime,
+    state: _EngineState,
+    author_job: Path,
+) -> tuple[bool, tuple[RecordStatus, dict[str, Any]] | None]:
+    if state.cap_reached():
+        shutil.rmtree(task, ignore_errors=True)
+        return False, None
+    if not kept:
+        dispose_failed(
+            task, drop_reason, str(author_job), rt.opts.failed_dir, rt.opts.keep_on_drop
+        )
+        state.dropped_condition += 1
+        _emit(rt.opts, f"Dropped: {task.name}: {drop_reason}")
+        return False, (
+            "failed",
+            {"kept": False, "reason": drop_reason, "author_job": str(author_job)},
+        )
+    content_hash = task_content_hash(task)
+    if content_hash in state.seen_hashes:
+        shutil.rmtree(task, ignore_errors=True)
+        state.skipped_duplicate += 1
+        _emit(rt.opts, f"Skipped duplicate: {task.name}")
+        return False, ("done", {"duplicate": True, "author_job": str(author_job)})
+    dest = _commit_kept_task(task, content_hash, stats_map, rt, state)
+    return True, ("done", {"kept": True, "tasks": [dest.name], "author_job": str(author_job)})
+
+
 async def _publish_evaluated(
     task: Path,
     stats_map: dict[str, ModelStats],
@@ -438,28 +467,14 @@ async def _publish_evaluated(
 ) -> bool:
     kept, drop_reason = rt.opts.condition.evaluate(stats_map)
     async with state.publish_lock:
-        if state.cap_reached():
-            shutil.rmtree(task, ignore_errors=True)
-            return False
-        if not kept:
-            dispose_failed(
-                task, drop_reason, str(author_job), rt.opts.failed_dir, rt.opts.keep_on_drop
-            )
-            state.dropped_condition += 1
-            _emit(rt.opts, f"Dropped: {task.name}: {drop_reason}")
-            _commit_hb(
-                hb, "failed",
-                {"kept": False, "reason": drop_reason, "author_job": str(author_job)},
-            )
-            return False
-        content_hash = task_content_hash(task)
-        if content_hash in state.seen_hashes:
-            shutil.rmtree(task, ignore_errors=True)
-            state.skipped_duplicate += 1
-            _emit(rt.opts, f"Skipped duplicate: {task.name}")
-            _commit_hb(hb, "done", {"duplicate": True, "author_job": str(author_job)})
-            return False
-        return _commit_kept_task(task, content_hash, stats_map, rt, state, hb, author_job)
+        result, pending = _publish_locked(
+            task, kept, drop_reason, stats_map, rt, state, author_job
+        )
+    if pending is not None:
+        await commit_heartbeat(hb, pending[0], pending[1])
+    if result and state.cap_reached():
+        state.request_stop(_stop_reason_for_cap(rt.opts))
+    return result
 
 
 def _commit_kept_task(
@@ -468,9 +483,7 @@ def _commit_kept_task(
     stats_map: dict[str, ModelStats],
     rt: _EngineRuntime,
     state: _EngineState,
-    hb: LeaseHeartbeat | None,
-    author_job: Path,
-) -> bool:
+) -> Path:
     extra = {
         "mode": rt.opts.mode,
         "condition": rt.opts.condition.expression,
@@ -490,12 +503,9 @@ def _commit_kept_task(
             condition=rt.opts.condition,
             profile=rt.opts.profile,
         )
-    _commit_hb(hb, "done", {"kept": True, "tasks": [dest.name], "author_job": str(author_job)})
     rates_note = ", ".join(f"{a}={s.passes}/{s.runs}" for a, s in sorted(stats_map.items()))
     _emit(rt.opts, f"Kept ({state.total_kept}): {dest} [{rates_note}]")
-    if state.cap_reached():
-        state.request_stop(_stop_reason_for_cap(rt.opts))
-    return True
+    return dest
 
 
 async def _eval_one_survivor(
@@ -541,7 +551,7 @@ async def _evaluate_survivors(
         await _eval_one_survivor(task, solver_harness, rt, state, hb, author_job)
 
 
-def _record_gate_drops(
+async def _record_gate_drops(
     verdicts: dict[Path, dict[str, Any]],
     opts: EngineOptions,
     state: _EngineState,
@@ -555,7 +565,9 @@ def _record_gate_drops(
     reasons = [str(v.get("reason", "")) for v in verdicts.values()]
     for task, verdict in verdicts.items():
         _emit(opts, f"Dropped (gate): {task.name}: {verdict.get('reason', '')}")
-    _commit_hb(hb, "failed", {"kept": False, "reasons": reasons, "author_job": str(author_job)})
+    await commit_heartbeat(
+        hb, "failed", {"kept": False, "reasons": reasons, "author_job": str(author_job)}
+    )
 
 
 async def _process_unit(
@@ -574,11 +586,15 @@ async def _process_unit(
         )
     if not produced:
         _emit(opts, f"No task written for {unit.label} (job: {author_job})")
-        _commit_hb(hb, "failed", {"reason": "no task written", "author_job": str(author_job)})
+        await commit_heartbeat(
+            hb, "failed", {"reason": "no task written", "author_job": str(author_job)}
+        )
         return
     fenced = _stage_and_fence(produced, seq, rt, state)
     if not fenced:
-        _commit_hb(hb, "failed", {"reason": "fence rejected", "author_job": str(author_job)})
+        await commit_heartbeat(
+            hb, "failed", {"reason": "fence rejected", "author_job": str(author_job)}
+        )
         return
     worker_count = opts.author_concurrency or opts.concurrent
     gate_conc = max(1, opts.concurrent // max(1, worker_count))
@@ -593,7 +609,7 @@ async def _process_unit(
         )
     survivors = [t for t, v in verdicts.items() if v["kept"]]
     if not survivors:
-        _record_gate_drops(verdicts, opts, state, hb, author_job)
+        await _record_gate_drops(verdicts, opts, state, hb, author_job)
         return
     await _evaluate_survivors(survivors, rt, state, hb, author_job)
 
@@ -602,15 +618,14 @@ async def _worker(
     rt: _EngineRuntime, stream: _JobStream, state: _EngineState
 ) -> None:
     while not state.stop_event.is_set():
-        claimed = _claim_author_unit(rt, stream, state)
+        claimed = await _claim_author_unit(rt, stream, state)
         if claimed is None:
             return
         seq, unit, hb = claimed
         try:
             await _process_unit(seq, unit, hb, rt, state)
         finally:
-            if hb is not None:
-                hb.release()
+            await release_heartbeat(hb)
 
 
 def _install_signal_handlers(
@@ -744,9 +759,7 @@ async def run_engine(opts: EngineOptions) -> EngineSummary:
 
     loaded_pack = load_pack(opts.pack) if opts.pack is not None else None
     resolved_env = resolve_env(opts.env, loaded_pack)
-    env_dir = (
-        resolved_env / "environment" if (resolved_env / "environment").is_dir() else resolved_env
-    )
+    env_dir = resolve_env_dir(resolved_env)
     backend = opts.backend or Harness(opts.env_type, opts.jobs_dir, opts.quiet).active_backend()
     eff_env_type = _effective_env_type(backend, opts.env_type)
     owner = make_owner()

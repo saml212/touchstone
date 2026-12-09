@@ -959,3 +959,135 @@ class TestGenerateLedgerWiring:
             )
         assert r2.exit_code == 0, r2.output
         assert author_runs == 2  # env change invalidated author_key despite --survey reuse
+
+
+class TestAsyncLedgerClaims:
+    @pytest.mark.asyncio
+    async def test_offload_claim_releases_lease_if_cancelled_mid_claim(
+        self, tmp_path: Path
+    ) -> None:
+        import asyncio
+        import threading
+
+        from touchstone.ledger import DEFAULT_LEASE_TTL_SEC, offload_claim
+
+        store = open_ledger(f"sqlite:///{tmp_path / 'ledger.db'}")
+        assert store is not None
+        entered = threading.Event()
+        proceed = threading.Event()
+        claim_threads: list[int] = []
+        main_tid = threading.get_ident()
+
+        def slow_claim():
+            claim_threads.append(threading.get_ident())
+            entered.set()
+            proceed.wait(timeout=5.0)
+            return store.try_claim("author", "k-cancel", "owner-1", DEFAULT_LEASE_TTL_SEC)
+
+        try:
+            task = asyncio.create_task(offload_claim(store, slow_claim))
+            while not entered.is_set():
+                await asyncio.sleep(0.005)
+            task.cancel()
+            await asyncio.sleep(0.01)
+            proceed.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert claim_threads == [tid for tid in claim_threads if tid != main_tid]
+            rec = store.get("author", "k-cancel")
+            assert rec is not None and rec.status == "claimed"
+            assert not is_lease_active(rec.lease_until)
+        finally:
+            proceed.set()
+            store.close()
+
+    @pytest.mark.asyncio
+    async def test_commit_heartbeat_finishes_off_thread_even_when_cancelled(
+        self, tmp_path: Path
+    ) -> None:
+        import asyncio
+        import threading
+
+        from touchstone.ledger import DEFAULT_LEASE_TTL_SEC, LeaseHeartbeat, commit_heartbeat
+
+        raw = open_ledger(f"sqlite:///{tmp_path / 'ledger.db'}")
+        assert raw is not None
+        entered = threading.Event()
+        proceed = threading.Event()
+        put_threads: list[int] = []
+        main_tid = threading.get_ident()
+
+        class _SlowPutLedger:
+            def __getattr__(self, name: str):
+                return getattr(raw, name)
+
+            def put(self, *args, **kwargs):
+                put_threads.append(threading.get_ident())
+                entered.set()
+                proceed.wait(timeout=5.0)
+                return raw.put(*args, **kwargs)
+
+        wrapped = _SlowPutLedger()
+        try:
+            claim = raw.try_claim("author", "k-commit", "owner-1", DEFAULT_LEASE_TTL_SEC)
+            hb = LeaseHeartbeat(wrapped, claim).start()  # type: ignore[arg-type]
+            task = asyncio.create_task(commit_heartbeat(hb, "done", {"kept": True}))
+            while not entered.is_set():
+                await asyncio.sleep(0.005)
+            task.cancel()
+            await asyncio.sleep(0.01)
+            proceed.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert put_threads and all(tid != main_tid for tid in put_threads)
+            rec = raw.get("author", "k-commit")
+            assert rec is not None and rec.status == "done" and rec.payload == {"kept": True}
+        finally:
+            proceed.set()
+            raw.close()
+
+    @pytest.mark.asyncio
+    async def test_gate_ledger_io_runs_off_event_loop(self, tmp_path: Path) -> None:
+        import threading
+
+        from touchstone.gate import gate
+
+        raw = open_ledger(f"sqlite:///{tmp_path / 'ledger.db'}")
+        assert raw is not None
+        main_tid = threading.get_ident()
+        io_threads: list[int] = []
+
+        class _ThreadTrackingLedger:
+            def __getattr__(self, name: str):
+                return getattr(raw, name)
+
+            def try_claim(self, *args, **kwargs):
+                io_threads.append(threading.get_ident())
+                return raw.try_claim(*args, **kwargs)
+
+            def put(self, *args, **kwargs):
+                io_threads.append(threading.get_ident())
+                return raw.put(*args, **kwargs)
+
+            def release(self, *args, **kwargs):
+                io_threads.append(threading.get_ident())
+                return raw.release(*args, **kwargs)
+
+        task = _task(tmp_path, "offload-gate")
+        seen: list = []
+        try:
+            with patch.object(Job, "create", _passing_controls_and_probes(tmp_path, seen)):
+                verdicts = await gate(
+                    [task],
+                    None,
+                    tmp_path / "jobs",
+                    True,
+                    attempts=1,
+                    stress=0,
+                    ledger=_ThreadTrackingLedger(),  # type: ignore[arg-type]
+                )
+            assert verdicts[task]["kept"] is True
+            assert len(io_threads) >= 2
+            assert all(tid != main_tid for tid in io_threads)
+        finally:
+            raw.close()

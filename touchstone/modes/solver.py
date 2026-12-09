@@ -22,11 +22,15 @@ from ..gate.solver import (
 from ..harness import Harness, trial_key
 from ..ledger import (
     DEFAULT_LEASE_TTL_SEC,
+    ClaimResult,
     LeaseHeartbeat,
     LedgerRecord,
     LedgerStore,
+    commit_heartbeat,
     eval_key,
     eval_satisfies,
+    offload_claim,
+    release_heartbeat,
 )
 from .pool import SlotPool
 
@@ -69,7 +73,35 @@ def _stats_from_record(spec: TargetSpec, record: LedgerRecord, *, needed_k: int)
     )
 
 
-def _claim_target(
+def _claim_eval_sync(
+    task: Path,
+    spec: TargetSpec,
+    k: int,
+    harness: Harness,
+    ledger: LedgerStore,
+    owner: str,
+    arch: str,
+) -> ClaimResult:
+    e_key = eval_key(
+        task,
+        arch=arch,
+        agent=_agent_id(spec),
+        model=spec.model,
+        profile=harness.profile,
+    )
+    return ledger.try_claim(
+        "eval",
+        e_key,
+        owner,
+        DEFAULT_LEASE_TTL_SEC,
+        arch=arch,
+        backend=harness.active_backend().name,
+        retry_failed=True,
+        satisfies=lambda r: eval_satisfies(r, needed_k=k),
+    )
+
+
+async def _claim_target(
     task: Path,
     spec: TargetSpec,
     k: int,
@@ -80,22 +112,8 @@ def _claim_target(
 ) -> tuple[TargetEvalOutcome | None, LeaseHeartbeat | None]:
     if ledger is None:
         return None, None
-    e_key = eval_key(
-        task,
-        arch=arch,
-        agent=_agent_id(spec),
-        model=spec.model,
-        profile=harness.profile,
-    )
-    claim = ledger.try_claim(
-        "eval",
-        e_key,
-        owner,
-        DEFAULT_LEASE_TTL_SEC,
-        arch=arch,
-        backend=harness.active_backend().name,
-        retry_failed=True,
-        satisfies=lambda r: eval_satisfies(r, needed_k=k),
+    claim = await offload_claim(
+        ledger, _claim_eval_sync, task, spec, k, harness, ledger, owner, arch
     )
     if claim.outcome == "already_done" and claim.record.status == "done":
         cached = TargetEvalOutcome(
@@ -138,10 +156,9 @@ def _summarize_trials(
     )
 
 
-def _commit_target_stats(hb: LeaseHeartbeat | None, stats: ModelStats) -> None:
-    if hb is None:
-        return
-    hb.commit(
+async def _commit_target_stats(hb: LeaseHeartbeat | None, stats: ModelStats) -> None:
+    await commit_heartbeat(
+        hb,
         "done",
         {
             "agent": stats.agent or None,
@@ -184,7 +201,7 @@ async def _eval_one_target(
     arch: str,
     pool: SlotPool | None,
 ) -> TargetEvalOutcome:
-    early, hb = _claim_target(task, spec, k, harness, ledger, owner, arch)
+    early, hb = await _claim_target(task, spec, k, harness, ledger, owner, arch)
     if early is not None:
         return early
     try:
@@ -193,11 +210,10 @@ async def _eval_one_target(
         stats, err = _summarize_trials(task, spec, k, result.trial_results, job_dir)
         if err:
             return TargetEvalOutcome(alias=spec.alias, stats=stats, error=err)
-        _commit_target_stats(hb, stats)
+        await _commit_target_stats(hb, stats)
         return TargetEvalOutcome(alias=spec.alias, stats=stats)
     finally:
-        if hb is not None:
-            hb.release()
+        await release_heartbeat(hb)
 
 
 async def evaluate_targets(

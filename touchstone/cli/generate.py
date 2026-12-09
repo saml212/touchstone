@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
 from collections.abc import Awaitable, Callable
@@ -29,15 +28,15 @@ from ..backends import Backend
 from ..gate.record import move_failed
 from ..harness import SCIGRADE, material_hashes
 from ..ledger import (
-    DEFAULT_LEASE_TTL_SEC,
     LeaseHeartbeat,
-    LedgerRecord,
     LedgerStore,
-    RecordStatus,
-    author_key,
     canonical_job_key,
+    claim_author_unit,
+    commit_heartbeat,
     make_owner,
-    survey_key,
+    release_heartbeat,
+    resolve_env_dir,
+    run_survey_with_ledger,
 )
 from ..packs import Pack, load_pack, resolve_env
 from ..profiles import DEFAULT_PROFILE
@@ -178,23 +177,6 @@ class _GenerateRuntime:
     backend: Backend
 
 
-def _plan_digest(plan: dict[str, Any]) -> str:
-    encoded = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return "sha256:" + hashlib.sha256(encoded).hexdigest()
-
-
-def _reuse_survey_record(record: LedgerRecord) -> tuple[dict[str, Any], Path]:
-    if record.status == "done" and "plan" in record.payload:
-        plan = _survey.check_survey(record.payload["plan"])
-        console.print(
-            f"[cyan]Ledger hit (survey):[/cyan] reusing cached survey "
-            f"({len(plan['jobs'])} jobs, shape: {plan['shape']})"
-        )
-        return plan, Path(str(record.payload.get("survey_job") or "ledger"))
-    reason = record.payload.get("reason") or "earlier survey failed"
-    raise ValueError(f"survey failed in ledger: {reason}")
-
-
 class _GenerateHook:
     """No-op generate hook when the ledger is off (runs all units in one batch)."""
 
@@ -214,7 +196,7 @@ class _GenerateHook:
     def batches(self, units: list[_AuthorUnit]) -> list[list[_AuthorUnit]]:
         return [units] if units else []
 
-    def claim_author(
+    async def claim_author(
         self, batch: list[_AuthorUnit], survey_id: str
     ) -> tuple[str | None, LeaseHeartbeat | None]:
         return None, None
@@ -225,11 +207,7 @@ class _LedgerGenerateHook(_GenerateHook):
 
     def __init__(self, rt: _GenerateRuntime, ledger: LedgerStore) -> None:
         self._rt = rt
-        self._env_dir = (
-            rt.resolved_env / "environment"
-            if (rt.resolved_env / "environment").is_dir()
-            else rt.resolved_env
-        )
+        self._env_dir = resolve_env_dir(rt.resolved_env)
         self._arch = rt.backend.arch()
         self.ledger = ledger
         self.owner = make_owner()
@@ -239,65 +217,61 @@ class _LedgerGenerateHook(_GenerateHook):
         survey_file: Path | None,
         run_fn: Callable[[], Awaitable[tuple[dict[str, Any], Path]]],
     ) -> tuple[dict[str, Any], Path, str]:
-        if survey_file is not None:
-            plan = _survey.load_survey(survey_file)
-            return plan, survey_file, _plan_digest(plan)
         assert self.ledger is not None and self.owner is not None
-        s_key = survey_key(
-            self._env_dir,
+        return await run_survey_with_ledger(
+            survey_file,
+            run_fn,
+            load_survey=_survey.load_survey,
+            check_survey=_survey.check_survey,
+            ledger=self.ledger,
+            env_dir=self._env_dir,
             survey_template=SURVEY,
             material=self._rt.opts.src,
             pack=self._rt.opts.pack,
             profile=self._rt.opts.profile,
+            owner=self.owner,
+            arch=self._arch,
+            backend_name=self._rt.backend.name,
+            on_hit=lambda plan: console.print(
+                f"[cyan]Ledger hit (survey):[/cyan] reusing cached survey "
+                f"({len(plan['jobs'])} jobs, shape: {plan['shape']})"
+            ),
         )
-        claim = self.ledger.try_claim(
-            "survey", s_key, self.owner, DEFAULT_LEASE_TTL_SEC,
-            arch=self._arch, backend=self._rt.backend.name,
-        )
-        if claim.outcome == "already_done":
-            plan, job_dir = _reuse_survey_record(claim.record)
-            return plan, job_dir, s_key
-        if claim.outcome == "busy":
-            raise RuntimeError(f"survey is currently claimed by {claim.record.owner}")
-        hb = LeaseHeartbeat(self.ledger, claim).start()
-        try:
-            plan, survey_job = await run_fn()
-            hb.commit("done", {"plan": plan, "survey_job": str(survey_job)})
-            return plan, survey_job, s_key
-        except ValueError as exc:
-            hb.commit("failed", {"reason": str(exc)})
-            raise
-        finally:
-            hb.release()
 
     def batches(self, units: list[_AuthorUnit]) -> list[list[_AuthorUnit]]:
         return [[u] for u in units]
 
-    def claim_author(
+    async def claim_author(
         self, batch: list[_AuthorUnit], survey_id: str
     ) -> tuple[str | None, LeaseHeartbeat | None]:
         assert self.ledger is not None and self.owner is not None
         unit = batch[0]
-        a_key = author_key(
-            survey_id, unit.job, author_template=TEMPLATE, scigrade=SCIGRADE,
-            addendum=unit.addendum, env_dir=self._env_dir,
-            material=self._rt.opts.src, pack=self._rt.opts.pack, occurrence=unit.occurrence,
+        claim = await claim_author_unit(
+            self.ledger,
+            survey_id,
+            unit.job,
+            occurrence=unit.occurrence,
+            addendum=unit.addendum,
+            author_template=TEMPLATE,
+            scigrade=SCIGRADE,
+            env_dir=self._env_dir,
+            material=self._rt.opts.src,
+            pack=self._rt.opts.pack,
             profile=self._rt.opts.profile,
+            owner=self.owner,
+            arch=self._arch,
+            backend_name=self._rt.backend.name,
         )
-        claim = self.ledger.try_claim(
-            "author", a_key, self.owner, DEFAULT_LEASE_TTL_SEC,
-            arch=self._arch, backend=self._rt.backend.name,
-        )
-        if claim.outcome == "already_done":
+        if claim.outcome == "already_done" and claim.record is not None:
             console.print(f"[cyan]Ledger hit (author):[/cyan] {unit.label} ({claim.record.status})")
             return ("done" if claim.record.status == "done" else "failed_hit"), None
-        if claim.outcome == "busy":
+        if claim.outcome == "busy" and claim.record is not None:
             console.print(
                 f"[yellow]Ledger busy (author):[/yellow] {unit.label} "
                 f"(claimed by {claim.record.owner})"
             )
             return "busy", None
-        return None, LeaseHeartbeat(self.ledger, claim).start()
+        return None, claim.heartbeat
 
 
 def _dispose_fenced_failure(
@@ -357,23 +331,19 @@ def _write_ungated(tasks: list[Path], record: dict[str, Any]) -> None:
         console.print(f"[blue]Written (ungated):[/blue] {task}")
 
 
-def _commit_hb(hb: LeaseHeartbeat | None, status: RecordStatus, payload: dict[str, Any]) -> None:
-    if hb is not None:
-        hb.commit(status, payload)
-
-
-def _finish_gated(
+async def _finish_gated(
     hb: LeaseHeartbeat | None, verdicts: dict[Path, dict[str, Any]], author_job: Path
 ) -> str:
     kept = [t.name for t, v in verdicts.items() if v["kept"]]
     if kept:
-        _commit_hb(hb, "done", {"kept": True, "tasks": kept, "author_job": str(author_job)})
+        await commit_heartbeat(
+            hb, "done", {"kept": True, "tasks": kept, "author_job": str(author_job)}
+        )
         return "kept"
     if verdicts and all(v.get("busy") for v in verdicts.values()):
-        if hb is not None:
-            hb.release()
+        await release_heartbeat(hb)
         return "busy"
-    _commit_hb(
+    await commit_heartbeat(
         hb,
         "failed",
         {
@@ -404,7 +374,9 @@ async def _author_fence_gate(
     if not produced:
         suffix = f" for {batch[0].label}" if hook.ledger is not None else ""
         console.print(f"[red]No task written{suffix} (job: {author_job})[/red]")
-        _commit_hb(hb, "failed", {"reason": "no task written", "author_job": str(author_job)})
+        await commit_heartbeat(
+            hb, "failed", {"reason": "no task written", "author_job": str(author_job)}
+        )
         return "failed"
 
     is_service = plan["shape"] == "service"
@@ -414,13 +386,15 @@ async def _author_fence_gate(
         if (task := _collect_and_fence_one(one, opts, plan["internals"], is_service)) is not None
     ]
     if not fenced:
-        _commit_hb(hb, "failed", {"reason": "fence rejected", "author_job": str(author_job)})
+        await commit_heartbeat(
+            hb, "failed", {"reason": "fence rejected", "author_job": str(author_job)}
+        )
         return "failed"
 
     record = _build_record(rt, plan, survey_job, author_job)
     if opts.no_gate:
         _write_ungated(fenced, record)
-        _commit_hb(
+        await commit_heartbeat(
             hb,
             "done",
             {"tasks": [t.name for t in fenced], "ungated": True, "author_job": str(author_job)},
@@ -440,7 +414,7 @@ async def _author_fence_gate(
     )
     for task, verdict in verdicts.items():
         console.print(_format_verdict(task, verdict), soft_wrap=True)
-    return _finish_gated(hb, verdicts, author_job)
+    return await _finish_gated(hb, verdicts, author_job)
 
 
 async def _run_author_batch(
@@ -451,14 +425,13 @@ async def _run_author_batch(
     survey_id: str,
     hook: _GenerateHook,
 ) -> str:
-    skip, hb = hook.claim_author(batch, survey_id)
+    skip, hb = await hook.claim_author(batch, survey_id)
     if skip is not None:
         return skip
     try:
         return await _author_fence_gate(batch, rt, plan, survey_job, hook, hb)
     finally:
-        if hb is not None:
-            hb.release()
+        await release_heartbeat(hb)
 
 
 def _finish_batch(outcomes: list[str]) -> None:

@@ -18,8 +18,11 @@ from ..ledger import (
     LedgerStore,
     RecordKind,
     SatisfiesFn,
+    commit_heartbeat,
     gate_key,
     gate_satisfies,
+    offload_claim,
+    release_heartbeat,
     solver_key,
     solver_satisfies,
 )
@@ -59,28 +62,30 @@ class GateHook:
     def batches(self, tasks: list[Path]) -> list[list[Path]]:
         return [tasks] if tasks else []
 
-    def claim_gate(
+    async def claim_gate(
         self, batch: list[Path], card: Scorecard
     ) -> tuple[list[Path], dict[Path, str], dict[str, Any]]:
         return list(batch), {}, {}
 
-    def commit_gate(
+    async def commit_gate(
         self, tasks: list[Path], card: Scorecard, gate_job: str | None
     ) -> None:
         return None
 
-    def release_gate(self, tasks: list[Path]) -> None:
+    async def release_gate(self, tasks: list[Path]) -> None:
         return None
 
-    def claim_solver(
+    async def claim_solver(
         self, tasks: list[Path], card: Scorecard
     ) -> tuple[list[Path], dict[Path, str], dict[str, Any]]:
         return list(tasks), {}, {}
 
-    def commit_solver(self, tasks: list[Path], card: Scorecard, solved: dict[str, Any]) -> None:
+    async def commit_solver(
+        self, tasks: list[Path], card: Scorecard, solved: dict[str, Any]
+    ) -> None:
         return None
 
-    def release_all(self) -> None:
+    async def release_all(self) -> None:
         return None
 
     def annotate(
@@ -185,17 +190,21 @@ class LedgerGateHook(GateHook):
             profile=self._cfg.profile,
         )
 
-    def claim_gate(
+    def _claim_gate_task(self, task: Path) -> ClaimResult:
+        return self._try_claim(
+            "gate",
+            self._gate_key_for(task),
+            satisfies=lambda r: gate_satisfies(
+                r, attempts=self._cfg.attempts, stress=self._cfg.stress
+            ),
+        )
+
+    async def claim_gate(
         self, batch: list[Path], card: Scorecard
     ) -> tuple[list[Path], dict[Path, str], dict[str, Any]]:
         active, busy, meta = [], {}, {}
         for task in batch:
-            claim = self._try_claim(
-                "gate", self._gate_key_for(task),
-                satisfies=lambda r: gate_satisfies(
-                    r, attempts=self._cfg.attempts, stress=self._cfg.stress
-                ),
-            )
+            claim = await offload_claim(self._ledger, self._claim_gate_task, task)
             if claim.outcome == "already_done":
                 self._hit_gate.add(task)
                 meta.update(_apply_cached_gate(task, claim.record, self._cfg.attempts, card))
@@ -206,7 +215,7 @@ class LedgerGateHook(GateHook):
                 active.append(task)
         return active, busy, meta
 
-    def commit_gate(
+    async def commit_gate(
         self, tasks: list[Path], card: Scorecard, gate_job: str | None
     ) -> None:
         for task in tasks:
@@ -219,30 +228,34 @@ class LedgerGateHook(GateHook):
                 "rewards": scores, "gate_job": gate_job,
                 **({"reason": why} if why else {}),
             }
-            hb.commit("failed" if why else "done", payload)
+            await commit_heartbeat(hb, "failed" if why else "done", payload)
 
-    def release_gate(self, tasks: list[Path]) -> None:
+    async def release_gate(self, tasks: list[Path]) -> None:
         for task in tasks:
             if (hb := self._gate_claims.pop(task, None)) is not None:
-                hb.release()
+                await release_heartbeat(hb)
 
-    def claim_solver(
+    def _claim_solver_task(self, task: Path) -> ClaimResult:
+        assert self._cfg.solver is not None
+        s_key = solver_key(
+            task, arch=self._arch, agent=_agent_id(self._cfg.solver),
+            model=self._cfg.solver.model_name,
+            max_pass_rate=self._cfg.max_pass_rate, fast_kill_sec=self._cfg.fast_kill_sec,
+            profile=self._cfg.profile,
+        )
+        return self._try_claim(
+            "solver", s_key, retry_failed=True,
+            satisfies=lambda r: solver_satisfies(r, solver_k=self._cfg.solver_k),
+        )
+
+    async def claim_solver(
         self, tasks: list[Path], card: Scorecard
     ) -> tuple[list[Path], dict[Path, str], dict[str, Any]]:
         assert self._cfg.solver is not None
         need, busy, solved = [], {}, {}
         for task in tasks:
             self._solver_attempted.add(task)
-            s_key = solver_key(
-                task, arch=self._arch, agent=_agent_id(self._cfg.solver),
-                model=self._cfg.solver.model_name,
-                max_pass_rate=self._cfg.max_pass_rate, fast_kill_sec=self._cfg.fast_kill_sec,
-                profile=self._cfg.profile,
-            )
-            claim = self._try_claim(
-                "solver", s_key, retry_failed=True,
-                satisfies=lambda r: solver_satisfies(r, solver_k=self._cfg.solver_k),
-            )
+            claim = await offload_claim(self._ledger, self._claim_solver_task, task)
             if claim.outcome == "already_done" and claim.record.status == "done":
                 self._hit_solver.add(task)
                 solved.update(
@@ -255,15 +268,17 @@ class LedgerGateHook(GateHook):
                 need.append(task)
         return need, busy, solved
 
-    def commit_solver(self, tasks: list[Path], card: Scorecard, solved: dict[str, Any]) -> None:
+    async def commit_solver(
+        self, tasks: list[Path], card: Scorecard, solved: dict[str, Any]
+    ) -> None:
         for task in tasks:
             if (hb := self._solver_claims.pop(task, None)) is None:
                 continue
             reasons = card.reasons[task]
             if any(r.startswith(("solver raised:", "solver graded only")) for r in reasons):
-                hb.release()
+                await release_heartbeat(hb)
                 continue
-            hb.commit("done", {
+            await commit_heartbeat(hb, "done", {
                 "passes": int(card.scores[task].get("solver_passes", 0)),
                 "k": self._cfg.solver_k,
                 "max_pass_rate": self._cfg.max_pass_rate,
@@ -275,10 +290,10 @@ class LedgerGateHook(GateHook):
                 "error": None,
             })
 
-    def release_all(self) -> None:
+    async def release_all(self) -> None:
         for claims in (self._solver_claims, self._gate_claims):
             while claims:
-                claims.popitem()[1].release()
+                await release_heartbeat(claims.popitem()[1])
 
     def _annotate_one(self, task: Path, verdict: dict[str, Any]) -> dict[str, Any]:
         if verdict.get("busy"):

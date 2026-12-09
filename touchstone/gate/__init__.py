@@ -234,7 +234,7 @@ async def _run_solver_stage(
     passing = [t for t in card.passing(batch) if t not in busy]
     if not passing:
         return {}, {}
-    need_solver, solver_busy, cached = hook.claim_solver(passing, card)
+    need_solver, solver_busy, cached = await hook.claim_solver(passing, card)
     if not need_solver:
         return cached, solver_busy
     solved = await _filter_by_solver(
@@ -246,7 +246,7 @@ async def _run_solver_stage(
         max_pass_rate=cfg.max_pass_rate,
         fast_kill_sec=cfg.fast_kill_sec,
     )
-    hook.commit_solver(need_solver, card, solved)
+    await hook.commit_solver(need_solver, card, solved)
     return {**cached, **solved}, solver_busy
 
 
@@ -292,7 +292,7 @@ async def _finish_heavy(
     hook: GateHook,
 ) -> None:
     await _run_probe_steps(to_probe, heavy, harness, card)
-    hook.commit_gate(to_commit, card, gate_job)
+    await hook.commit_gate(to_commit, card, gate_job)
 
 
 def _finalize_batch(
@@ -340,23 +340,23 @@ async def _gate_batch(
 ) -> dict[Path, dict[str, Any]]:
     card = Scorecard(scores={t: {} for t in batch}, reasons={t: [] for t in batch})
     try:
-        active, busy, meta = hook.claim_gate(batch, card)
+        active, busy, meta = await hook.claim_gate(batch, card)
         ready, gate_job = await _run_controls_stage(active, cfg, harness, card, meta)
         heavy = _heavy_probe_steps(cfg.attempts, cfg.stress, cfg.min_mutants)
         if not cfg.probe_first:
             await _finish_heavy(active, ready, heavy, harness, card, gate_job, hook)
         else:
-            hook.commit_gate([t for t in active if card.reasons[t]], card, gate_job)
+            await hook.commit_gate([t for t in active if card.reasons[t]], card, gate_job)
         solved, solver_busy = await _run_solver_stage(batch, busy, cfg, harness, card, hook)
         meta.update(solved)
         all_busy = {**busy, **solver_busy}
         await _run_triage_stage(batch, all_busy, cfg, harness, card, meta)
         if cfg.probe_first:
-            hook.release_gate([t for t in active if card.reasons[t] or t in solver_busy])
+            await hook.release_gate([t for t in active if card.reasons[t] or t in solver_busy])
             survivors = [t for t in card.passing(active) if t not in solver_busy]
             await _finish_heavy(survivors, survivors, heavy, harness, card, gate_job, hook)
     finally:
-        hook.release_all()
+        await hook.release_all()
     return _finalize_batch(batch, cfg, card, meta, all_busy, hook)
 
 
