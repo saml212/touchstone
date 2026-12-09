@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -107,6 +108,17 @@ def _resolve_keep_instances(
     return raw_keep, delete
 
 
+def _parse_start_timeout_multiplier(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError("start_timeout_multiplier must be a positive number")
+    result = float(value)
+    if not math.isfinite(result) or result <= 0:
+        raise ValueError("start_timeout_multiplier must be a positive number")
+    return result
+
+
 def _mounts_to_uploads(mounts: list[ServiceVolumeConfig]) -> list[dict[str, Any]]:
     uploads: list[dict[str, Any]] = []
     for mount in mounts:
@@ -147,12 +159,13 @@ class HarborBackend:
         # Touchstone terminates every ephemeral EC2 instance a run launched when the run ends;
         # keep_instances = true in [backend.ec2] leaves them running for debugging.
         self.keep_instances, self.delete = _resolve_keep_instances(env_type, opts, delete)
-        # An EC2 trial boots a VM and installs Docker before the task's own build starts,
-        # so the task's build_timeout_sec is stretched by this factor there.
-        is_ec2 = env_type == EnvironmentType.EC2
-        default_multiplier = EC2_START_TIMEOUT_MULTIPLIER if is_ec2 else None
-        self.start_timeout_multiplier: float | None = opts.pop(
-            "start_timeout_multiplier", default_multiplier
+        # An ephemeral EC2 trial boots a VM and installs Docker before the task's own build
+        # starts, so the task's build_timeout_sec is stretched by this factor there.
+        default_multiplier = (
+            EC2_START_TIMEOUT_MULTIPLIER if _is_ephemeral_ec2(env_type, opts) else None
+        )
+        self.start_timeout_multiplier: float | None = _parse_start_timeout_multiplier(
+            opts.pop("start_timeout_multiplier", default_multiplier)
         )
         self._env_kwargs: dict[str, Any] = opts
         self._cached_arch: str | None = None

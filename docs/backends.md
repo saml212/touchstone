@@ -47,7 +47,7 @@ Keep Harbor's **ephemeral `ec2`** backend as an opt-in path when you specificall
   to leave ephemeral instances running for debugging (this also defaults `delete = false`).
   A controller killed with `kill -9` or a lost machine cannot clean up after itself, so in
   a shared account also run a scheduled reaper on the `project=touchstone` tag.
-- Pre-baking Docker into the AMI (`bootstrap_docker = false`) avoids repeating Docker installation on every VM. `launch_mode = "attach"` is rejected when `n_concurrent_trials > 1` because concurrent trials share `/logs/*` on the attached host.
+- Pre-baking Docker into the AMI (`bootstrap_docker = false`) avoids repeating Docker installation on every VM; because an ephemeral VM still boots before the task's image build starts, ephemeral `ec2` defaults `start_timeout_multiplier = 8.0` (override it in `[backend.ec2]` to stretch or tighten the build timeout). `launch_mode = "attach"` skips the start-timeout default as well as ephemeral tagging/reaping, and is rejected when `n_concurrent_trials > 1` because concurrent trials share `/logs/*` on the attached host.
 
 ## Configuration examples
 

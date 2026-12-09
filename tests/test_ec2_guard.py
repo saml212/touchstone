@@ -408,3 +408,41 @@ def test_ec2_stretches_the_start_timeout_unless_the_job_sets_one() -> None:
     assert backend._prepare_config(_config()).environment_build_timeout_multiplier == 8.0
     own = _config().model_copy(update={"environment_build_timeout_multiplier": 2.0})
     assert backend._prepare_config(own).environment_build_timeout_multiplier == 2.0
+
+
+def test_start_timeout_multiplier_defaults_and_overrides() -> None:
+    # Custom override on ephemeral EC2 (int coerced to float).
+    custom = HarborBackend(
+        EnvironmentType.EC2,
+        {"region": "us-west-2", "ami_id": "ami-1", "start_timeout_multiplier": 4},
+    )
+    assert custom.start_timeout_multiplier == 4.0
+    assert isinstance(custom.start_timeout_multiplier, float)
+    assert custom._prepare_config(_config()).environment_build_timeout_multiplier == 4.0
+
+    # Attached EC2 does not boot a VM, so it defaults to None.
+    attach = HarborBackend(
+        EnvironmentType.EC2,
+        {"region": "us-west-2", "launch_mode": "attach", "instance_id": "i-existing"},
+    )
+    assert attach.start_timeout_multiplier is None
+    attach_cfg = JobConfig(
+        n_concurrent_trials=1,
+        environment=EnvironmentConfig(type=EnvironmentType.EC2),
+    )
+    assert attach._prepare_config(attach_cfg).environment_build_timeout_multiplier is None
+
+    # Non-EC2 backends default to None.
+    modal = HarborBackend(EnvironmentType.MODAL, {"region": "us-east"})
+    assert modal.start_timeout_multiplier is None
+    modal_cfg = JobConfig(environment=EnvironmentConfig(type=EnvironmentType.MODAL))
+    assert modal._prepare_config(modal_cfg).environment_build_timeout_multiplier is None
+
+
+@pytest.mark.parametrize("bad", [0, 0.0, -1, -0.5, False, True, float("nan"), float("inf"), "fast"])
+def test_start_timeout_multiplier_rejects_invalid_values(bad: Any) -> None:
+    with pytest.raises(ValueError, match="start_timeout_multiplier must be a positive number"):
+        HarborBackend(
+            EnvironmentType.EC2,
+            {"region": "us-west-2", "ami_id": "ami-1", "start_timeout_multiplier": bad},
+        )
