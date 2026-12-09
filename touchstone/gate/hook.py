@@ -105,6 +105,20 @@ def _apply_cached_gate(
     }
 
 
+def _restore_cached_trials(task: Path, payload: dict[str, Any], card: Scorecard) -> None:
+    trials = payload.get("solver_trials")
+    if isinstance(trials, list) and trials:
+        card.extras.setdefault(task, {})["solver_trials"] = list(trials)
+
+
+def _cached_solver_meta(
+    payload: dict[str, Any], agent_id: str, model: str | None, rec_k: int, rec_rate: float
+) -> dict[str, Any]:
+    return payload.get("solver") or {
+        "agent": agent_id or None, "model": model, "k": rec_k, "max_pass_rate": rec_rate
+    }
+
+
 def _apply_cached_solver(
     task: Path, solver: AgentConfig, record: LedgerRecord, cfg: GateOptions, card: Scorecard
 ) -> dict[str, Any]:
@@ -116,6 +130,7 @@ def _apply_cached_solver(
     agent_id = _agent_id(solver)
     solver_job = str(payload.get("solver_job") or "ledger")
     card.scores[task]["solver_passes"] = passes
+    _restore_cached_trials(task, payload, card)
     max_passes = _max_solver_passes(rec_k, rec_rate)
     if payload.get("too_easy") or passes > max_passes:
         label = f"{agent_id} {solver.model_name or ''}".strip()
@@ -124,10 +139,10 @@ def _apply_cached_solver(
             f"(max {max_passes} of {rec_k}; solver job: {solver_job})"
         )
         card.reasons[task].append(str(payload.get("reason") or fallback))
-    solver_meta = payload.get("solver") or {
-        "agent": agent_id or None, "model": solver.model_name, "k": rec_k, "max_pass_rate": rec_rate
+    solved: dict[str, Any] = {
+        "solver": _cached_solver_meta(payload, agent_id, solver.model_name, rec_k, rec_rate),
+        "solver_job": solver_job,
     }
-    solved: dict[str, Any] = {"solver": solver_meta, "solver_job": solver_job}
     if payload.get("solver_jobs"):
         solved["solver_jobs"] = list(payload["solver_jobs"])
     return solved
@@ -251,7 +266,9 @@ class LedgerGateHook(GateHook):
                 "fast_kill_sec": float(self._cfg.fast_kill_sec) if self._cfg.fast_kill_sec else 0.0,
                 "too_easy": bool(reasons), "reason": "; ".join(reasons),
                 "solver": solved.get("solver"), "solver_job": solved.get("solver_job", ""),
-                "solver_jobs": solved.get("solver_jobs", []), "error": None,
+                "solver_jobs": solved.get("solver_jobs", []),
+                "solver_trials": list(card.extras.get(task, {}).get("solver_trials") or []),
+                "error": None,
             })
 
     def release_all(self) -> None:

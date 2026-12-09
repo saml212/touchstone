@@ -145,9 +145,10 @@ def _merge_manifest(
     return manifest, rates
 
 
-def _attach_triage(verdict: dict[str, Any], task_extras: dict[str, Any]) -> dict[str, Any]:
-    if "triage" in task_extras:
-        verdict["triage"] = task_extras["triage"]
+def _attach_extras(verdict: dict[str, Any], task_extras: dict[str, Any]) -> dict[str, Any]:
+    for key in ("triage", "solver_trials"):
+        if key in task_extras:
+            verdict[key] = task_extras[key]
     return verdict
 
 
@@ -171,10 +172,10 @@ def _apply_gate_verdicts(
             verdict = _dispose_failed(
                 task, why, record["gate_job"], failed_dir, keep_on_drop=keep_on_drop
             )
-            verdicts[task] = _attach_triage(verdict, task_extras)
+            verdicts[task] = _attach_extras(verdict, task_extras)
             continue
         manifest, rates = _merge_manifest(task, record, scores, gate_policy or {}, task_extras)
         (task / "generation.json").write_text(json.dumps(manifest, indent=2))
         _publish(task, record["attempts"], scores, rates)
-        verdicts[task] = _attach_triage({"kept": True, "rewards": scores}, task_extras)
+        verdicts[task] = _attach_extras({"kept": True, "rewards": scores}, task_extras)
     return verdicts

@@ -108,10 +108,12 @@ run only on tasks that survive the solver.
 ## What a kept task records
 
 - `generation.json`: the gate job (`gate_job`), the solver metadata (`solver`, including
-  `k` and `max_pass_rate`), the last solver job (`solver_job`) and per-round list
-  (`solver_jobs`) when a solver ran, `triage` and `triage_job` when trajectory triage ran,
-  the survey and author jobs when `generate` made the
-  task, `attempts`, non-default `policy` overrides (such as `--min-mutants` or
+  `k` and `max_pass_rate`), the last solver job (`solver_job`), per-round list
+  (`solver_jobs`), and per-trial telemetry (`solver_trials`: round, `trial_id`, `job`,
+  `reward`, `agent_wall_sec`, and—where the agent result or log provides them—`shell_sec`
+  and `tokens`, so one-pass solves are visible) when a solver ran, `triage` and
+  `triage_job` when trajectory triage ran, the survey and author jobs when `generate` made
+  the task, `attempts`, non-default `policy` overrides (such as `--min-mutants` or
   `--max-words`), this run's scores (`rewards`), and `solve_rates`.
 - `triage.json` (when `--triage-agent` ran): per-trial rubric checks, 5-way labels and
   rationales, pass counts, `zero_of_k_certification`, `fairness_verdict`, and
