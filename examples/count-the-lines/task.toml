@@ -1,11 +1,13 @@
 schema_version = "1.4"
-artifacts = [{ source = "/app/work" }]
+[[artifacts]]
+source = "/app/work"
 
 [agent]
-timeout_sec = 120.0
+timeout_sec = 1800.0
 
 [verifier]
 timeout_sec = 60.0
+environment_mode = "separate"
 
 [metadata]
 expert_time_estimate_hours = 0.05

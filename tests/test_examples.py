@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import shutil
+import tomllib
 import unittest
 from pathlib import Path
 from typing import Any
@@ -125,7 +126,16 @@ def test_count_the_lines_smoke_task_is_ready_for_gate(tmp_path: Path) -> None:
         assert (src / rel).is_file(), f"missing {rel}"
     assert not same_script(src / "solution" / "alternate.sh", src / "solution" / "solve.sh")
 
+    # The example ships fenced, so `touchstone gate` on a copy works as the README says.
+    # An unfenced task grades where the student is root, and the generic cheat passes.
+    cfg = tomllib.loads((src / "task.toml").read_text())
+    assert cfg["verifier"]["environment_mode"] == "separate"
+    assert cfg["artifacts"] == [{"source": "/app/work"}]
+
+    # Fencing the unfenced form reproduces exactly what is shipped.
     copy = tmp_path / "count-the-lines"
     shutil.copytree(src, copy)
+    (copy / "tests" / "Dockerfile").unlink()
     fence(copy, [])
-    assert (copy / "tests" / "Dockerfile").is_file()
+    assert (copy / "tests" / "Dockerfile").read_text() == (src / "tests" / "Dockerfile").read_text()
+    assert (copy / "task.toml").read_text() == (src / "task.toml").read_text()
