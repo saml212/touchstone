@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import subprocess
+import threading
 from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -98,17 +99,45 @@ def normalize_arch(raw: str) -> str:
     return f"{os_name}/{ARCH_ALIASES.get(arch_part, arch_part)}"
 
 
+_DOCKER_HOST_LOCK = threading.Lock()
+_DOCKER_HOST_REFS = 0
+_DOCKER_HOST_SET_BY_US = False
+
+
+def _acquire_docker_host(docker_host: str) -> bool:
+    global _DOCKER_HOST_REFS, _DOCKER_HOST_SET_BY_US
+    with _DOCKER_HOST_LOCK:
+        current = os.environ.get("DOCKER_HOST")
+        if not current:
+            os.environ["DOCKER_HOST"] = docker_host
+            _DOCKER_HOST_SET_BY_US = True
+            _DOCKER_HOST_REFS = 1
+            return True
+        if _DOCKER_HOST_SET_BY_US and current == docker_host:
+            _DOCKER_HOST_REFS += 1
+            return True
+        return False
+
+
+def _release_docker_host() -> None:
+    global _DOCKER_HOST_REFS, _DOCKER_HOST_SET_BY_US
+    with _DOCKER_HOST_LOCK:
+        _DOCKER_HOST_REFS = max(0, _DOCKER_HOST_REFS - 1)
+        if _DOCKER_HOST_REFS == 0:
+            _DOCKER_HOST_SET_BY_US = False
+            os.environ.pop("DOCKER_HOST", None)
+
+
 @contextlib.contextmanager
 def docker_host_env(docker_host: str | None) -> Generator[None, None, None]:
-    """Set ``DOCKER_HOST`` for the duration of a call only when unset."""
-    if not docker_host or os.environ.get("DOCKER_HOST"):
+    """Set ``DOCKER_HOST`` for the duration of a call only when unset (concurrency-safe)."""
+    if not docker_host or not _acquire_docker_host(docker_host):
         yield
         return
-    os.environ["DOCKER_HOST"] = docker_host
     try:
         yield
     finally:
-        os.environ.pop("DOCKER_HOST", None)
+        _release_docker_host()
 
 
 def env_with_docker_host(

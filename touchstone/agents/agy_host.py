@@ -52,7 +52,18 @@ def _find_docker() -> str:
     return shutil.which("docker") or "docker"
 
 
-def _build_prompt(container_id: str, instruction: str) -> str:
+def _build_prompt(container_id: str, instruction: str, *, realism: bool = False) -> str:
+    if realism:
+        return (
+            f"You are working inside the Linux environment `{container_id}`.\n"
+            f"Run commands inside it using "
+            f"`docker exec -i {container_id} bash -lc '...'` "
+            "(and `docker cp` to transfer files if needed).\n"
+            "Keep all file reads and writes inside that environment or your empty "
+            "local scratch directory; do not access other host paths.\n"
+            f"All file paths below refer to paths inside `{container_id}`.\n\n"
+            f"{instruction}"
+        )
     return (
         f"Your entire workspace is the running Linux container `{container_id}`.\n"
         f"Do all work inside that container using "
@@ -194,10 +205,12 @@ class AgyHost(BaseAgent):
         model_name: str | None = None,
         *,
         timeout_sec: float | None = None,
+        realism: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(Path(logs_dir), model_name=model_name or DEFAULT_MODEL, **kwargs)
         self._timeout_sec = timeout_sec
+        self._realism = bool(realism)
 
     @staticmethod
     def name() -> str:
@@ -243,7 +256,7 @@ class AgyHost(BaseAgent):
         scratch_dir = Path(tempfile.mkdtemp(prefix="scratch-", dir=self.logs_dir))
         trial_cfg = _read_trial_config(environment, self.logs_dir)
         timeout_sec = self._resolve_timeout_sec(environment, trial_cfg)
-        prompt = _build_prompt(container_id, instruction)
+        prompt = _build_prompt(container_id, instruction, realism=self._realism)
         log_path = self.logs_dir / "agy.txt"
         cmd = [
             _find_agy(),

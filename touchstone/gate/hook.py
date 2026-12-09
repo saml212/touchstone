@@ -25,6 +25,7 @@ from ..ledger import (
 )
 from ..packs import Pack
 from ..policy import FAST_KILL_SEC, MAX_PASS_RATE, overrides
+from ..profiles import DEFAULT_PROFILE
 from .probes import CHEAT
 from .record import Scorecard
 from .solver import _max_solver_passes
@@ -47,6 +48,7 @@ class GateOptions:
     fast_kill_sec: float | None = FAST_KILL_SEC
     probe_first: bool = False
     keep_on_drop: bool = False
+    profile: str = DEFAULT_PROFILE
 
 
 class GateHook:
@@ -163,6 +165,7 @@ class LedgerGateHook(GateHook):
             cheat=CHEAT,
             pack=self._cfg.pack,
             thresholds=overrides(min_mutants=self._cfg.min_mutants),
+            profile=self._cfg.profile,
         )
 
     def claim_gate(
@@ -217,6 +220,7 @@ class LedgerGateHook(GateHook):
                 task, arch=self._arch, agent=_agent_id(self._cfg.solver),
                 model=self._cfg.solver.model_name,
                 max_pass_rate=self._cfg.max_pass_rate, fast_kill_sec=self._cfg.fast_kill_sec,
+                profile=self._cfg.profile,
             )
             claim = self._try_claim(
                 "solver", s_key, retry_failed=True,

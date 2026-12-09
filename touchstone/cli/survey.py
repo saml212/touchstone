@@ -14,6 +14,7 @@ from typer import Option
 
 from .. import survey as _survey
 from ..packs import load_pack, resolve_env
+from ..profiles import DEFAULT_PROFILE
 from . import app
 from .common import (
     AgentOption,
@@ -24,10 +25,12 @@ from .common import (
     JobsDirOption,
     ModelOption,
     PackOption,
+    ProfileOption,
     QuietOption,
     console,
     effective_env_type,
     prepare_backend,
+    resolve_profile,
 )
 
 
@@ -50,9 +53,11 @@ def survey(
     env_type: EnvTypeOption = None,
     jobs_dir: JobsDirOption = None,
     quiet: QuietOption = False,
+    profile: ProfileOption = DEFAULT_PROFILE,
 ) -> None:
     """Run stage 1 (survey) alone and write survey.json for `touchstone generate --survey`."""
     try:
+        active_profile = resolve_profile(profile)
         loaded_pack = load_pack(pack) if pack is not None else None
         resolved_env = resolve_env(env, loaded_pack)
         active_backend = prepare_backend(backend, env_type)
@@ -68,6 +73,7 @@ def survey(
                 quiet,
                 pack=pack,
                 backend=active_backend,
+                profile=active_profile,
             )
         )
         target = _survey_output_path(out)

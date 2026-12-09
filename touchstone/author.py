@@ -16,6 +16,7 @@ from .backends import Backend
 from .harness import Harness, _files, _run_template, _unique_dest, material_hashes
 from .packs import combine_prompt, load_pack
 from .policy import MIN_MUTANTS
+from .profiles import DEFAULT_PROFILE, get_profile
 from .survey import NAME
 
 TEMPLATE = Path(__file__).parent / "prompts" / "author"
@@ -33,14 +34,13 @@ EMPTY = hashlib.sha256(b"").hexdigest()
 
 
 def _apply_pack(
-    addenda: list[str], pack: Path | None
+    addenda: list[str], pack: Path | None, profile_overlay: str = ""
 ) -> tuple[list[str], list[ServiceVolumeConfig]]:
-    if pack is None:
-        return addenda, []
-    loaded = load_pack(pack)
-    overlay = loaded.author_prompt()
+    loaded = load_pack(pack) if pack is not None else None
+    pack_overlay = loaded.author_prompt() if loaded is not None else ""
+    overlay = combine_prompt(pack_overlay, profile_overlay)
     combined = [combine_prompt(overlay, a) for a in addenda] if overlay else addenda
-    return combined, loaded.author_mounts()
+    return combined, loaded.author_mounts() if loaded is not None else []
 
 
 async def author(
@@ -57,11 +57,13 @@ async def author(
     pack: Path | None = None,
     min_mutants: int = MIN_MUTANTS,
     backend: Backend | None = None,
+    profile: str = DEFAULT_PROFILE,
 ) -> tuple[list[Path], Path]:
     """Run the author template once per addendum; return the produced task dirs."""
     if min_mutants < 0:
         raise ValueError("min_mutants must be at least 0")
-    effective_addenda, extra_mounts = _apply_pack(addenda, pack)
+    active_profile = get_profile(profile)
+    effective_addenda, extra_mounts = _apply_pack(addenda, pack, active_profile.author_overlay)
     harness = Harness(env_type, jobs_dir, quiet, concurrent, backend=backend)
     outs, job_dir, _ = await _run_template(
         TEMPLATE,

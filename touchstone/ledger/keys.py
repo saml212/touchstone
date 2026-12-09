@@ -128,12 +128,18 @@ def canonical_job_key(job: Mapping[str, Any]) -> tuple[str, ...]:
     return (str(job["name"]),)
 
 
+def _profile_extra(profile: str) -> dict[str, str]:
+    normalized = (profile or "default").strip().lower()
+    return {"profile": normalized} if normalized != "default" else {}
+
+
 def survey_key(
     env_dir: Path,
     *,
     survey_template: Path,
     material: Path | None = None,
     pack: Path | None = None,
+    profile: str = "default",
 ) -> str:
     """Content key for a stage-1 survey record."""
     return _hash_obj(
@@ -144,6 +150,7 @@ def survey_key(
             "material_hash": tree_hash(material),
             "survey_template_hash": tree_hash(survey_template),
             "pack_survey_overlay_hash": _opt_file(Path(pack) / "survey.md") if pack else "",
+            **_profile_extra(profile),
         }
     )
 
@@ -159,6 +166,7 @@ def author_key(
     material: Path | None = None,
     pack: Path | None = None,
     occurrence: int = 0,
+    profile: str = "default",
 ) -> str:
     """Content key for a stage-2 author record."""
     if occurrence < 0:
@@ -179,6 +187,7 @@ def author_key(
             "scigrade_hash": file_sha256(scigrade),
             "pack_author_overlay_hash": _opt_file(pack_dir / "author.md") if pack_dir else "",
             "pack_tools_hash": _opt_tree(pack_dir / "tools") if pack_dir else "",
+            **_profile_extra(profile),
         }
     )
 
@@ -190,6 +199,7 @@ def gate_key(
     cheat: Path,
     pack: Path | None = None,
     thresholds: Mapping[str, Any] | None = None,
+    profile: str = "default",
 ) -> str:
     """Content key for a model-free gate record."""
     return _hash_obj(
@@ -201,6 +211,7 @@ def gate_key(
             "cheat_hash": file_sha256(cheat),
             "pack_hash": pack_hash(pack),
             "thresholds": dict(thresholds) if thresholds else {},
+            **_profile_extra(profile),
         }
     )
 
@@ -213,6 +224,7 @@ def solver_key(
     model: str | None = None,
     max_pass_rate: float = MAX_PASS_RATE,
     fast_kill_sec: float | None = FAST_KILL_SEC,
+    profile: str = "default",
 ) -> str:
     """Content key for a solver-filter record."""
     return _hash_obj(
@@ -225,5 +237,6 @@ def solver_key(
             "model": model or "",
             "max_pass_rate": float(max_pass_rate),
             "fast_kill_sec": float(fast_kill_sec) if fast_kill_sec else 0.0,
+            **_profile_extra(profile),
         }
     )

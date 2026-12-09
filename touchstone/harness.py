@@ -26,6 +26,12 @@ from harbor.models.trial.config import (
 from harbor.models.trial.result import TrialResult
 
 from .backends import Backend, backend_name_for_env_type, load_backend
+from .profiles import (
+    DEFAULT_PROFILE,
+    apply_profile_to_agents,
+    apply_profile_to_env,
+    get_profile,
+)
 
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv"}
 # Prefixes of the temporary directories that hold copies of tasks: the survey and author
@@ -180,6 +186,7 @@ class Harness:
     quiet: bool
     concurrent: int | None = None
     backend: Backend | None = None
+    profile: str = DEFAULT_PROFILE
 
     def active_backend(self) -> Backend:
         """Return the configured execution backend, resolving it on demand if needed."""
@@ -196,14 +203,18 @@ class Harness:
     ) -> tuple[Path, Any]:
         """Run agents on tasks through the active backend; return job_dir and result."""
         env_cfg_type = self.env_type or EnvironmentType.DOCKER
+        active_profile = get_profile(self.profile)
+        eff_agents = apply_profile_to_agents(agents, active_profile)
+        base_env = EnvironmentConfig(
+            type=env_cfg_type, **({"mounts": mounts} if mounts else {})
+        )
+        eff_env = apply_profile_to_env(base_env, active_profile, eff_agents)
         config = JobConfig(
             job_name=_job_name(),
             quiet=self.quiet,
             jobs_dir=_mkdir(self.jobs_dir),
-            agents=agents,
-            environment=EnvironmentConfig(
-                type=env_cfg_type, **({"mounts": mounts} if mounts else {})
-            ),
+            agents=eff_agents,
+            environment=eff_env,
             tasks=[TaskConfig(path=t) for t in tasks],
             n_samples=attempts,
             **({"n_concurrent_trials": self.concurrent} if self.concurrent else {}),

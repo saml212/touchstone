@@ -14,6 +14,7 @@ from typer import Option
 from ..agents import agent_config
 from ..backends import Backend, HarborBackend, backend_name_for_env_type, load_backend
 from ..ledger import LedgerStore, open_ledger
+from ..profiles import DEFAULT_PROFILE, get_profile
 from ..settings import Settings, load_settings
 
 console = Console()
@@ -179,6 +180,45 @@ NoLedgerOption = Annotated[
     bool,
     Option("--no-ledger", help="Disable the task ledger for this run."),
 ]
+ProfileOption = Annotated[
+    str,
+    Option(
+        "--profile",
+        help="Evaluation profile: default (unchanged) or realism (hide eval/grading signals).",
+    ),
+]
+SurveyFileOption = Annotated[
+    Path | None,
+    Option(
+        "--survey",
+        help="A survey.json from an earlier run to reuse instead of surveying again.",
+    ),
+]
+MaxWordsOption = Annotated[
+    int,
+    Option(
+        "--max-words",
+        min=1,
+        help="Maximum words in instruction.md (non-default recorded).",
+    ),
+]
+TargetOption = Annotated[
+    list[str],
+    Option(
+        "-t",
+        "--target",
+        metavar="SPEC",
+        help=(
+            "Target solver model (repeatable): [alias=]agent[:model], "
+            "e.g. opus=claude-code:anthropic/claude-opus-4-5."
+        ),
+    ),
+]
+
+
+def resolve_profile(name: str | None) -> str:
+    """Validate and normalize ``--profile``."""
+    return get_profile(name).name if name is not None else DEFAULT_PROFILE
 
 
 def resolve_ledger_override(ledger: str | None, no_ledger: bool) -> str | None:

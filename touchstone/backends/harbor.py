@@ -17,6 +17,7 @@ from harbor.models.trial.config import EnvironmentConfig, ServiceVolumeConfig
 
 from touchstone.backends import ec2_guard
 from touchstone.backends.base import ARCH_ALIASES, CommandRunner, normalize_arch, run_subprocess
+from touchstone.profiles.env import PROFILED_IMPORT_PATH
 
 PRIVILEGED_IMPORT_PATH = "touchstone.backends.privileged:PrivilegedUploadEnvironment"
 AGY_HOST_IMPORT_PATH = "touchstone.agents.agy_host:AgyHost"
@@ -231,9 +232,14 @@ class HarborBackend:
                 f"supported on backend '{self.name}'. Use a Harbor in-container agent instead."
             )
 
+    def _merged_inner_kwargs(self, env_cfg: EnvironmentConfig) -> dict[str, Any]:
+        if env_cfg.import_path == PROFILED_IMPORT_PATH:
+            return {**self._env_kwargs, **dict(env_cfg.kwargs.get("inner_kwargs") or {})}
+        return {**self._env_kwargs, **env_cfg.kwargs}
+
     def _prepare_config(self, config: JobConfig) -> JobConfig:
         prepared = config.model_copy(deep=True)
-        merged_kwargs = {**self._env_kwargs, **prepared.environment.kwargs}
+        merged_kwargs = self._merged_inner_kwargs(prepared.environment)
         self._validate_options(merged_kwargs)
         self._check_concurrency(prepared, merged_kwargs)
         self._check_agent_compatibility(prepared)
@@ -259,6 +265,15 @@ class HarborBackend:
                 "inner_kwargs": merged_kwargs,
                 "uploads": _mounts_to_uploads(mounts),
             }
+        elif prepared.environment.import_path == PROFILED_IMPORT_PATH:
+            profile_kw = {
+                **prepared.environment.kwargs,
+                "inner_type": self.env_type.value,
+                "inner_kwargs": merged_kwargs,
+            }
+            updates["type"] = None
+            updates["import_path"] = PROFILED_IMPORT_PATH
+            updates["kwargs"] = profile_kw
         else:
             updates["type"] = self.env_type
             updates["import_path"] = None
@@ -279,13 +294,21 @@ class HarborBackend:
         result = await job.run()
         return Path(job.job_dir), result
 
+    def _with_ec2_tags(self, env_cfg: EnvironmentConfig, run_id: str) -> EnvironmentConfig:
+        tagged_kw = ec2_guard.tagged(self._merged_inner_kwargs(env_cfg), run_id)
+        if env_cfg.import_path == PROFILED_IMPORT_PATH:
+            return env_cfg.model_copy(
+                update={"kwargs": {**env_cfg.kwargs, "inner_kwargs": tagged_kw}}
+            )
+        return env_cfg.model_copy(update={"kwargs": tagged_kw})
+
     async def _run_ec2(self, config: JobConfig) -> tuple[Path, JobResult]:
         """Tag ephemeral EC2 instances with this run's id and terminate them when it ends."""
-        kwargs = {**self._env_kwargs, **config.environment.kwargs}
+        kwargs = self._merged_inner_kwargs(config.environment)
         if kwargs.get("launch_mode", "ephemeral") != "ephemeral":
             return await self._start(self._prepare_config(config))
         run_id = ec2_guard.new_run_id()
-        env = config.environment.model_copy(update={"kwargs": ec2_guard.tagged(kwargs, run_id)})
+        env = self._with_ec2_tags(config.environment, run_id)
         prepared = self._prepare_config(config.model_copy(update={"environment": env}))
         if self.keep_instances:
             return await self._start(prepared)

@@ -26,6 +26,7 @@ from touchstone.backends.base import (
     normalize_arch,
     run_subprocess,
 )
+from touchstone.profiles.env import PROFILED_IMPORT_PATH
 
 DEFAULT_REMOTE_ROOT = "~/touchstone-runs"
 _REMOTE_PATH_EXPORT = 'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"'
@@ -287,6 +288,31 @@ class RemoteSSHBackend:
         remote_src = self._upload_path(local_src, f"{run_dir}/inputs/mounts/{idx:03d}")
         return {**mount, "source": remote_src}
 
+    def _needs_touchstone_src(self, config: JobConfig) -> bool:
+        return (config.environment.import_path or "").startswith("touchstone.") or any(
+            (a.import_path or "").startswith("touchstone.") for a in config.agents
+        )
+
+    def _remote_env_updates(
+        self, config: JobConfig, remote_mounts: list[ServiceVolumeConfig] | None
+    ) -> dict[str, Any]:
+        if config.environment.import_path == PROFILED_IMPORT_PATH:
+            updates: dict[str, Any] = {
+                "type": None,
+                "import_path": PROFILED_IMPORT_PATH,
+                "kwargs": {**config.environment.kwargs, "inner_type": EnvironmentType.DOCKER.value},
+                "mounts": remote_mounts,
+            }
+        else:
+            updates = {
+                "type": EnvironmentType.DOCKER,
+                "import_path": None,
+                "mounts": remote_mounts,
+            }
+        if self.delete is not None:
+            updates["delete"] = self.delete
+        return updates
+
     def _stage_inputs(
         self, config: JobConfig, run_dir: str
     ) -> tuple[str, str | None, dict[str, Path]]:
@@ -299,7 +325,7 @@ class RemoteSSHBackend:
             else None
         )
         touchstone_src: str | None = None
-        if any((a.import_path or "").startswith("touchstone.") for a in config.agents):
+        if self._needs_touchstone_src(config):
             repo_root = Path(__file__).resolve().parents[2]
             touchstone_src = f"{run_dir}/touchstone-src"
             self._mkdir_remote([touchstone_src], "Create remote touchstone-src dir")
@@ -312,13 +338,7 @@ class RemoteSSHBackend:
         remote_cfg = config.model_copy(deep=True)
         remote_cfg.jobs_dir = Path(f"{run_dir}/jobs")
         remote_cfg.tasks = remote_tasks
-        env_updates: dict[str, Any] = {
-            "type": EnvironmentType.DOCKER,
-            "import_path": None,
-            "mounts": remote_mounts,
-        }
-        if self.delete is not None:
-            env_updates["delete"] = self.delete
+        env_updates = self._remote_env_updates(config, remote_mounts)
         remote_cfg.environment = remote_cfg.environment.model_copy(update=env_updates)
         remote_cfg_path = f"{run_dir}/job-config.json"
         self._run_checked(

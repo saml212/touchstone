@@ -17,6 +17,7 @@ from harbor.models.task.config import TaskConfig as TaskToml
 
 from .harness import _files
 from .policy import MAX_WORDS, MIN_AGENT_SEC
+from .profiles import DEFAULT_PROFILE, audit_realism, get_profile
 from .survey import HARBOR_DIRS, _valid_internal
 
 COMPOSE = re.compile(r"^docker-compose.*\.ya?ml$")
@@ -200,12 +201,23 @@ def _needs_snapshot(cfg: dict[str, Any], internals: list[str], service: bool) ->
     )
 
 
+def _check_profile(task: Path, cfg: dict[str, Any], profile: str) -> None:
+    active = get_profile(profile)
+    if not active.hide_eval_signals:
+        return
+    issues = audit_realism(task)
+    if issues:
+        raise ValueError(f"{active.name} profile rejected {task.name}: {issues[0]}")
+    cfg.setdefault("metadata", {})["profile"] = active.name
+
+
 def fence(
     task: Path,
     internals: list[str],
     service: bool = False,
     *,
     max_words: int = MAX_WORDS,
+    profile: str = DEFAULT_PROFILE,
 ) -> None:
     """Hide the teacher's material from the student and grade out of the student's reach.
 
@@ -224,6 +236,7 @@ def fence(
     before, cfg = _load_task_toml(toml_path)
     snapshot = _needs_snapshot(cfg, internals, service)
     copies = _prepare_separate_verifier(task, cfg, internals, snapshot, max_words)
+    _check_profile(task, cfg, profile)
     text = toml.dumps(cfg)
     if tomllib.loads(text) != cfg:
         raise ValueError(f"cannot rewrite {toml_path}")

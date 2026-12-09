@@ -20,6 +20,7 @@ from touchstone.backends.base import (
     normalize_arch,
     run_subprocess,
 )
+from touchstone.profiles.env import PROFILED_IMPORT_PATH
 
 
 class LocalBackend:
@@ -70,10 +71,17 @@ class LocalBackend:
 
     def _prepare_config(self, config: JobConfig) -> JobConfig:
         prepared = config.model_copy(deep=True)
-        merged_kwargs = {**self._env_kwargs, **prepared.environment.kwargs}
-        updates: dict[str, Any] = {"kwargs": merged_kwargs}
-        if prepared.environment.import_path is None:
-            updates["type"] = EnvironmentType.DOCKER
+        if prepared.environment.import_path == PROFILED_IMPORT_PATH:
+            raw_kw = dict(prepared.environment.kwargs)
+            inner_kw = {**self._env_kwargs, **dict(raw_kw.get("inner_kwargs") or {})}
+            raw_kw["inner_type"] = EnvironmentType.DOCKER.value
+            raw_kw["inner_kwargs"] = inner_kw
+            updates: dict[str, Any] = {"kwargs": raw_kw}
+        else:
+            merged_kwargs = {**self._env_kwargs, **prepared.environment.kwargs}
+            updates = {"kwargs": merged_kwargs}
+            if prepared.environment.import_path is None:
+                updates["type"] = EnvironmentType.DOCKER
         if self.delete is not None:
             updates["delete"] = self.delete
         prepared.environment = prepared.environment.model_copy(update=updates)

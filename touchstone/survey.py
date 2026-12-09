@@ -12,7 +12,8 @@ from typing import Any
 from .agents import agent_config
 from .backends import Backend
 from .harness import Harness, _failure_note, _reward_runs, _run_template
-from .packs import load_pack
+from .packs import combine_prompt, load_pack
+from .profiles import DEFAULT_PROFILE, get_profile
 
 SURVEY = Path(__file__).parent / "prompts" / "survey"
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -97,9 +98,12 @@ async def survey(
     *,
     pack: Path | None = None,
     backend: Backend | None = None,
+    profile: str = DEFAULT_PROFILE,
 ) -> tuple[dict[str, Any], Path]:
     """Ask the agent what the system's interface, internals and jobs are."""
-    addendum = load_pack(pack).survey_prompt() if pack is not None else ""
+    active_profile = get_profile(profile)
+    pack_overlay = load_pack(pack).survey_prompt() if pack is not None else ""
+    addendum = combine_prompt(pack_overlay, active_profile.survey_overlay)
     harness = Harness(env_type, jobs_dir, quiet, backend=backend)
     outs, job_dir, result = await _run_template(
         SURVEY, env, agent_config(agent, model), material, harness, [addendum]

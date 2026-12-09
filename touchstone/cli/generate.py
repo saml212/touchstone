@@ -40,6 +40,7 @@ from ..ledger import (
     survey_key,
 )
 from ..packs import Pack, load_pack, resolve_env
+from ..profiles import DEFAULT_PROFILE
 from ..survey import SURVEY
 from . import app
 from . import common as _cli
@@ -182,6 +183,7 @@ class GenerateOptions:
     backend: str | None = None
     ledger: str | None = None
     no_ledger: bool = False
+    profile: str = DEFAULT_PROFILE
 
 
 @dataclass(frozen=True)
@@ -263,6 +265,7 @@ class _LedgerGenerateHook(_GenerateHook):
             survey_template=SURVEY,
             material=self._rt.opts.src,
             pack=self._rt.opts.pack,
+            profile=self._rt.opts.profile,
         )
         claim = self.ledger.try_claim(
             "survey", s_key, self.owner, DEFAULT_LEASE_TTL_SEC,
@@ -296,6 +299,7 @@ class _LedgerGenerateHook(_GenerateHook):
             survey_id, unit.job, author_template=TEMPLATE, scigrade=SCIGRADE,
             addendum=unit.addendum, env_dir=self._env_dir,
             material=self._rt.opts.src, pack=self._rt.opts.pack, occurrence=unit.occurrence,
+            profile=self._rt.opts.profile,
         )
         claim = self.ledger.try_claim(
             "author", a_key, self.owner, DEFAULT_LEASE_TTL_SEC,
@@ -330,7 +334,7 @@ def _collect_and_fence_one(
     task = None
     try:
         (task,) = _author.collect([one], opts.out, opts.src)
-        _fence.fence(task, internals, is_service, max_words=opts.max_words)
+        _fence.fence(task, internals, is_service, max_words=opts.max_words, profile=opts.profile)
         return task
     except ValueError as e:
         moved = (
@@ -360,6 +364,7 @@ def _build_record(
         "author_job": str(author_job),
         **({"pack": rt.loaded_pack.root.name} if rt.loaded_pack is not None else {}),
         **({"policy": changed} if changed else {}),
+        **({"profile": opts.profile} if opts.profile != DEFAULT_PROFILE else {}),
     }
 
 
@@ -411,6 +416,7 @@ async def _author_fence_gate(
         [u.addendum for u in batch], rt.eff_env_type, opts.jobs_dir,
         opts.quiet, opts.concurrent,
         pack=opts.pack, min_mutants=opts.min_mutants, backend=rt.backend,
+        profile=opts.profile,
     )
     if not produced:
         suffix = f" for {batch[0].label}" if hook.ledger is not None else ""
@@ -446,6 +452,7 @@ async def _author_fence_gate(
         probe_first=opts.probe_first, keep_on_drop=opts.keep_on_drop,
         backend=rt.backend,
         ledger=hook.ledger, owner=hook.owner,
+        profile=opts.profile,
     )
     for task, verdict in verdicts.items():
         console.print(_format_verdict(task, verdict), soft_wrap=True)
@@ -509,7 +516,7 @@ async def _run_generate(opts: GenerateOptions) -> None:
             lambda: _survey.survey(
                 rt.resolved_env, opts.agent, opts.model, opts.src,
                 rt.eff_env_type, opts.jobs_dir, opts.quiet,
-                pack=opts.pack, backend=rt.backend,
+                pack=opts.pack, backend=rt.backend, profile=opts.profile,
             ),
         )
         units = _build_units(plan, opts.n)
@@ -573,10 +580,12 @@ def generate(
     ] = policy.MAX_WORDS,
     ledger: _cli.LedgerOption = None,
     no_ledger: _cli.NoLedgerOption = False,
+    profile: _cli.ProfileOption = DEFAULT_PROFILE,
 ) -> None:
     """Survey ENV, author one task per job in a privileged copy of it, fence, then gate."""
     try:
         _cli.validate_drop_disposition(failed_dir, keep_on_drop)
+        active_profile = _cli.resolve_profile(profile)
         solver = None if no_gate else _cli.resolve_solver(no_solver, solver_agent, solver_model)
         opts = GenerateOptions(
             env=env, out=out, agent=agent, model=model, src=src, n=n,
@@ -588,6 +597,7 @@ def generate(
             no_gate=no_gate, failed_dir=failed_dir,
             min_mutants=min_mutants, max_words=max_words,
             backend=backend, ledger=ledger, no_ledger=no_ledger,
+            profile=active_profile,
         )
         run_async(_run_generate(opts))
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
@@ -621,9 +631,11 @@ def gate(
     min_mutants: _cli.MinMutantsOption = policy.MIN_MUTANTS,
     ledger: _cli.LedgerOption = None,
     no_ledger: _cli.NoLedgerOption = False,
+    profile: _cli.ProfileOption = DEFAULT_PROFILE,
 ) -> None:
     try:
         _cli.validate_drop_disposition(failed_dir, keep_on_drop)
+        active_profile = _cli.resolve_profile(profile)
         solver = _cli.resolve_solver(no_solver, solver_agent, solver_model)
         settings = _cli.load_cli_settings(
             backend=backend, env_type=env_type, ledger=ledger, no_ledger=no_ledger
@@ -641,6 +653,7 @@ def gate(
                     fast_kill_sec=fast_kill_sec, probe_first=probe_first,
                     keep_on_drop=keep_on_drop,
                     backend=active_backend, ledger=active_ledger,
+                    profile=active_profile,
                 )
             )
         finally:

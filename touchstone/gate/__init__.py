@@ -16,6 +16,7 @@ from ..harness import Harness, _exit_codes, _reward_runs, _trial_errors, _verdic
 from ..ledger import LedgerStore, make_owner
 from ..packs import Pack, load_pack
 from ..policy import ATTEMPTS, FAST_KILL_SEC, MAX_PASS_RATE, MIN_MUTANTS, SOLVER_K, overrides
+from ..profiles import DEFAULT_PROFILE, get_profile
 from .hook import GateHook, GateOptions, LedgerGateHook
 from .probes import (
     ALTERNATE_PROBE,
@@ -318,6 +319,7 @@ async def gate(
     backend: Backend | None = None,
     ledger: LedgerStore | None = None,
     owner: str | None = None,
+    profile: str = DEFAULT_PROFILE,
 ) -> dict[Path, dict[str, Any]]:
     """Keep each task only if any pack library it vendors under tests/ is unchanged (given
     a pack directory; see tools/<name>.sha256) and any pack lint rules (lint/)
@@ -345,8 +347,11 @@ async def gate(
         concurrent,
         keep_on_drop,
     )
+    active_profile = get_profile(profile).name
     loaded_pack = load_pack(pack, load_lint=True) if pack is not None else None
-    harness = Harness(env_type, jobs_dir, quiet, concurrent, backend=backend)
+    harness = Harness(
+        env_type, jobs_dir, quiet, concurrent, backend=backend, profile=active_profile
+    )
     cfg = GateOptions(
         attempts=attempts,
         solver=solver,
@@ -361,6 +366,7 @@ async def gate(
         probe_first=probe_first,
         keep_on_drop=keep_on_drop,
         record=dict(record or {}),
+        profile=active_profile,
     )
     hook: GateHook = (
         LedgerGateHook(ledger, harness.active_backend(), owner or make_owner(), cfg)
