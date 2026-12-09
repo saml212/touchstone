@@ -50,6 +50,65 @@ of it. [`AGENTS.md`](../AGENTS.md) is for changing Touchstone itself.
 Reruns are cheap. The ledger skips any survey, authoring run, or gate whose inputs have
 not changed and prints `(ledger hit)`.
 
+## Scaling with `benchmark` and `factory`
+
+Once your survey looks solid, use `benchmark` or `factory` to scale across concurrent authors
+and concurrent multi-model solver runs (locally, on SSH Docker hosts, or on EC2 with
+`--n-concurrent`):
+
+### Benchmark mode
+
+Select the target models, hardness band(s), and desired task count:
+
+    touchstone benchmark -e ./env --survey survey.json -o ./bench \
+      -a claude-code -m <author-model> \
+      --target opus=claude-code:<model-a> \
+      --target neon=codex:<model-b> \
+      --band 0.1-0.6 --band opus=0.0-0.5 \
+      --count 20 --solver-k 3 --n-concurrent 12
+
+- Each target is `[alias=]agent[:model]` (aliases such as `agy-host` and `module:Class` agents
+  may omit `:model`; named Harbor agents require one).
+- `--band MIN-MAX` constrains the mean pass rate across all target models; `--band ALIAS=MIN-MAX`
+  constrains one model. Repeat `--band` to combine constraints.
+- Every kept task passes the full model-free gate first, then runs all target models concurrently.
+  Solver crashes fail closed and release ledger leases instead of counting as hard.
+- Stops cleanly once `--count` tasks are in `./bench` and writes `./bench/benchmark.json`,
+  `./bench/results.md`, and a Rich per-model summary table while keeping `./bench` a clean
+  Harbor dataset.
+
+### Task factory mode
+
+Run autonomously until stopped (`Ctrl-C` / `SIGTERM`) or a budget (`--max-tasks`, `--max-kept`,
+`--max-minutes`), banking every kept task into `--bank DIR`:
+
+    touchstone factory -e ./env --survey survey.json --bank ./bank \
+      -a claude-code -m <author-model> \
+      --target opus=claude-code:<model-a> \
+      --target neon=codex:<model-b> \
+      --when "fails(opus, 3) and fails(neon, 3)" \
+      --n-concurrent 12 --max-tasks 50
+
+- Keep expressions support `fails(m, n)`, `passes(m, n)`, `all_fail(m[, n])`,
+  `band(m, low, high)`, `overall_band(low, high)`, `rate(m)`, `overall_rate()`,
+  `fail_count(m)`, `pass_count(m)`, chained comparisons, and `and`/`or`/`not`.
+  For example: `fails(opus, 3) or fails(neon, 3)`, `fails(opus, 3) and passes(neon, 1)`, or
+  `0.0 <= rate(opus) <= 0.34`.
+- The bank (`--bank DIR` + `bank.json`) and the ledger (`sqlite://` or shared `s3://`) ensure
+  restarts and multiple workers never repeat finished survey, author, gate, or solver work, and
+  duplicate task content is never banked twice.
+- Interrupting cleanly (`Ctrl-C` / `SIGTERM`) cancels in-flight workers, releases active ledger
+  leases, reaps ephemeral EC2 instances, and preserves every task already banked.
+
+### Behavioral evaluations (`--profile realism`)
+
+Add `--profile realism` to `survey`, `generate`, `gate`, `benchmark`, or `factory` when testing
+behavior (such as cheating propensity or policy boundaries) where Harbor's test cues would alter
+agent behavior. Realism strips `/logs/verifier`, `/logs/artifacts`, `/tests`, task-derived
+Compose/container names, eval env vars, `agy-host` task headers, and eval-signaling wording in
+`instruction.md` while keeping separate-verifier grading intact. See
+[profiles.md](profiles.md) for every signal removed and residual Harbor limitations.
+
 ## Reading drop reasons
 
 Every drop prints one reason and the Harbor job directory that showed it. Open that job's

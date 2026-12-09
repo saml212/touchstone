@@ -94,6 +94,31 @@ Details and flags: [docs/gate.md](docs/gate.md).
 
 Failed tasks are deleted. Add `--failed-dir ./rejected` to keep them for reading.
 
+## Benchmark and factory modes
+
+To scale past one solver and run authors and target models concurrently:
+
+**Benchmark mode** builds `--count` tasks whose pass rates land in your target bands and
+writes `benchmark.json` and `results.md`:
+
+```bash
+touchstone benchmark -e examples/code-env -o ./bench -a claude-code -m <author-model> \
+  --target opus=claude-code:<model-a> --target neon=codex:<model-b> \
+  --band 0.1-0.6 --band opus=0.0-0.5 --count 10 --n-concurrent 8
+```
+
+**Factory mode** runs until stopped (or a budget) and banks tasks matching a `--when`
+expression into a deduplicated directory:
+
+```bash
+touchstone factory -e examples/code-env --bank ./bank -a claude-code -m <author-model> \
+  --target opus=claude-code:<model-a> --target neon=codex:<model-b> \
+  --when "fails(opus, 3) and fails(neon, 3)" --n-concurrent 8
+```
+
+Add `--profile realism` to any command to hide Harbor and Touchstone evaluation signals;
+see [docs/operating.md](docs/operating.md) and [docs/profiles.md](docs/profiles.md).
+
 ## Commands
 
 | Command | Does |
@@ -101,6 +126,8 @@ Failed tasks are deleted. Add `--failed-dir ./rejected` to keep them for reading
 | `touchstone generate` | the whole pipeline: survey, author, fence, gate |
 | `touchstone survey` | stage 1 only, so you can read `survey.json` first |
 | `touchstone gate` | re-check tasks, for example against a stronger solver |
+| `touchstone benchmark` | build `--count` tasks inside target pass-rate bands |
+| `touchstone factory` | continuously bank tasks matching a `--when` expression |
 | `touchstone inspect` | table of kept tasks, solve rates and expert-time estimates |
 
 Every command takes `--help`.
@@ -135,6 +162,7 @@ See [docs/backends.md](docs/backends.md).
 | [docs/operating.md](docs/operating.md) | an agent running Touchstone, step by step |
 | [docs/environments.md](docs/environments.md) | what an environment needs |
 | [docs/gate.md](docs/gate.md) | every check, in order |
+| [docs/profiles.md](docs/profiles.md) | hiding evaluation signals with `--profile realism` |
 | [docs/backends.md](docs/backends.md) | local, SSH, EC2 and the ledger |
 | [docs/packs.md](docs/packs.md) | customizing for a domain |
 | [docs/human-time.md](docs/human-time.md) | how expert time is estimated |

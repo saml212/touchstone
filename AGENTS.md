@@ -4,12 +4,15 @@ Touchstone turns an environment into gated Harbor tasks: `survey -> author -> fe
 
 ## Map
 
-    touchstone/cli/            commands: generate, gate, survey, inspect
+    touchstone/cli/            commands: generate, gate, survey, inspect, benchmark, factory
     touchstone/harness.py      runs Harbor jobs through the active backend; reads trial results
     touchstone/survey.py       stage 1: run the survey prompt, validate survey.json
     touchstone/author.py       stage 2: run the author prompt, collect produced tasks
     touchstone/fence.py        stage 3: strip internals, configure the separate verifier
     touchstone/gate/           stage 4: controls, probes, cheat.sh, solver filter, records
+    touchstone/conditions.py   target model specs, pass-rate bands, keep-condition expressions
+    touchstone/modes/          shared concurrent engine, multi-model solver, benchmark/bank reports
+    touchstone/profiles/       evaluation profiles (default, realism), container hiding, static audit
     touchstone/policy.py       every threshold, with its reason
     touchstone/settings.py     touchstone.toml and TOUCHSTONE_* env ([backend], [ledger])
     touchstone/packs.py        pack layout, prompt overlays, tool mounts, hash pins
@@ -22,7 +25,7 @@ Touchstone turns an environment into gated Harbor tasks: `survey -> author -> fe
     touchstone/generate/       compatibility shim re-exporting old generator.py names
     examples/                  code-env, service-env, pack-minimal, count-the-lines
     docs/                      operating.md (running Touchstone), design.md, gate.md, environments.md,
-                               packs.md, backends.md, human-time.md
+                               packs.md, backends.md, profiles.md, human-time.md
     tests/                     unit tests (fakes Harbor; no Docker needed)
 
 ## Invariants
