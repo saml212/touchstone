@@ -1,4 +1,4 @@
-"""Deterministic content-hash keys for survey, author, gate, and solver records."""
+"""Deterministic content-hash keys for survey, author, gate, solver, and eval records."""
 
 from __future__ import annotations
 
@@ -239,6 +239,28 @@ def solver_key(
             "model": model or "",
             "max_pass_rate": float(max_pass_rate),
             "fast_kill_sec": float(fast_kill_sec) if fast_kill_sec else 0.0,
+            **_profile_extra(profile),
+        }
+    )
+
+
+def eval_key(
+    task_dir: Path,
+    *,
+    arch: str,
+    agent: str,
+    model: str | None = None,
+    profile: str = "default",
+) -> str:
+    """Content key for a benchmark/factory target model evaluation record."""
+    return _hash_obj(
+        {
+            "v": 1,
+            "kind": "eval",
+            "task_hash": task_content_hash(task_dir),
+            "arch": arch,
+            "agent": agent,
+            "model": model or "",
             **_profile_extra(profile),
         }
     )

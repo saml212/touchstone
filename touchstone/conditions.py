@@ -394,6 +394,11 @@ def _eval_band_call(
 def _eval_bool_call(
     node: ast.Call, stats: Mapping[str, ModelStats], all_aliases: frozenset[str]
 ) -> bool:
+    """Evaluate predicate calls over each target's ``k`` measured runs:
+    ``fails(m, n)`` = at least ``n`` failures out of ``k`` runs,
+    ``passes(m, n)`` = at least ``n`` passes out of ``k`` runs,
+    ``all_fail(m[, n])`` = 0 passes across all ``k`` runs (and at least ``n`` failures).
+    """
     assert isinstance(node.func, ast.Name)
     name, args = node.func.id, node.args
     if name in ("band", "overall_band"):

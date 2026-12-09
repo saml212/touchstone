@@ -6,7 +6,7 @@ import asyncio
 import json
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -17,11 +17,18 @@ from ..gate.record import _earlier_manifest, _publish, _solver_label
 from ..gate.solver import (
     _require_graded,
     _solver_graded_reward,
-    _solver_passes,
     _solver_trial_error,
 )
-from ..harness import Harness, _trial_key
-from ..ledger import DEFAULT_LEASE_TTL_SEC, LeaseHeartbeat, LedgerRecord, LedgerStore, solver_key
+from ..harness import Harness, trial_key
+from ..ledger import (
+    DEFAULT_LEASE_TTL_SEC,
+    LeaseHeartbeat,
+    LedgerRecord,
+    LedgerStore,
+    eval_key,
+    eval_satisfies,
+)
+from .pool import SlotPool
 
 
 @dataclass(frozen=True)
@@ -39,32 +46,25 @@ def _agent_id(spec: TargetSpec) -> str:
     return cfg.name or cfg.import_path or ""
 
 
-def _multi_solver_satisfies(record: LedgerRecord, *, needed_k: int) -> bool:
-    if record.status != "done" or record.payload.get("error") is not None:
-        return False
-    rec_k = int(record.payload.get("k", 0))
-    graded = int(record.payload.get("graded", rec_k))
-    return rec_k >= needed_k and graded >= needed_k
-
-
-def _stats_from_record(spec: TargetSpec, record: LedgerRecord) -> ModelStats:
+def _stats_from_record(spec: TargetSpec, record: LedgerRecord, *, needed_k: int) -> ModelStats:
+    """Build deterministic ``ModelStats`` over the first ``needed_k`` cached rewards."""
     payload = record.payload
-    runs = int(payload.get("k", 0))
-    graded = int(payload.get("graded", runs))
-    passes = int(payload.get("passes", 0))
-    failures = int(payload.get("failures", max(0, graded - passes)))
     raw_rewards = payload.get("rewards") or []
-    rewards = tuple(float(r) for r in raw_rewards if isinstance(r, (int, float)))
+    clean = [
+        float(r) for r in raw_rewards if isinstance(r, (int, float)) and not isinstance(r, bool)
+    ][:needed_k]
+    passes = sum(1 for r in clean if r >= 1)
+    failures = sum(1 for r in clean if r < 1)
     return ModelStats(
         alias=spec.alias,
         agent=_agent_id(spec),
         model=spec.model,
-        runs=runs,
-        graded=graded,
+        runs=needed_k,
+        graded=len(clean),
         passes=passes,
         failures=failures,
         job_dir=str(payload.get("solver_job") or "ledger"),
-        rewards=rewards,
+        rewards=tuple(clean),
         ledger_hit=True,
     )
 
@@ -80,30 +80,30 @@ def _claim_target(
 ) -> tuple[TargetEvalOutcome | None, LeaseHeartbeat | None]:
     if ledger is None:
         return None, None
-    s_key = solver_key(
+    e_key = eval_key(
         task,
         arch=arch,
         agent=_agent_id(spec),
         model=spec.model,
-        max_pass_rate=1.0,
-        fast_kill_sec=0.0,
         profile=harness.profile,
     )
     claim = ledger.try_claim(
-        "solver",
-        s_key,
+        "eval",
+        e_key,
         owner,
         DEFAULT_LEASE_TTL_SEC,
         arch=arch,
         backend=harness.active_backend().name,
         retry_failed=True,
-        satisfies=lambda r: _multi_solver_satisfies(r, needed_k=k),
+        satisfies=lambda r: eval_satisfies(r, needed_k=k),
     )
     if claim.outcome == "already_done" and claim.record.status == "done":
-        cached = TargetEvalOutcome(alias=spec.alias, stats=_stats_from_record(spec, claim.record))
+        cached = TargetEvalOutcome(
+            alias=spec.alias, stats=_stats_from_record(spec, claim.record, needed_k=k)
+        )
         return cached, None
     if claim.outcome == "busy":
-        msg = f"busy (solver {spec.alias} claimed by {claim.record.owner})"
+        msg = f"busy (eval {spec.alias} claimed by {claim.record.owner})"
         return TargetEvalOutcome(alias=spec.alias, busy=True, error=msg), None
     return None, LeaseHeartbeat(ledger, claim).start()
 
@@ -112,10 +112,10 @@ def _summarize_trials(
     task: Path, spec: TargetSpec, k: int, trials: list[Any], job_dir: Path
 ) -> tuple[ModelStats, str]:
     target_path = task.resolve()
-    matching = [t for t in trials if _trial_key(t)[0] == target_path]
+    matching = [t for t in trials if trial_key(t)[0] == target_path]
     rewards = [_solver_graded_reward(t) for t in matching]
-    clean = [float(r) for r in rewards if r is not None]
-    passes = _solver_passes(rewards)
+    clean = [float(r) for r in rewards if r is not None][:k]
+    passes = sum(1 for r in clean if r >= 1)
     failures = sum(1 for r in clean if r < 1)
     first_err = next((e for t in matching if (e := _solver_trial_error(t))), None)
     stats = ModelStats(
@@ -144,23 +144,14 @@ def _commit_target_stats(hb: LeaseHeartbeat | None, stats: ModelStats) -> None:
     hb.commit(
         "done",
         {
+            "agent": stats.agent or None,
+            "model": stats.model,
+            "k": stats.runs,
+            "graded": stats.graded,
             "passes": stats.passes,
             "failures": stats.failures,
-            "graded": stats.graded,
-            "k": stats.runs,
-            "max_pass_rate": 1.0,
-            "fast_kill_sec": 0.0,
-            "too_easy": False,
-            "reason": "",
             "rewards": list(stats.rewards),
-            "solver": {
-                "agent": stats.agent or None,
-                "model": stats.model,
-                "k": stats.runs,
-                "max_pass_rate": 1.0,
-            },
             "solver_job": stats.job_dir,
-            "solver_jobs": [stats.job_dir],
             "error": None,
         },
     )
@@ -171,12 +162,16 @@ async def _run_harbor_target(
     spec: TargetSpec,
     k: int,
     harness: Harness,
-    sem: asyncio.Semaphore | None,
+    pool: SlotPool | None,
 ) -> tuple[Path, Any]:
-    if sem is None:
-        return await harness.run([task], [spec.agent_config()], attempts=k)
-    async with sem:
-        return await harness.run([task], [spec.agent_config()], attempts=k)
+    max_conc = harness.concurrent or k
+    job_conc = max(1, min(k, max_conc))
+    if pool is None:
+        eff = replace(harness, concurrent=job_conc) if job_conc != harness.concurrent else harness
+        return await eff.run([task], [spec.agent_config()], attempts=k)
+    async with pool.acquire(job_conc) as granted:
+        eff = replace(harness, concurrent=granted) if granted != harness.concurrent else harness
+        return await eff.run([task], [spec.agent_config()], attempts=k)
 
 
 async def _eval_one_target(
@@ -187,13 +182,13 @@ async def _eval_one_target(
     ledger: LedgerStore | None,
     owner: str,
     arch: str,
-    sem: asyncio.Semaphore | None,
+    pool: SlotPool | None,
 ) -> TargetEvalOutcome:
     early, hb = _claim_target(task, spec, k, harness, ledger, owner, arch)
     if early is not None:
         return early
     try:
-        job_dir, result = await _run_harbor_target(task, spec, k, harness, sem)
+        job_dir, result = await _run_harbor_target(task, spec, k, harness, pool)
         _require_graded(result.trial_results, job_dir)
         stats, err = _summarize_trials(task, spec, k, result.trial_results, job_dir)
         if err:
@@ -214,7 +209,7 @@ async def evaluate_targets(
     ledger: LedgerStore | None = None,
     owner: str = "",
     arch: str = "",
-    sem: asyncio.Semaphore | None = None,
+    pool: SlotPool | None = None,
 ) -> dict[str, TargetEvalOutcome]:
     """Evaluate all requested target models on ``task`` concurrently."""
     selected = [spec for spec in targets if spec.alias in runs_by_alias]
@@ -223,7 +218,7 @@ async def evaluate_targets(
     outcomes = await asyncio.gather(
         *(
             _eval_one_target(
-                task, spec, runs_by_alias[spec.alias], harness, ledger, owner, arch, sem
+                task, spec, runs_by_alias[spec.alias], harness, ledger, owner, arch, pool
             )
             for spec in selected
         )

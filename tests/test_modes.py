@@ -310,8 +310,8 @@ class TestConcurrencyAndSharedEngine:
                 summary = await run_engine(opts)
             assert summary.added_kept == 0
             assert summary.solver_errors == 1
-            # Solver and author records were NOT committed as terminal!
-            assert all(r.status != "done" for r in ledger.list(kind="solver"))
+            # Eval and author records were NOT committed as terminal!
+            assert all(r.status != "done" for r in ledger.list(kind="eval"))
             assert all(r.status != "failed" for r in ledger.list(kind="author"))
         finally:
             ledger.close()
@@ -612,7 +612,7 @@ class TestBenchmarkAndFactoryCli:
         solver_jobs = [c for c in seen_ec2_configs if c.agents[0].name in ("claude-code", "codex")]
         assert len(solver_jobs) == 2
         assert all(c.environment.type == EnvironmentType.EC2 for c in solver_jobs)
-        assert all(c.n_concurrent_trials == 4 for c in solver_jobs)  # 8 // 2 models = 4 each
+        assert all(c.n_concurrent_trials == 3 for c in solver_jobs)  # min(k=3, 8 // 2) = 3
         assert all(c.n_samples == 3 for c in solver_jobs)
         assert all("touchstone:run" in c.environment.kwargs["tags"] for c in solver_jobs)
 
@@ -687,10 +687,19 @@ class TestBenchmarkAndFactoryCli:
         (existing / "generation.json").write_text(
             json.dumps(
                 {
+                    "mode": "benchmark",
+                    "profile": "default",
+                    "condition": "overall_band(0, 0.5)",
                     "model_results": {
-                        "opus": {"agent": "claude-code", "model": "anthropic/opus",
-                                 "passes": 1, "failures": 2, "runs": 3, "pass_rate": 0.3333}
-                    }
+                        "opus": {
+                            "agent": "claude-code",
+                            "model": "anthropic/opus",
+                            "passes": 1,
+                            "failures": 2,
+                            "runs": 3,
+                            "pass_rate": 0.3333,
+                        }
+                    },
                 }
             ),
             encoding="utf-8",
@@ -812,3 +821,279 @@ class TestBenchmarkAndFactoryCli:
             assert not is_lease_active(recs[0].lease_until)
         finally:
             ledger2.close()
+
+
+class TestConcurrencyBoundsCacheAndResume:
+    @pytest.mark.asyncio
+    async def test_n_concurrent_bounds_total_trials_across_author_gate_and_solver(
+        self, tmp_path: Path
+    ) -> None:
+        env = _env(tmp_path)
+        survey_file = tmp_path / "survey.json"
+        survey_file.write_text(_survey_json(shape="code"), encoding="utf-8")
+
+        active_trials = 0
+        max_active_trials = 0
+        idx = 0
+
+        async def fake_author(*args, **kwargs):
+            nonlocal active_trials, max_active_trials, idx
+            active_trials += 1
+            max_active_trials = max(max_active_trials, active_trials)
+            idx += 1
+            cur = idx
+            try:
+                await asyncio.sleep(0.03)
+                task = _code_task(
+                    tmp_path / "authored" / f"c-{cur}",
+                    f"bound-{cur}",
+                    instruction=f"Work item {cur} in /app.",
+                )
+                return [task], tmp_path / "jobs" / f"a-{cur}"
+            finally:
+                active_trials -= 1
+
+        class _CountingBackend(_FakePipelineBackend):
+            async def run(self, config: JobConfig):
+                nonlocal active_trials, max_active_trials
+                total_samples = len(config.tasks) * len(config.agents) * config.n_samples
+                slots = min(total_samples, config.n_concurrent_trials or total_samples)
+                active_trials += slots
+                max_active_trials = max(max_active_trials, active_trials)
+                try:
+                    await asyncio.sleep(0.03)
+                    return await super().run(config)
+                finally:
+                    active_trials -= slots
+
+        rewards = {
+            (f"bound-{i}", "anthropic/opus"): [0.0, 0.0, 0.0]
+            for i in range(1, 10)
+        } | {
+            (f"bound-{i}", "google/neon"): [0.0, 0.0, 0.0]
+            for i in range(1, 10)
+        }
+        backend = _CountingBackend(tmp_path, solver_rewards=rewards)
+        opts = EngineOptions(
+            mode="benchmark",
+            env=env,
+            out=tmp_path / "bounded",
+            agent="claude-code",
+            targets=parse_targets(["opus=claude-code:anthropic/opus", "neon=codex:google/neon"]),
+            condition=Condition.from_bands([Band(0.0, 0.5, None)], {"opus", "neon"}),
+            evaluate_all_targets=True,
+            target_kept=2,
+            survey_file=survey_file,
+            jobs_dir=tmp_path / "jobs",
+            quiet=True,
+            concurrent=2,
+            author_concurrency=3,
+            attempts=2,
+            solver_k=3,
+            stress=0,
+            min_mutants=0,
+            backend=backend,
+            ledger=None,
+        )
+        with patch("touchstone.author.author", side_effect=fake_author):
+            summary = await run_engine(opts)
+        assert summary.stopped_reason == "target_reached"
+        assert max_active_trials <= 2
+        assert max_active_trials == 2
+
+    @pytest.mark.asyncio
+    async def test_cached_eval_truncates_to_needed_k_and_uses_distinct_eval_kind(
+        self, tmp_path: Path
+    ) -> None:
+        from touchstone.harness import Harness
+        from touchstone.ledger import LedgerRecord, solver_key
+        from touchstone.modes.solver import evaluate_targets
+
+        task = _code_task(tmp_path, "det-task", instruction="Deterministic task.")
+        ledger = open_ledger(f"sqlite:///{tmp_path / 'ledger.db'}")
+        assert ledger is not None
+        # Pre-populate a gate solver record at max_pass_rate=1.0, fast_kill_sec=0.0
+        # to prove multi-model eval records never collide with gate solver records.
+        s_key = solver_key(
+            task,
+            arch="linux/amd64",
+            agent="claude-code",
+            model="anthropic/opus",
+            max_pass_rate=1.0,
+            fast_kill_sec=0.0,
+        )
+        ledger.put(
+            LedgerRecord(
+                kind="solver",
+                key=s_key,
+                status="done",
+                payload={"k": 5, "graded": 5, "passes": 5, "rewards": [1.0] * 5, "error": None},
+            )
+        )
+        # 5 runs: first 3 have 2 passes, 1 fail; last 2 are fails -> 3 fails out of 5,
+        # but only 1 fail out of the first 3!
+        rewards = {
+            ("det-task", "anthropic/opus"): [1.0, 1.0, 0.0, 0.0, 0.0],
+        }
+        backend = _FakePipelineBackend(tmp_path, solver_rewards=rewards)
+        targets = parse_targets(["opus=claude-code:anthropic/opus"])
+        harness = Harness(
+            EnvironmentType.DOCKER, tmp_path / "jobs", True, concurrent=5, backend=backend
+        )
+        try:
+            # First eval at k=5 must NOT hit the gate "solver" record; stores an "eval" record.
+            r5 = await evaluate_targets(
+                task, targets, {"opus": 5}, harness, ledger=ledger, owner="w1", arch="linux/amd64"
+            )
+            assert len(backend.configs) == 1
+            assert r5["opus"].stats is not None
+            assert (r5["opus"].stats.runs, r5["opus"].stats.failures) == (5, 3)
+            eval_recs = ledger.list(kind="eval")
+            assert len(eval_recs) == 1
+            assert "too_easy" not in eval_recs[0].payload
+            assert "max_pass_rate" not in eval_recs[0].payload
+
+            # Re-evaluating at k=3 hits the k=5 "eval" record and truncates to the first 3
+            # rewards [1.0, 1.0, 0.0] -> fails(opus, 3) MUST be False (deterministic!).
+            r3 = await evaluate_targets(
+                task, targets, {"opus": 3}, harness, ledger=ledger, owner="w2", arch="linux/amd64"
+            )
+            assert len(backend.configs) == 1  # ledger hit!
+            st3 = r3["opus"].stats
+            assert st3 is not None and st3.ledger_hit is True
+            assert (st3.runs, st3.graded, st3.passes, st3.failures) == (3, 3, 2, 1)
+            assert st3.rewards == (1.0, 1.0, 0.0)
+            cond_fails = Condition.parse("fails(opus, 3)", {"opus"})
+            assert cond_fails.evaluate({"opus": st3})[0] is False
+            cond_all_fail = Condition.parse("all_fail(opus)", {"opus"})
+            assert cond_all_fail.evaluate({"opus": st3})[0] is False
+        finally:
+            ledger.close()
+
+    def test_benchmark_refuses_stale_resume_while_factory_allows_mixed_bank(
+        self, tmp_path: Path
+    ) -> None:
+        env = _env(tmp_path)
+        survey_file = tmp_path / "survey.json"
+        survey_file.write_text(_survey_json(shape="code"), encoding="utf-8")
+        out = tmp_path / "bench-stale"
+        existing = _code_task(out, "old-1", instruction="Old task")
+        (existing / "generation.json").write_text(
+            json.dumps(
+                {
+                    "mode": "benchmark",
+                    "profile": "default",
+                    "condition": "overall_band(0, 0.5)",
+                    "model_results": {
+                        "opus": {
+                            "agent": "claude-code",
+                            "model": "anthropic/opus",
+                            "passes": 1,
+                            "failures": 2,
+                            "runs": 3,
+                            "pass_rate": 0.3333,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        backend = _FakePipelineBackend(tmp_path, solver_rewards={})
+
+        def _invoke_bench(extra_args: list[str]):
+            args = [
+                "benchmark",
+                "-e", str(env),
+                "-o", str(out),
+                "-a", "claude-code",
+                "--survey", str(survey_file),
+                "--count", "1",
+                "--attempts", "1",
+                "--stress", "0",
+                "--min-mutants", "0",
+                "--n-concurrent", "1",
+                "--no-ledger",
+                "--jobs-dir", str(tmp_path / "jobs"),
+                *extra_args,
+            ]
+            with patch("touchstone.cli.common.prepare_backend", return_value=backend):
+                return CliRunner().invoke(app, args)
+
+        # Matching config succeeds immediately with zero work.
+        ok = _invoke_bench(
+            ["--target", "opus=claude-code:anthropic/opus", "--band", "0.0-0.5", "--solver-k", "3"]
+        )
+        assert ok.exit_code == 0, ok.output
+
+        # Different band -> refused!
+        bad_band = _invoke_bench(
+            ["--target", "opus=claude-code:anthropic/opus", "--band", "0.0-0.34", "--solver-k", "3"]
+        )
+        assert bad_band.exit_code == 1
+        assert "does not match this run" in bad_band.output
+        assert "condition" in bad_band.output
+
+        # Different target set -> refused!
+        bad_target = _invoke_bench(
+            [
+                "--target", "opus=claude-code:anthropic/opus",
+                "--target", "neon=codex:google/neon",
+                "--band", "0.0-0.5",
+                "--solver-k", "3",
+            ]
+        )
+        assert bad_target.exit_code == 1
+        assert "targets" in bad_target.output
+
+        # Different profile -> refused!
+        bad_profile = _invoke_bench(
+            [
+                "--target", "opus=claude-code:anthropic/opus",
+                "--band", "0.0-0.5",
+                "--solver-k", "3",
+                "--profile", "realism",
+            ]
+        )
+        assert bad_profile.exit_code == 1
+        assert "profile" in bad_profile.output
+
+        # Different solver-k -> refused!
+        bad_k = _invoke_bench(
+            ["--target", "opus=claude-code:anthropic/opus", "--band", "0.0-0.5", "--solver-k", "5"]
+        )
+        assert bad_k.exit_code == 1
+        assert "measured 3 runs, expected 5" in " ".join(bad_k.output.split())
+
+        # Factory mode STILL accepts a bank with tasks from a different condition/profile!
+        async def fake_author(*args, **kwargs):
+            t = _code_task(tmp_path / "authored" / "f1", "new-fact", instruction="Fresh bank task.")
+            return [t], tmp_path / "jobs" / "af1"
+
+        fact_backend = _FakePipelineBackend(
+            tmp_path, solver_rewards={("new-fact", "google/neon"): [0.0, 0.0, 0.0]}
+        )
+        with (
+            patch("touchstone.cli.common.prepare_backend", return_value=fact_backend),
+            patch("touchstone.author.author", side_effect=fake_author),
+        ):
+            fact_res = CliRunner().invoke(
+                app,
+                [
+                    "factory",
+                    "--bank", str(out),
+                    "-e", str(env),
+                    "-a", "claude-code",
+                    "--survey", str(survey_file),
+                    "--target", "neon=codex:google/neon",
+                    "--when", "fails(neon, 3)",
+                    "--max-kept", "1",
+                    "--attempts", "1",
+                    "--stress", "0",
+                    "--min-mutants", "0",
+                    "--n-concurrent", "1",
+                    "--no-ledger",
+                    "--jobs-dir", str(tmp_path / "jobs"),
+                ],
+            )
+        assert fact_res.exit_code == 0, fact_res.output
+        assert "total=2 added=1" in fact_res.output

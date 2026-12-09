@@ -29,7 +29,14 @@ from .common import console
 
 _MODE_CONCURRENT = Annotated[
     int,
-    Option("--n-concurrent", min=1, help="Concurrent worker / trial slots (default: 4)."),
+    Option(
+        "--n-concurrent",
+        min=1,
+        help=(
+            "Max concurrent Harbor trials across authoring, gating, and solvers "
+            "(default: 4; separate verifier containers may briefly overlap during grading)."
+        ),
+    ),
 ]
 _AUTHOR_CONCURRENT = Annotated[
     int | None,
@@ -215,7 +222,7 @@ def factory(
             metavar="EXPR",
             help=(
                 "Keep condition expression, e.g. 'fails(opus,3) and fails(neon,3)' "
-                "or 'rate(opus) <= 0.34'."
+                "(fails(m,n) = at least n failures out of k runs) or 'rate(opus) <= 0.34'."
             ),
         ),
     ],

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tomllib
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ from rich.table import Table
 from ..conditions import Condition, TargetSpec
 from ..gate.record import _earlier_manifest, _solver_label
 from ..ledger import task_content_hash
+from ..profiles import DEFAULT_PROFILE
 
 
 def discover_dataset_tasks(root: Path) -> list[Path]:
@@ -26,6 +28,79 @@ def discover_dataset_tasks(root: Path) -> list[Path]:
 def load_existing_hashes(root: Path) -> set[str]:
     """Content hashes of all valid task directories already present under ``root``."""
     return {task_content_hash(task) for task in discover_dataset_tasks(root)}
+
+
+def _target_mismatch(
+    spec: TargetSpec, needed_k: int, model_results: Mapping[str, Any]
+) -> str | None:
+    entry = model_results.get(spec.alias)
+    if not isinstance(entry, dict):
+        return f"missing model_results for target {spec.alias!r}"
+    want_agent, want_model = _target_match_key(spec)
+    got_agent, got_model = str(entry.get("agent") or ""), str(entry.get("model") or "")
+    if (got_agent, got_model) != (want_agent, want_model):
+        return (
+            f"target {spec.alias!r} mismatch "
+            f"(found {got_agent}:{got_model}, expected {want_agent}:{want_model})"
+        )
+    got_runs = int(entry.get("runs", 0))
+    if got_runs != needed_k:
+        return f"target {spec.alias!r} measured {got_runs} runs, expected {needed_k}"
+    return None
+
+
+def _targets_mismatch(
+    targets: tuple[TargetSpec, ...],
+    runs_by_alias: Mapping[str, int],
+    model_results: Any,
+) -> str | None:
+    want_aliases = {t.alias for t in targets}
+    if not isinstance(model_results, dict) or set(model_results) != want_aliases:
+        found = sorted(model_results) if isinstance(model_results, dict) else []
+        return f"targets {found} != {sorted(want_aliases)}"
+    for spec in targets:
+        if why := _target_mismatch(spec, runs_by_alias[spec.alias], model_results):
+            return why
+    return None
+
+
+def _benchmark_task_mismatch(
+    task: Path,
+    targets: tuple[TargetSpec, ...],
+    condition: Condition,
+    runs_by_alias: Mapping[str, int],
+    profile: str,
+) -> str | None:
+    manifest = _earlier_manifest(task)
+    if not manifest:
+        return "missing generation.json"
+    got_profile = str(manifest.get("profile") or DEFAULT_PROFILE)
+    if got_profile != profile:
+        return f"profile {got_profile!r} != {profile!r}"
+    got_cond = str(manifest.get("condition") or "")
+    if got_cond != condition.expression:
+        return f"condition {got_cond!r} != {condition.expression!r}"
+    return _targets_mismatch(targets, runs_by_alias, manifest.get("model_results"))
+
+
+def validate_benchmark_resume(
+    out: Path,
+    targets: tuple[TargetSpec, ...],
+    condition: Condition,
+    runs_by_alias: Mapping[str, int],
+    *,
+    profile: str,
+) -> list[Path]:
+    """Return existing benchmark tasks in ``out``, refusing if any task mismatches this run."""
+    existing = discover_dataset_tasks(out)
+    for task in existing:
+        if why := _benchmark_task_mismatch(task, targets, condition, runs_by_alias, profile):
+            raise ValueError(
+                f"Existing benchmark task '{task.name}' in {out} does not match this run "
+                f"({why}). Use a new --out directory or pass matching --target, --band, "
+                "--solver-k, and --profile."
+            )
+    return existing
 
 
 def _read_task_rates(task: Path) -> list[dict[str, Any]]:

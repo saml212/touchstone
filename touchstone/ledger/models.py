@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
-RecordKind = Literal["survey", "author", "gate", "solver"]
+RecordKind = Literal["survey", "author", "gate", "solver", "eval"]
 RecordStatus = Literal["claimed", "done", "failed"]
 ClaimOutcome = Literal["claimed", "already_done", "busy"]
 DEFAULT_LEASE_TTL_SEC = 300
@@ -188,6 +188,19 @@ def solver_satisfies(record: LedgerRecord, *, solver_k: int) -> bool:
         rate = float(record.payload.get("max_pass_rate", 1.0))
         return int(record.payload.get("passes", 0)) <= math.floor(solver_k * rate + 1e-12)
     return True
+
+
+def eval_satisfies(record: LedgerRecord, *, needed_k: int) -> bool:
+    """Return True if a completed eval record has at least ``needed_k`` clean rewards."""
+    if record.status != "done" or record.payload.get("error") is not None:
+        return False
+    raw = record.payload.get("rewards")
+    if not isinstance(raw, list):
+        return False
+    clean = [r for r in raw if isinstance(r, (int, float)) and not isinstance(r, bool)]
+    rec_k = int(record.payload.get("k", 0))
+    graded = int(record.payload.get("graded", len(clean)))
+    return rec_k >= needed_k and graded >= needed_k and len(clean) >= needed_k
 
 
 class LedgerStore(Protocol):

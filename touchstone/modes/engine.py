@@ -40,7 +40,13 @@ from ..ledger import (
 from ..packs import Pack, load_pack, resolve_env
 from ..profiles import DEFAULT_PROFILE, get_profile
 from ..survey import SURVEY
-from .report import discover_dataset_tasks, load_existing_hashes, write_bank_index
+from .pool import SlotPool
+from .report import (
+    discover_dataset_tasks,
+    load_existing_hashes,
+    validate_benchmark_resume,
+    write_bank_index,
+)
 from .solver import TargetEvalOutcome, evaluate_targets, record_model_rates
 
 
@@ -187,7 +193,7 @@ class _EngineRuntime:
     owner: str
     stage_root: Path
     deadline: float | None
-    solver_sem: asyncio.Semaphore
+    slot_pool: SlotPool
     plan: dict[str, Any]
     survey_job: Path
     survey_id: str
@@ -499,7 +505,7 @@ async def _eval_one_survivor(
 ) -> None:
     outcomes = await evaluate_targets(
         task, rt.active_targets, rt.runs_by_alias, solver_harness,
-        ledger=rt.ledger, owner=rt.owner, arch=rt.arch, sem=rt.solver_sem,
+        ledger=rt.ledger, owner=rt.owner, arch=rt.arch, pool=rt.slot_pool,
     )
     stats_map, err, is_busy = _extract_model_stats(outcomes)
     if stats_map is not None:
@@ -557,11 +563,12 @@ async def _process_unit(
     state: _EngineState,
 ) -> None:
     opts = rt.opts
-    produced, author_job = await _author.author(
-        rt.resolved_env, opts.agent, opts.model, opts.src,
-        [unit.addendum], rt.eff_env_type, opts.jobs_dir, opts.quiet, 1,
-        pack=opts.pack, min_mutants=opts.min_mutants, backend=rt.backend, profile=opts.profile,
-    )
+    async with rt.slot_pool.acquire(1):
+        produced, author_job = await _author.author(
+            rt.resolved_env, opts.agent, opts.model, opts.src,
+            [unit.addendum], rt.eff_env_type, opts.jobs_dir, opts.quiet, 1,
+            pack=opts.pack, min_mutants=opts.min_mutants, backend=rt.backend, profile=opts.profile,
+        )
     if not produced:
         _emit(opts, f"No task written for {unit.label} (job: {author_job})")
         _commit_hb(hb, "failed", {"reason": "no task written", "author_job": str(author_job)})
@@ -573,13 +580,14 @@ async def _process_unit(
     worker_count = opts.author_concurrency or opts.concurrent
     gate_conc = max(1, opts.concurrent // max(1, worker_count))
     record = _build_record(rt, author_job)
-    verdicts = await _gate.gate(
-        fenced, rt.eff_env_type, opts.jobs_dir, opts.quiet, record,
-        gate_conc, opts.attempts, None, opts.solver_k, opts.stress,
-        pack=opts.pack, failed_dir=opts.failed_dir, min_mutants=opts.min_mutants,
-        keep_on_drop=opts.keep_on_drop, backend=rt.backend,
-        ledger=rt.ledger, owner=rt.owner, profile=opts.profile,
-    )
+    async with rt.slot_pool.acquire(gate_conc) as granted_gate:
+        verdicts = await _gate.gate(
+            fenced, rt.eff_env_type, opts.jobs_dir, opts.quiet, record,
+            granted_gate, opts.attempts, None, opts.solver_k, opts.stress,
+            pack=opts.pack, failed_dir=opts.failed_dir, min_mutants=opts.min_mutants,
+            keep_on_drop=opts.keep_on_drop, backend=rt.backend,
+            ledger=rt.ledger, owner=rt.owner, profile=opts.profile,
+        )
     survivors = [t for t, v in verdicts.items() if v["kept"]]
     if not survivors:
         _record_gate_drops(verdicts, opts, state, hb, author_job)
@@ -714,7 +722,14 @@ def _summary_from(state: _EngineState) -> EngineSummary:
 async def run_engine(opts: EngineOptions) -> EngineSummary:
     """Run the shared concurrent survey -> author -> fence -> gate -> multi-solver loop."""
     _validate_options(opts)
-    existing = discover_dataset_tasks(opts.out)
+    active_targets, runs_by_alias = _resolve_active_targets(opts)
+    existing = (
+        validate_benchmark_resume(
+            opts.out, opts.targets, opts.condition, runs_by_alias, profile=opts.profile
+        )
+        if opts.mode == "benchmark"
+        else discover_dataset_tasks(opts.out)
+    )
     state = _EngineState(
         opts=opts,
         seen_hashes=load_existing_hashes(opts.out),
@@ -735,7 +750,6 @@ async def run_engine(opts: EngineOptions) -> EngineSummary:
     plan, survey_job, survey_id = await _run_survey(
         opts, resolved_env, env_dir, eff_env_type, backend, owner
     )
-    active_targets, runs_by_alias = _resolve_active_targets(opts)
     stage_root = Path(tempfile.mkdtemp(prefix=STAGE_PREFIX, dir=_mkdir(opts.jobs_dir)))
     deadline = (
         time.monotonic() + opts.max_minutes * 60.0 if opts.max_minutes is not None else None
@@ -752,7 +766,7 @@ async def run_engine(opts: EngineOptions) -> EngineSummary:
         owner=owner,
         stage_root=stage_root,
         deadline=deadline,
-        solver_sem=asyncio.Semaphore(opts.concurrent),
+        slot_pool=SlotPool(opts.concurrent),
         plan=plan,
         survey_job=survey_job,
         survey_id=survey_id,

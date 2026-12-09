@@ -9,6 +9,7 @@ from touchstone.gate.record import _publish
 from touchstone.ledger import (
     author_key,
     canonical_job_key,
+    eval_key,
     gate_key,
     pack_hash,
     solver_key,
@@ -351,3 +352,20 @@ def test_gate_key_tracks_pack_lint_and_thresholds(tmp_path: Path) -> None:
     )
     assert len({sol_default, sol_rate, sol_fk, sol_fk_zero}) == 4
     assert sol_fk_zero == sol_fk_none
+
+    # eval_key is distinct from solver_key (even at max_pass_rate=1.0, fast_kill_sec=0)
+    # and varies with profile and architecture.
+    ev_default = eval_key(task_dir, arch="linux/amd64", agent="terminus-2", model="m")
+    ev_realism = eval_key(
+        task_dir, arch="linux/amd64", agent="terminus-2", model="m", profile="realism"
+    )
+    ev_arm = eval_key(task_dir, arch="linux/arm64", agent="terminus-2", model="m")
+    sol_loose = solver_key(
+        task_dir,
+        arch="linux/amd64",
+        agent="terminus-2",
+        model="m",
+        max_pass_rate=1.0,
+        fast_kill_sec=0.0,
+    )
+    assert len({ev_default, ev_realism, ev_arm, sol_loose}) == 4
