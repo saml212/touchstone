@@ -150,7 +150,14 @@ class TestAuthor:
             "the state the system will have after its next restart",
             "set every bound on time, size or count from the measured value",
             "Harmless diagnostics, helper objects and extra care pass",
-            "At most 120 words in all",
+            "At most 450 words in all",
+            "Coupled multi-gate synthesis",
+            "Performance and correctness under an SLO",
+            "Multi-artifact noisy forensics and triage",
+            "Coupled multi-invariant state machines",
+            "Hidden-variant contract rule",
+            "Zero-leak rule",
+            "pg_stat_statements_reset()",
             "An incident job is always arranged",
             "one collect block and one artifact for each",
             "instruction.md is that request plus how to reach the interface",
@@ -1273,6 +1280,10 @@ class TestSurveyMix:
     def test_survey_template_asks_for_the_mix(self):
         text = (g.SURVEY / "instruction.md").read_text()
         for phrase in (
+            "Coupled multi-gate synthesis",
+            "Performance and correctness under an SLO",
+            "Multi-artifact noisy forensics and triage",
+            "Coupled multi-invariant state machines",
             "read-then-decide, about a third",
             "partly-forbidden, about a quarter",
             "fifteen or more operations",
@@ -1286,7 +1297,7 @@ class TestSurveyMix:
     def test_author_template_keeps_rules_and_steps_out_of_the_instruction(self):
         text = (g.TEMPLATE / "instruction.md").read_text()
         for phrase in (
-            "two to four sentences",
+            "At most 450 words in all",
             "No numbered steps",
             "Leave out any rule the system enforces",
             "accept every\n       end state it allows",
@@ -1466,9 +1477,12 @@ class TestFence:
         assert not (task / "tests" / "Dockerfile").exists()
 
     def test_refuses_an_instruction_that_spells_out_a_checklist(self, tmp_path):
+        assert g.MAX_WORDS == 450
         long = " ".join(["word"] * (g.MAX_WORDS + 1))
         task = _task(tmp_path, "t", **{"instruction.md": long})
-        with pytest.raises(ValueError, match=f"121 words; a request is at most {g.MAX_WORDS}"):
+        with pytest.raises(
+            ValueError, match=f"{g.MAX_WORDS + 1} words; a request is at most {g.MAX_WORDS}"
+        ):
             g.fence(task, [], True)
         assert not (task / "tests" / "Dockerfile").exists()
 

@@ -58,7 +58,7 @@ SOLVER = AgentConfig(name="terminus-2", model_name="deepseek/deepseek-v4-pro")
 SOLVER_K = 3
 # The least time a student gets, whatever the teacher wrote in task.toml.
 MIN_AGENT_SEC = 1800.0
-MAX_WORDS = 120
+MAX_WORDS = 450
 # Stress: extra oracle runs a kept task must all pass, so a flaky verifier is not sold.
 STRESS = 10
 # A task that ships mutants needs this many that ran to the end and scored 0.
