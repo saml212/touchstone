@@ -32,6 +32,7 @@ from .probes import (
 )
 from .record import Scorecard, _apply_gate_verdicts
 from .solver import _filter_by_solver
+from .triage import enforce_triage, run_triage
 
 # A run that does nothing must fail. A task whose right answer is to refuse or report
 # has to require a recorded note or state change, or it cannot be graded.
@@ -249,6 +250,38 @@ async def _run_solver_stage(
     return {**cached, **solved}, solver_busy
 
 
+async def _run_triage_stage(
+    batch: list[Path],
+    busy: dict[Path, str],
+    cfg: GateOptions,
+    harness: Harness,
+    card: Scorecard,
+    meta: dict[str, Any],
+) -> None:
+    if cfg.solver is None:
+        return
+    survivors = [t for t in card.passing(batch) if t not in busy]
+    if not survivors:
+        return
+    if cfg.triage is not None:
+        await run_triage(
+            survivors,
+            cfg.triage,
+            harness,
+            card,
+            meta,
+            solver_k=cfg.solver_k,
+            max_pass_rate=cfg.max_pass_rate,
+        )
+    enforce_triage(
+        survivors,
+        card,
+        solver_k=cfg.solver_k,
+        max_pass_rate=cfg.max_pass_rate,
+        require_zero_audit=cfg.require_zero_audit,
+    )
+
+
 async def _finish_heavy(
     to_commit: list[Path],
     to_probe: list[Path],
@@ -316,13 +349,15 @@ async def _gate_batch(
             hook.commit_gate([t for t in active if card.reasons[t]], card, gate_job)
         solved, solver_busy = await _run_solver_stage(batch, busy, cfg, harness, card, hook)
         meta.update(solved)
+        all_busy = {**busy, **solver_busy}
+        await _run_triage_stage(batch, all_busy, cfg, harness, card, meta)
         if cfg.probe_first:
             hook.release_gate([t for t in active if card.reasons[t] or t in solver_busy])
             survivors = [t for t in card.passing(active) if t not in solver_busy]
             await _finish_heavy(survivors, survivors, heavy, harness, card, gate_job, hook)
     finally:
         hook.release_all()
-    return _finalize_batch(batch, cfg, card, meta, {**busy, **solver_busy}, hook)
+    return _finalize_batch(batch, cfg, card, meta, all_busy, hook)
 
 
 async def gate(
@@ -344,6 +379,8 @@ async def gate(
     fast_kill_sec: float | None = FAST_KILL_SEC,
     probe_first: bool = False,
     keep_on_drop: bool = False,
+    triage: AgentConfig | None = None,
+    require_zero_audit: bool = True,
     backend: Backend | None = None,
     ledger: LedgerStore | None = None,
     owner: str | None = None,
@@ -393,6 +430,8 @@ async def gate(
         fast_kill_sec=fast_kill_sec,
         probe_first=probe_first,
         keep_on_drop=keep_on_drop,
+        triage=triage,
+        require_zero_audit=require_zero_audit,
         record=dict(record or {}),
         profile=active_profile,
     )

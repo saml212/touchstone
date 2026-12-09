@@ -1262,6 +1262,7 @@ class TestProbeFirstKeepAndConcurrency:
                 solver_k=3,
                 stress=3,
                 probe_first=True,
+                require_zero_audit=False,
             )
         assert [k for k, _ in seen] == [
             "controls",

@@ -449,7 +449,9 @@ class TestSolverFilter:
             )
 
         with patch.object(Job, "create", create):
-            verdicts = await gate([task], "docker", None, True, solver=SOLVER)
+            verdicts = await gate(
+                [task], "docker", None, True, solver=SOLVER, require_zero_audit=False
+            )
         assert verdicts[task]["kept"]
         assert verdicts[task]["rewards"]["solver_passes"] == 0
 
@@ -507,7 +509,12 @@ class TestSolverFilter:
 
         with patch.object(Job, "create", create):
             verdicts = await gate(
-                [partial, errored, short, ok], "docker", None, True, solver=SOLVER
+                [partial, errored, short, ok],
+                "docker",
+                None,
+                True,
+                solver=SOLVER,
+                require_zero_audit=False,
             )
         assert verdicts[partial]["reason"].startswith("solver raised: 429 rate limited")
         assert verdicts[errored]["reason"].startswith("solver raised: tmux failed")
@@ -549,9 +556,328 @@ class TestSolverFilter:
             )
 
         with patch.object(Job, "create", create):
-            verdicts = await gate([easy, hard], "docker", None, True, solver=solver)
+            verdicts = await gate(
+                [easy, hard], "docker", None, True, solver=solver, require_zero_audit=False
+            )
         assert verdicts[easy]["reason"].startswith(
             "too easy: pkg.mod:CustomSolver m passed 2 of 2 runs (max 1 of 3;"
         )
         record = json.loads((hard / "generation.json").read_text())
         assert record["solver"]["agent"] == "pkg.mod:CustomSolver"
+
+
+class TestSolverTrialMetrics:
+    @pytest.mark.asyncio
+    async def test_records_wall_time_shell_time_and_tokens_from_agy_log(self, tmp_path):
+        task = _task(tmp_path, "one-pass")
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+
+        # Round 1: clean pass with agy.txt showing 1136s wall, 42.5s shell (ignoring update_steps),
+        # and full token usage in result event -> one-pass solve immediately visible.
+        td1 = tmp_path / "trial-r1"
+        (td1 / "agent").mkdir(parents=True)
+        (td1 / "agent" / "agy.txt").write_text(
+            "\n".join(
+                [
+                    json.dumps({"event": "init", "init": {"model": "gemini-4-neon-xhigh"}}),
+                    json.dumps(
+                        {
+                            "event": "step_update",
+                            "step_update": {
+                                "step_index": 2,
+                                "state": "DONE",
+                                "step_type": "tool",
+                                "tool_name": "run_command",
+                                "duration_seconds": 12.25,
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "step_update",
+                            "step_update": {
+                                "step_index": 4,
+                                "state": "DONE",
+                                "step_type": "tool",
+                                "tool_name": "update_steps",
+                                "duration_seconds": 18.0,
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "step_update",
+                            "step_update": {
+                                "step_index": 5,
+                                "state": "DONE",
+                                "step_type": "tool",
+                                "tool_name": "run_command",
+                                "duration_seconds": 30.25,
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "result",
+                            "result": {
+                                "status": "SUCCESS",
+                                "duration_seconds": 1130.0,
+                                "usage": {
+                                    "input_tokens": 354916,
+                                    "output_tokens": 106359,
+                                    "thinking_tokens": 67934,
+                                    "cache_read_tokens": 4770640,
+                                    "total_tokens": 461275,
+                                },
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Round 2: timed-out failure before final result event -> sums step usage and shell_sec.
+        td2 = tmp_path / "trial-r2"
+        (td2 / "agent").mkdir(parents=True)
+        (td2 / "agent" / "agy.txt").write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "event": "step_update",
+                            "step_update": {
+                                "step_index": 1,
+                                "state": "DONE",
+                                "step_type": "agent_response",
+                                "usage": {
+                                    "input_tokens": 1000,
+                                    "output_tokens": 500,
+                                    "thinking_tokens": 400,
+                                },
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "step_update",
+                            "step_update": {
+                                "step_index": 2,
+                                "state": "DONE",
+                                "step_type": "tool",
+                                "tool_name": "run_command",
+                                "duration_seconds": 15.5,
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "step_update",
+                            "step_update": {
+                                "step_index": 3,
+                                "state": "DONE",
+                                "step_type": "agent_response",
+                                "usage": {
+                                    "input_tokens": 2000,
+                                    "output_tokens": 700,
+                                    "thinking_tokens": 600,
+                                },
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Round 3: plain non-log trial -> records wall time only, omits shell_sec and tokens.
+        t1 = _trial(task, "terminus-2", 1.0, trial_dir=td1, duration_sec=1136.4)
+        t2 = _trial(task, "terminus-2", 0.0, trial_dir=td2, duration_sec=1800.0)
+        t2.exception_info = NS(exception_type="AgentTimeoutError", exception_message="timeout")
+        t3 = _trial(task, "terminus-2", 0.0, duration_sec=950.25)
+
+        seen: list = []
+        create = _solver_create(tmp_path, controls, {"one-pass": [t1, t2, t3]}, seen)
+        with patch.object(Job, "create", create):
+            verdicts = await gate(
+                [task], "docker", tmp_path / "jobs", True, solver=SOLVER, solver_k=3
+            )
+
+        assert verdicts[task]["kept"]
+        manifest = json.loads((task / "generation.json").read_text(encoding="utf-8"))
+        trials = manifest["solver_trials"]
+        assert len(trials) == 3
+        assert verdicts[task]["solver_trials"] == trials
+
+        assert trials[0]["round"] == 1
+        assert trials[0]["reward"] == 1.0
+        assert trials[0]["agent_wall_sec"] == 1136.4
+        assert trials[0]["shell_sec"] == 42.5
+        assert trials[0]["tokens"] == {
+            "input": 354916,
+            "output": 106359,
+            "thinking": 67934,
+            "cache_read": 4770640,
+            "total": 461275,
+        }
+
+        assert trials[1]["round"] == 2
+        assert trials[1]["exception_type"] == "AgentTimeoutError"
+        assert trials[1]["agent_wall_sec"] == 1800.0
+        assert trials[1]["shell_sec"] == 15.5
+        assert trials[1]["tokens"] == {"input": 3000, "output": 1200, "thinking": 1000}
+
+        assert trials[2]["round"] == 3
+        assert trials[2]["agent_wall_sec"] == 950.25
+        assert "shell_sec" not in trials[2]
+        assert "tokens" not in trials[2]
+
+    @pytest.mark.asyncio
+    async def test_extracts_tokens_from_agent_result_trajectory_and_claude_log(self, tmp_path):
+        task = _task(tmp_path, "multi-src")
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+
+        # Round 1: Harbor agent_result provides tokens directly.
+        t1 = _trial(task, "terminus-2", 1.0, duration_sec=400.0)
+        t1.agent_result = NS(n_input_tokens=12000, n_output_tokens=3400, n_cache_tokens=5000)
+
+        # Round 2: ATIF trajectory.json provides final_metrics tokens.
+        td2 = tmp_path / "traj-r2"
+        (td2 / "agent").mkdir(parents=True)
+        (td2 / "agent" / "trajectory.json").write_text(
+            json.dumps(
+                {
+                    "final_metrics": {
+                        "total_prompt_tokens": 8000,
+                        "total_completion_tokens": 2100,
+                        "total_cached_tokens": 1500,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        t2 = _trial(task, "terminus-2", 0.0, trial_dir=td2, duration_sec=700.0)
+
+        # Round 3: claude-code.txt result JSON line provides usage tokens.
+        td3 = tmp_path / "claude-r3"
+        (td3 / "agent").mkdir(parents=True)
+        (td3 / "agent" / "claude-code.txt").write_text(
+            "non-json banner\n"
+            + json.dumps(
+                {
+                    "type": "result",
+                    "usage": {
+                        "input_tokens": 9000,
+                        "output_tokens": 2500,
+                        "cache_read_input_tokens": 4000,
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        t3 = _trial(task, "terminus-2", 0.0, trial_dir=td3, duration_sec=800.0)
+
+        create = _solver_create(tmp_path, controls, {"multi-src": [t1, t2, t3]}, [])
+        with patch.object(Job, "create", create):
+            verdicts = await gate(
+                [task], "docker", tmp_path / "jobs", True, solver=SOLVER, solver_k=3
+            )
+        assert verdicts[task]["kept"]
+        trials = json.loads((task / "generation.json").read_text())["solver_trials"]
+        assert trials[0]["tokens"] == {"input": 12000, "output": 3400, "cache_read": 5000}
+        assert trials[1]["tokens"] == {"input": 8000, "output": 2100, "cache_read": 1500}
+        assert trials[2]["tokens"] == {"input": 9000, "output": 2500, "cache_read": 4000}
+
+    @pytest.mark.asyncio
+    async def test_fast_kill_drop_verdict_and_ledger_preserve_solver_trials(self, tmp_path):
+        from touchstone.ledger import open_ledger
+
+        dud = _task(tmp_path, "fast-dud")
+        hard = _task(tmp_path, "kept-hard", **{"instruction.md": "different task"})
+        controls = [
+            _trial(t, a, r)
+            for t in (dud, hard)
+            for a, r in (("oracle", 1.0), ("nop", 0.0))
+        ]
+        td = tmp_path / "dud-r1"
+        (td / "agent").mkdir(parents=True)
+        (td / "agent" / "agy.txt").write_text(
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_index": 1,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": "run_command",
+                        "duration_seconds": 19.0,
+                    },
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "duration_seconds": 600.0,
+                        "usage": {"output_tokens": 50000, "thinking_tokens": 45000},
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        dud_r1 = _trial(dud, "terminus-2", 1.0, trial_dir=td, duration_sec=600.0)
+        dud_r2 = _trial(dud, "terminus-2", 1.0, duration_sec=500.0)
+        hard_runs = [
+            _trial(hard, "terminus-2", 1.0, trial_dir=td, duration_sec=1600.0),
+            _trial(hard, "terminus-2", 0.0, duration_sec=1700.0),
+            _trial(hard, "terminus-2", 0.0, duration_sec=1800.0),
+        ]
+
+        ledger = open_ledger(f"sqlite:///{tmp_path / 'ledger.db'}")
+        assert ledger is not None
+        try:
+            create = _solver_create(
+                tmp_path, controls, {"fast-dud": [dud_r1, dud_r2], "kept-hard": hard_runs}, []
+            )
+            with patch.object(Job, "create", create):
+                v1 = await gate(
+                    [dud, hard],
+                    "docker",
+                    tmp_path / "jobs",
+                    True,
+                    attempts=1,
+                    solver=SOLVER,
+                    solver_k=3,
+                    keep_on_drop=True,
+                    ledger=ledger,
+                )
+            assert not v1[dud]["kept"]
+            assert v1[dud]["solver_trials"][0]["agent_wall_sec"] == 600.0
+            assert v1[dud]["solver_trials"][0]["shell_sec"] == 19.0
+            assert v1[dud]["solver_trials"][0]["tokens"]["thinking"] == 45000
+
+            # Second gate hits ledger and restores solver_trials into generation.json.
+            no_harbor = AsyncMock(side_effect=AssertionError("must hit ledger"))
+            with patch.object(Job, "create", no_harbor):
+                v2 = await gate(
+                    [hard],
+                    "docker",
+                    tmp_path / "jobs",
+                    True,
+                    attempts=1,
+                    solver=SOLVER,
+                    solver_k=3,
+                    ledger=ledger,
+                )
+            assert v2[hard]["kept"] and v2[hard]["ledger_hit"]
+            assert v2[hard]["solver_trials"][0]["shell_sec"] == 19.0
+            manifest = json.loads((hard / "generation.json").read_text())
+            assert manifest["solver_trials"][0]["agent_wall_sec"] == 1600.0
+            assert manifest["solver_trials"][0]["tokens"]["output"] == 50000
+        finally:
+            ledger.close()

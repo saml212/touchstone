@@ -41,6 +41,13 @@ resource budget (steps, actions, queries, bytes) that naive correct code misses 
 trial-and-error (never artificial sleeps); or (d) opaque/noisy artifacts requiring
 interpretation before any check exists. Write instruction.md as outcome invariants, input
 families, bounds, and thresholds, never as an itemized checklist mirroring planted faults.
+Ground tasks in a pinned real upstream system or daemon under a novel regime or extension,
+never a replayed historical fix or context-sized synthetic wrapper. Use neutral defensive
+framing for security tasks (telemetry correlation, anomaly detection, artifact integrity)
+rather than malware or exploit framing that triggers safety refusals. Keep an effort
+journal in your authoring notes (never in student-visible files) recording at least three
+empirical redesigns forced while building solve.sh; if solve.sh passes on build 1 or 2
+with zero empirical surprises, deepen the regime before finishing.
 
 Zero-leak rule. Keep root causes, fault locations, fix steps, and planted helper services
 out of every student-visible surface: instruction.md, README.md, NOTES.md, runbooks/*,
@@ -140,8 +147,9 @@ Do this:
      never as a list of shortcuts or records to avoid: a list of traps is a list of hints.
      Hidden-variant contract rule: whenever tests/ evaluates hidden inputs (YARA/Zeek
      variants, hidden PDE/CFD regimes, hidden CI event payloads, hidden policy matrix
-     cells), declare the exact input family, parameter bounds, benign corpus class, and
-     pass/fail thresholds here; hidden cases may sample only inside that contract. If two
+     cells), samples shipped to the student must never mirror hidden grader topologies or
+     parameters; declare every hidden input family, parameter bound, benign corpus class,
+     and pass/fail threshold here, and sample hidden cases strictly inside that contract. If two
      readings of the request lead to different end states, add the missing fact. Hold
      every record the job covers against every clause of the request: when two clauses
      claim the same record and ask for different actions (it failed one check and has

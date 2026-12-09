@@ -86,6 +86,12 @@ operations through the interface with the access the student will have. Then wri
   - It can be done through the interface with the student's access, and every fact its
     outcome depends on can be read, observed by experiment, or stated in the contract.
   - Its outcome can be graded deterministically across every defensible solution.
+  - Ground it in a pinned real upstream system or daemon under a novel failing regime or
+    extension; never replay a historical commit or CVE fix, and avoid context-sized
+    synthetic wrappers that a solver can simulate statically in one pass.
+  - Write security and incident-response jobs with neutral defensive framing (telemetry
+    correlation, anomaly detection, artifact integrity, policy enforcement); avoid
+    malware, dropper, or exploit framing that triggers safety refusals.
   Mix the jobs across the four hard-work shapes, and label each with its kind:
   - incident, at least a third wherever the system's state can go wrong: the user reports
     what they see (degraded latency or error SLO, stalled replication, tampered

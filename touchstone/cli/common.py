@@ -99,6 +99,27 @@ SolverModel = Annotated[
     str | None,
     Option("--solver-model", help="Model for the solver filter."),
 ]
+TriageAgent = Annotated[
+    str | None,
+    Option(
+        "--triage-agent",
+        help="Agent for post-solver trajectory triage (name, alias, or module.path:ClassName).",
+    ),
+]
+TriageModel = Annotated[
+    str | None,
+    Option("--triage-model", help="Model for post-solver trajectory triage."),
+]
+RequireZeroAuditOption = Annotated[
+    bool,
+    Option(
+        "--require-zero-audit/--no-require-zero-audit",
+        help=(
+            "Fail closed on 0/k solver passes unless trajectory triage certifies them "
+            "(default: True)."
+        ),
+    ),
+]
 SolverK = Annotated[
     int,
     Option(
@@ -311,4 +332,17 @@ def resolve_solver(
         raise ValueError(
             f"--solver-agent {agent.strip()} requires --solver-model (or pass --no-solver)"
         )
+    return cfg
+
+
+def resolve_triage(agent: str | None, model: str | None) -> AgentConfig | None:
+    cleaned_agent = agent.strip() if agent else ""
+    cleaned_model = model.strip() if model and model.strip() else None
+    if not cleaned_agent:
+        if cleaned_model:
+            raise ValueError("--triage-model requires --triage-agent")
+        return None
+    cfg = agent_config(cleaned_agent, cleaned_model)
+    if not cfg.model_name and cfg.import_path is None:
+        raise ValueError(f"--triage-agent {cleaned_agent} requires --triage-model")
     return cfg

@@ -74,6 +74,27 @@ reason.
    stops with an error, and a task must accumulate at least
    `solver_k - floor(solver_k * max_pass_rate)` clean solver failures (when
    `max_passes < solver_k`) to prove the pass bar holds despite ungraded or errored runs.
+9. **Trajectory triage and fail-closed `0/k` audit.**
+   - **Fail closed at `0/k` (`--require-zero-audit`, default `True`):** A task with zero
+     solver passes (`0/k`) is never reported as `Kept` unless trajectory triage ran and
+     certified it: controls and probes clean, zero `HARNESS_ERROR` or ungraded trials,
+     zero `BAD_FAILURE`, zero `BAD_SUCCESS`, a strict majority of the `k` clean failures
+     on the intended `difficulty_crux` (`GOOD_FAILURE` with `difficulty_crux = PASS`; all
+     failures when `k <= 2`), and no unverified reward-0 laundering. Without
+     `--triage-agent`, a `0/k` task drops unless `--no-require-zero-audit` is explicitly
+     passed.
+   - **Triage stage (`--triage-agent`, plus `--triage-model` for named Harbor agents;
+     aliases such as `agy-host` and `module:Class` agents may omit the model):** Runs
+     after the solver stage on each surviving task using the read-only template under
+     [`touchstone/prompts/triage/`](../touchstone/prompts/triage/). It mounts the task
+     definition, gate context, and solver trial directories read-only and writes
+     `triage.json` in the task directory with per-trial labels (`GOOD_SUCCESS`,
+     `BAD_SUCCESS`, `GOOD_FAILURE`, `BAD_FAILURE`, `HARNESS_ERROR`) and cited reasons,
+     pass counts, and a fairness verdict (`FAIR`, `UNFAIR`, `INCONCLUSIVE`).
+   - **Drop rules:** Any `BAD_SUCCESS` (reward hack, verifier hole, or leaked fix) drops
+     the task. Any `BAD_FAILURE`, uncertified `0/k`, insufficient clean failures after
+     `HARNESS_ERROR`, or missing/malformed `triage.json` also drops the task.
+     Infrastructure outages during triage raise without deleting the task.
 
 ## Probe order with `--probe-first`
 
@@ -91,11 +112,17 @@ run only on tasks that survive the solver.
 ## What a kept task records
 
 - `generation.json`: the gate job (`gate_job`), the solver metadata (`solver`, including
-  `k` and `max_pass_rate`), the last solver job (`solver_job`) and per-round list
-  (`solver_jobs`) when a solver ran, the survey and author jobs when `generate` made the
-  task, `attempts`, non-default `policy` overrides (such as `--min-mutants` or
+  `k` and `max_pass_rate`), the last solver job (`solver_job`), per-round list
+  (`solver_jobs`), and per-trial telemetry (`solver_trials`: round, `trial_id`, `job`,
+  `reward`, `agent_wall_sec`, and—where the agent result or log provides them—`shell_sec`
+  and `tokens`, so one-pass solves are visible) when a solver ran, `triage` and
+  `triage_job` when trajectory triage ran, the survey and author jobs when `generate` made
+  the task, `attempts`, non-default `policy` overrides (such as `--min-mutants` or
   `--max-words`), `profile` when non-default, this run's scores (`rewards`, including
   `profiled_oracle` under signal-hiding profiles), and `solve_rates`.
+- `triage.json` (when `--triage-agent` ran): per-trial rubric checks, 5-way labels and
+  rationales, pass counts, `zero_of_k_certification`, `fairness_verdict`, and
+  `task_verdict`.
 - `task.toml [metadata]`: `verification` (this run's checks and scores) and
   `solve_rates`, one entry per solver agent and model.
 - Ledger isolation: when `--profile` is non-default, the profile name is hashed into the

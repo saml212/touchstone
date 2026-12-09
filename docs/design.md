@@ -38,6 +38,7 @@ runs and many workers on many machines skip finished work.
         __init__.py       gate(): pre-checks, controls, pack check, order of probes, verdicts
         probes.py         wrong, cheat, mutants, alternate, stress
         solver.py         the solver filter: rounds, max pass rate, early stop, fast kill
+        triage.py         post-solver trajectory triage emitting triage.json per task
         record.py         generation.json and task.toml [metadata]; dropped tasks
         hook.py           the optional ledger hook: claim, skip what is done, record per task
         cheat.sh          the generic cheat attempt
@@ -46,6 +47,7 @@ runs and many workers on many machines skip finished work.
       packs.py            the pack contract
       prompts/survey/     survey prompt, as a Harbor task template
       prompts/author/     author prompt, as a Harbor task template
+      prompts/triage/     post-solver trajectory triage prompt, as a Harbor task template
       helpers/            files mounted read-only for the author (scigrade.py)
       agents/             agent aliases, module:Class resolution, agy_host.py
       backends/           local, remote over SSH, and Harbor cloud environments
