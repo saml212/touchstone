@@ -12,7 +12,7 @@ from typing import Any
 from harbor.models.trial.config import ServiceVolumeConfig
 
 from .agents import agent_config
-from .harness import Harness, _files, _run_template, material_hashes
+from .harness import Harness, _files, _run_template, _unique_dest, material_hashes
 from .packs import combine_prompt, load_pack
 from .policy import MIN_MUTANTS
 from .survey import NAME
@@ -103,10 +103,7 @@ def _collect_one(src: Path, out: Path, banned: set[str]) -> Path:
     name = src.name
     if not NAME.match(name):
         raise ValueError(f"bad task name: {name}")
-    candidates = (out / name, *(out / f"{name}-{i}" for i in range(2, 100)))
-    dest = next((d for d in candidates if not d.exists()), None)
-    if dest is None:
-        raise ValueError(f"{out} already holds 99 tasks named {name}")
+    dest = _unique_dest(out, name)
     copies = {file: (dest / file.relative_to(src)).resolve() for file in _files(src)}
     _validate_copies(copies, dest, banned)
     for file, target in copies.items():

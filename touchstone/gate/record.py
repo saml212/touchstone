@@ -14,6 +14,7 @@ from typing import Any
 import toml
 
 from ..agents import AGENT_ALIASES
+from ..harness import _unique_dest
 
 
 @dataclass
@@ -82,11 +83,7 @@ def move_failed(task: Path, failed_dir: Path) -> Path:
     if resolved == target_root or resolved in target_root.parents:
         raise ValueError(f"failed_dir {failed_dir} cannot be inside task {task}")
     target_root.mkdir(parents=True, exist_ok=True)
-    name = resolved.name
-    candidates = (target_root / name, *(target_root / f"{name}-{i}" for i in range(2, 100)))
-    dest = next((d for d in candidates if not d.exists()), None)
-    if dest is None:
-        raise ValueError(f"{failed_dir} already holds 99 failed tasks named {name}")
+    dest = _unique_dest(target_root, resolved.name)
     shutil.move(str(resolved), str(dest))
     return dest
 
@@ -100,13 +97,33 @@ def _dispose_failed(task: Path, why: str, job: str, failed_dir: Path | None) -> 
     return verdict
 
 
+def _merge_policy(
+    earlier: dict[str, Any], record: dict[str, Any], gate_policy: dict[str, int]
+) -> dict[str, int]:
+    merged: dict[str, int] = {}
+    for source in (earlier.get("policy"), record.get("policy")):
+        if isinstance(source, dict):
+            merged.update(source)
+    if "min_mutants" in gate_policy:
+        merged["min_mutants"] = gate_policy["min_mutants"]
+    else:
+        merged.pop("min_mutants", None)
+    return merged
+
+
 def _merge_manifest(
-    task: Path, record: dict[str, Any], scores: dict[str, Any]
+    task: Path,
+    record: dict[str, Any],
+    scores: dict[str, Any],
+    gate_policy: dict[str, int],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     earlier = _earlier_manifest(task)
     rates = _solve_rates(earlier.get("solve_rates") or [], record, scores)
     manifest = {**earlier, **record, "rewards": scores}
-    if "policy" not in record:
+    merged_policy = _merge_policy(earlier, record, gate_policy)
+    if merged_policy:
+        manifest["policy"] = merged_policy
+    else:
         manifest.pop("policy", None)
     if rates:
         manifest["solve_rates"] = rates
@@ -118,6 +135,7 @@ def _apply_gate_verdicts(
     card: Scorecard,
     record: dict[str, Any],
     failed_dir: Path | None = None,
+    gate_policy: dict[str, int] | None = None,
 ) -> dict[Path, dict[str, Any]]:
     """Delete failed tasks (or move them into failed_dir). For a kept one, write
     generation.json (what an earlier gate run recorded stays unless this run measured
@@ -128,7 +146,7 @@ def _apply_gate_verdicts(
         if why:
             verdicts[task] = _dispose_failed(task, why, record["gate_job"], failed_dir)
             continue
-        manifest, rates = _merge_manifest(task, record, scores)
+        manifest, rates = _merge_manifest(task, record, scores, gate_policy or {})
         (task / "generation.json").write_text(json.dumps(manifest, indent=2))
         _publish(task, record["attempts"], scores, rates)
         verdicts[task] = {"kept": True, "rewards": scores}

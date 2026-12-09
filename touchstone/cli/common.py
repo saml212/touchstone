@@ -91,10 +91,6 @@ MinMutantsOption = Annotated[
     int,
     Option("--min-mutants", min=0, help="Minimum killed mutants required (non-default recorded)."),
 ]
-MaxWordsOption = Annotated[
-    int,
-    Option("--max-words", min=1, help="Maximum words in instruction.md (non-default recorded)."),
-]
 
 
 def resolve_solver(skip: bool, agent: str, model: str | None) -> AgentConfig | None:

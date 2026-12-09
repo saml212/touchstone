@@ -12,8 +12,8 @@ from typing import Any
 from harbor.models.trial.config import AgentConfig
 
 from ..harness import Harness, _reward_runs, _trial_errors, _verdict
-from ..packs import Pack, load_pack
-from ..policy import ATTEMPTS, MAX_WORDS, MIN_MUTANTS, SOLVER_K, overrides
+from ..packs import load_pack
+from ..policy import ATTEMPTS, MIN_MUTANTS, SOLVER_K, overrides
 from .probes import (
     ALTERNATE_PROBE,
     CHEAT_PROBE,
@@ -61,21 +61,6 @@ def _vendored_reasons(task: Path, pack: Path) -> list[str]:
     return load_pack(pack).vendored_reasons(task)
 
 
-def _instruction_reasons(task: Path, max_words: int) -> list[str]:
-    instr = task / "instruction.md"
-    if not instr.is_file():
-        return []
-    words = len(instr.read_text(errors="replace").split())
-    if words > max_words:
-        return [f"instruction.md is {words} words; a request is at most {max_words}"]
-    return []
-
-
-def _static_reasons(task: Path, loaded_pack: Pack | None, max_words: int) -> list[str]:
-    reasons = loaded_pack.vendored_reasons(task) if loaded_pack is not None else []
-    return reasons + _instruction_reasons(task, max_words)
-
-
 async def _run_probes(
     tasks: list[Path],
     harness: Harness,
@@ -114,7 +99,6 @@ def _check_gate_args(
     attempts: int,
     solver_k: int,
     min_mutants: int,
-    max_words: int,
     failed_dir: Path | None,
 ) -> None:
     names = [t.resolve().name for t in tasks]
@@ -124,8 +108,6 @@ def _check_gate_args(
         raise ValueError("attempts and solver_k must be at least 1")
     if min_mutants < 0:
         raise ValueError("min_mutants must be at least 0")
-    if max_words < 1:
-        raise ValueError("max_words must be at least 1")
     _check_failed_dir(tasks, failed_dir)
 
 
@@ -144,38 +126,38 @@ async def gate(
     *,
     failed_dir: Path | None = None,
     min_mutants: int = MIN_MUTANTS,
-    max_words: int = MAX_WORDS,
 ) -> dict[Path, dict[str, Any]]:
     """Keep each task only if any pack library it vendors under tests/ is unchanged (given
-    a pack directory; see tools/<name>.sha256); instruction.md is within max_words; in
-    every one of `attempts` runs, oracle scores 1, nop scores 0 and nothing raises; the
-    task's wrong attempt (solution/wrong.sh, when present) exits 0 and scores 0; the
-    generic cheat attempt (cheat.sh) scores 0; no mutant (solution/mutants/*.sh, when
-    present) scores above 0 and at least min_mutants run to the end; the alternate
-    solution (solution/alternate.sh, when present) scores 1; and the reference solution
-    scores 1 on `stress` further runs. Then, when a solver is given, drop any task it
-    passes on all solver_k runs. Write generation.json for each kept task.
+    a pack directory; see tools/<name>.sha256); in every one of `attempts` runs, oracle
+    scores 1, nop scores 0 and nothing raises; the task's wrong attempt
+    (solution/wrong.sh, when present) exits 0 and scores 0; the generic cheat attempt
+    (cheat.sh) scores 0; no mutant (solution/mutants/*.sh, when present) scores above 0
+    and at least min_mutants run to the end; the alternate solution
+    (solution/alternate.sh, when present) scores 1; and the reference solution scores 1
+    on `stress` further runs. Then, when a solver is given, drop any task it passes on
+    all solver_k runs. Write generation.json for each kept task.
     """
-    _check_gate_args(tasks, attempts, solver_k, min_mutants, max_words, failed_dir)
+    _check_gate_args(tasks, attempts, solver_k, min_mutants, failed_dir)
     loaded_pack = load_pack(pack) if pack is not None else None
     harness = Harness(env_type, jobs_dir, quiet, concurrent)
     job, result = await harness.run(tasks, [ORACLE, NOP], attempts)
     card = _judge_controls(tasks, result, attempts)
-    for t in tasks:
-        card.reasons[t] += _static_reasons(t, loaded_pack, max_words)
+    for t in tasks if loaded_pack is not None else []:
+        card.reasons[t] += loaded_pack.vendored_reasons(t)
     await _run_probes(tasks, harness, card, attempts, stress, min_mutants)
     solved = {}
     if solver:
         solved = await _filter_by_solver(tasks, solver, solver_k, harness, card)
-    policy_overrides = overrides(min_mutants=min_mutants, max_words=max_words)
     full_record = {
         **(record or {}),
         "gate_job": str(job.job_dir),
         "attempts": attempts,
         **solved,
     }
-    if policy_overrides:
-        full_record["policy"] = policy_overrides
-    else:
-        full_record.pop("policy", None)
-    return _apply_gate_verdicts(tasks, card, full_record, failed_dir=failed_dir)
+    return _apply_gate_verdicts(
+        tasks,
+        card,
+        full_record,
+        failed_dir=failed_dir,
+        gate_policy=overrides(min_mutants=min_mutants),
+    )

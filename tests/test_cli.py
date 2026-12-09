@@ -219,7 +219,7 @@ class TestNewFlagsAndOptions:
         ]
         assert inspect.signature(gate).parameters["stress"].default == 0
 
-    def test_gate_forwards_concurrent_failed_dir_and_thresholds(self, tmp_path):
+    def test_gate_forwards_concurrent_failed_dir_and_min_mutants(self, tmp_path):
         task = _task(tmp_path, "t")
         failed = tmp_path / "failed"
         fake = AsyncMock(
@@ -244,8 +244,6 @@ class TestNewFlagsAndOptions:
                     str(failed),
                     "--min-mutants",
                     "3",
-                    "--max-words",
-                    "200",
                     "--no-solver",
                 ],
             )
@@ -254,7 +252,12 @@ class TestNewFlagsAndOptions:
         assert fake.call_args.kwargs["concurrent"] == 4
         assert fake.call_args.kwargs["failed_dir"] == failed
         assert fake.call_args.kwargs["min_mutants"] == 3
-        assert fake.call_args.kwargs["max_words"] == 200
+        assert "max_words" not in fake.call_args.kwargs
+
+    def test_gate_rejects_max_words_option(self, tmp_path):
+        task = _task(tmp_path, "t")
+        res = CliRunner().invoke(app, ["gate", str(task), "--max-words", "200", "--no-solver"])
+        assert res.exit_code != 0
 
     def test_generate_no_gate_stops_after_fence_and_records_policy(self, tmp_path):
         env = _env(tmp_path)
@@ -344,7 +347,69 @@ class TestNewFlagsAndOptions:
         assert (failed / "job-1" / "instruction.md").is_file()
         assert gate_mock.call_args.kwargs["failed_dir"] == failed
         assert gate_mock.call_args.kwargs["min_mutants"] == 5
-        assert gate_mock.call_args.kwargs["max_words"] == 120
+        assert "max_words" not in gate_mock.call_args.kwargs
+        assert gate_mock.call_args.args[4]["policy"] == {"min_mutants": 5}
+
+    def test_generate_passes_max_words_to_fence_and_records_policy_through_gate(self, tmp_path):
+        from fakes import _job, _trial
+        from harbor.job import Job
+
+        env = _env(tmp_path)
+        plan = check_survey(json.loads(_survey_json(shape="code")))
+        authored = _task(
+            tmp_path / "authored",
+            "job-0",
+            **{
+                "instruction.md": "word " * 150,
+                "task.toml": (
+                    'schema_version = "1.4"\nartifacts = ["/app"]\n'
+                    "metadata = { expert_time_estimate_hours = 2 }\n"
+                ),
+            },
+        )
+        out_dir = tmp_path / "out"
+        out_task = out_dir / "job-0"
+        create, _ = _job(
+            tmp_path,
+            [_trial(out_task, "oracle", 1.0), _trial(out_task, "nop", 0.0)],
+        )
+        with (
+            patch("touchstone.survey.survey", AsyncMock(return_value=(plan, tmp_path / "s"))),
+            patch("touchstone.author.author", AsyncMock(return_value=([authored], tmp_path / "a"))),
+            patch.object(Job, "create", create),
+        ):
+            res = CliRunner().invoke(
+                app,
+                [
+                    "generate",
+                    "-e",
+                    str(env),
+                    "-o",
+                    str(out_dir),
+                    "-a",
+                    "claude-code",
+                    "-n",
+                    "1",
+                    "--no-solver",
+                    "--stress",
+                    "0",
+                    "--max-words",
+                    "200",
+                ],
+            )
+            assert res.exit_code == 0, res.output
+            manifest = json.loads((out_task / "generation.json").read_text())
+            assert manifest["policy"] == {"max_words": 200}
+
+            # Re-gating that task keeps it and preserves its recorded max_words override.
+            res2 = CliRunner().invoke(
+                app,
+                ["gate", str(out_task), "--no-solver", "--stress", "0"],
+            )
+        assert res2.exit_code == 0, res2.output
+        assert json.loads((out_task / "generation.json").read_text())["policy"] == {
+            "max_words": 200
+        }
 
 
 class TestSurveyCommand:
@@ -543,9 +608,13 @@ class TestCliHelp:
         assert "--failed-dir" in res.output
         assert "--n-concurrent" in res.output
         assert "--min-mutants" in res.output
-        assert "--max-words" in res.output
+        assert "--max-words" not in res.output
         assert "TYPE" in res.output
         assert "daytona" not in res.output.lower()
+
+        gen_help = CliRunner().invoke(app, ["generate", "--help"])
+        assert gen_help.exit_code == 0
+        assert "--max-words" in gen_help.output
 
     @pytest.mark.parametrize("cmd", ["generate", "survey"])
     def test_env_type_uses_compact_type_metavar(self, cmd):

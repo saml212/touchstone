@@ -822,12 +822,11 @@ class TestFailedDirAndPolicyOverrides:
         create.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_non_default_min_mutants_and_max_words_are_enforced_and_recorded(
+    async def test_non_default_min_mutants_is_enforced_and_clears_on_default_regate(
         self, tmp_path
     ):
         files = _battery(3)
         del files["solution/alternate.sh"]
-        files["instruction.md"] = "word " * 150
         task = _task(tmp_path, "custom", **files)
         controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
         seen = []
@@ -835,19 +834,13 @@ class TestFailedDirAndPolicyOverrides:
 
         with patch.object(Job, "create", create):
             verdicts = await gate(
-                [task],
-                "docker",
-                tmp_path / "jobs",
-                True,
-                min_mutants=3,
-                max_words=200,
+                [task], "docker", tmp_path / "jobs", True, min_mutants=3
             )
         assert verdicts[task]["kept"]
         manifest = json.loads((task / "generation.json").read_text())
-        assert manifest["policy"] == {"min_mutants": 3, "max_words": 200}
+        assert manifest["policy"] == {"min_mutants": 3}
 
-        # Re-gating a short task with defaults clears any earlier policy override.
-        (task / "instruction.md").write_text("short request\n")
+        # Re-gating with defaults clears the earlier min_mutants override.
         for i in range(4, 9):
             (task / "solution" / "mutants" / f"{i:02d}-m.sh").write_text(f"echo {i}\n")
         with patch.object(Job, "create", create):
@@ -857,21 +850,60 @@ class TestFailedDirAndPolicyOverrides:
         assert "policy" not in manifest2
 
     @pytest.mark.asyncio
-    async def test_gate_drops_task_exceeding_max_words(self, tmp_path):
-        task = _task(tmp_path, "wordy", **{"instruction.md": "word " * 80})
+    async def test_gate_preserves_fence_max_words_policy_on_gate_and_regate(self, tmp_path):
+        files = _battery(3)
+        del files["solution/alternate.sh"]
+        files["instruction.md"] = "word " * 150
+        task = _task(tmp_path, "wordy", **files)
+        controls = [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
+        create = _probe_create(tmp_path, controls, lambda name: 0.0, [])
+
+        with patch.object(Job, "create", create):
+            verdicts = await gate(
+                [task],
+                "docker",
+                tmp_path / "jobs",
+                True,
+                {"policy": {"max_words": 200}},
+                min_mutants=3,
+            )
+        assert verdicts[task]["kept"]
+        manifest = json.loads((task / "generation.json").read_text())
+        assert manifest["policy"] == {"max_words": 200, "min_mutants": 3}
+
+        # Re-gating with default min_mutants clears min_mutants but keeps max_words.
+        for i in range(4, 9):
+            (task / "solution" / "mutants" / f"{i:02d}-m.sh").write_text(f"echo {i}\n")
+        with patch.object(Job, "create", create):
+            verdicts2 = await gate([task], "docker", tmp_path / "jobs", True)
+        assert verdicts2[task]["kept"]
+        manifest2 = json.loads((task / "generation.json").read_text())
+        assert manifest2["policy"] == {"max_words": 200}
+
+    @pytest.mark.asyncio
+    async def test_gate_does_not_apply_word_count_rule_to_tasks(self, tmp_path):
+        task = _task(tmp_path, "handwritten", **{"instruction.md": "word " * 200})
         create, _ = _job(
             tmp_path, [_trial(task, "oracle", 1.0), _trial(task, "nop", 0.0)]
         )
         with patch.object(Job, "create", create):
-            verdicts = await gate([task], "docker", tmp_path / "jobs", True, max_words=50)
-        assert not verdicts[task]["kept"]
-        assert "instruction.md is 80 words; a request is at most 50" in verdicts[task]["reason"]
-        assert not task.exists()
+            verdicts = await gate([task], "docker", tmp_path / "jobs", True)
+        assert verdicts[task]["kept"]
+        assert task.is_dir()
+        assert "policy" not in json.loads((task / "generation.json").read_text())
 
     @pytest.mark.asyncio
-    async def test_gate_rejects_invalid_threshold_overrides(self, tmp_path):
+    async def test_gate_rejects_invalid_min_mutants(self, tmp_path):
         task = _task(tmp_path, "t")
         with pytest.raises(ValueError, match="min_mutants"):
             await gate([task], "docker", None, True, min_mutants=-1)
-        with pytest.raises(ValueError, match="max_words"):
-            await gate([task], "docker", None, True, max_words=0)
+
+    def test_move_failed_raises_when_all_99_names_are_taken(self, tmp_path):
+        from touchstone.gate.record import move_failed
+
+        task = _task(tmp_path / "out", "dup")
+        failed = tmp_path / "failed"
+        for name in ["dup", *(f"dup-{i}" for i in range(2, 100))]:
+            (failed / name).mkdir(parents=True)
+        with pytest.raises(ValueError, match="99 tasks named dup"):
+            move_failed(task, failed)

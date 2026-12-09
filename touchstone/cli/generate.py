@@ -34,7 +34,6 @@ from .common import (
     FailedDirOption,
     FromOption,
     JobsDirOption,
-    MaxWordsOption,
     MinMutantsOption,
     ModelOption,
     NoSolver,
@@ -58,9 +57,8 @@ Verify tasks and keep only those that pass every gate rule (see docs/gate.md).
 
 \b
 Keep rules (every applicable check must pass):
-  - Pack pins (--pack): tests/<name> matches tools/<name>.sha256 if vendored.
-  - Length: instruction.md is at most --max-words words (default 120).
   - Controls (--attempts runs): oracle=1, nop=0, nothing raises.
+  - Pack pins (--pack): tests/<name> matches tools/<name>.sha256 if vendored.
   - Wrong attempt (solution/wrong.sh, if present): exits 0 and scores 0.
   - Generic cheat (cheat.sh): scores 0.
   - Mutants (solution/mutants/*.sh, if present): none > 0, and at least
@@ -187,11 +185,9 @@ async def _load_or_run_survey(
     )
 
 
-def _write_ungated(tasks: list[Path], record: dict[str, Any], opts: GenerateOptions) -> None:
-    changed = policy.overrides(min_mutants=opts.min_mutants, max_words=opts.max_words)
-    manifest = {**record, **({"policy": changed} if changed else {})}
+def _write_ungated(tasks: list[Path], record: dict[str, Any]) -> None:
     for task in tasks:
-        (task / "generation.json").write_text(json.dumps(manifest, indent=2))
+        (task / "generation.json").write_text(json.dumps(record, indent=2))
         console.print(f"[blue]Written (ungated):[/blue] {task}")
 
 
@@ -217,6 +213,7 @@ async def _run_generate(opts: GenerateOptions) -> None:
         console.print(f"[red]No task written (job: {author_job})[/red]")
         raise SystemExit(1)
     tasks = _collect_and_fence(produced, opts, plan["internals"], plan["shape"] == "service")
+    changed = policy.overrides(min_mutants=opts.min_mutants, max_words=opts.max_words)
     record = {
         "environment": resolved_env.resolve().name,
         "material": material_hashes(opts.src),
@@ -226,9 +223,10 @@ async def _run_generate(opts: GenerateOptions) -> None:
         "survey_job": str(survey_job),
         "author_job": str(author_job),
         **({"pack": loaded_pack.root.name} if loaded_pack is not None else {}),
+        **({"policy": changed} if changed else {}),
     }
     if opts.no_gate:
-        _write_ungated(tasks, record, opts)
+        _write_ungated(tasks, record)
         return
     verdicts = await _gate.gate(
         tasks,
@@ -244,7 +242,6 @@ async def _run_generate(opts: GenerateOptions) -> None:
         pack=opts.pack,
         failed_dir=opts.failed_dir,
         min_mutants=opts.min_mutants,
-        max_words=opts.max_words,
     )
     _report(verdicts)
 
@@ -284,7 +281,14 @@ def generate(
     ] = False,
     failed_dir: FailedDirOption = None,
     min_mutants: MinMutantsOption = policy.MIN_MUTANTS,
-    max_words: MaxWordsOption = policy.MAX_WORDS,
+    max_words: Annotated[
+        int,
+        Option(
+            "--max-words",
+            min=1,
+            help="Maximum words in instruction.md (non-default recorded).",
+        ),
+    ] = policy.MAX_WORDS,
 ) -> None:
     """Survey ENV, author one task per job in a privileged copy of it, fence, then gate."""
     opts = GenerateOptions(
@@ -335,7 +339,6 @@ def gate(
     pack: PackOption = None,
     failed_dir: FailedDirOption = None,
     min_mutants: MinMutantsOption = policy.MIN_MUTANTS,
-    max_words: MaxWordsOption = policy.MAX_WORDS,
 ) -> None:
     solver = resolve_solver(no_solver, solver_agent, solver_model)
     try:
@@ -354,7 +357,6 @@ def gate(
                     pack=pack,
                     failed_dir=failed_dir,
                     min_mutants=min_mutants,
-                    max_words=max_words,
                 )
             )
         )
