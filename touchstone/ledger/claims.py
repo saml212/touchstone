@@ -54,6 +54,10 @@ async def _await_offloaded[T](
             return await asyncio.shield(fut), cancelled
         except asyncio.CancelledError:
             cancelled = True
+        except Exception as exc:
+            if cancelled:
+                raise asyncio.CancelledError from exc
+            raise
 
 
 async def _finish_offloaded[T](fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
@@ -64,14 +68,22 @@ async def _finish_offloaded[T](fn: Callable[..., T], *args: Any, **kwargs: Any) 
     return result
 
 
+async def _release_on_cancel(ledger: LedgerStore, claim: ClaimResult) -> None:
+    if claim.outcome != "claimed" or not claim.etag:
+        return
+    try:
+        await _await_offloaded(ledger.release, claim.record, expected_etag=claim.etag)
+    except Exception as exc:
+        raise asyncio.CancelledError from exc
+
+
 async def offload_claim(
     ledger: LedgerStore, fn: Callable[..., ClaimResult], *args: Any, **kwargs: Any
 ) -> ClaimResult:
     """Run a blocking ledger claim off the event loop, releasing any lease if cancelled."""
     claim, cancelled = await _await_offloaded(fn, *args, **kwargs)
     if cancelled:
-        if claim.outcome == "claimed" and claim.etag:
-            await _await_offloaded(ledger.release, claim.record, expected_etag=claim.etag)
+        await _release_on_cancel(ledger, claim)
         raise asyncio.CancelledError
     return claim
 

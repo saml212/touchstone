@@ -1091,3 +1091,100 @@ class TestAsyncLedgerClaims:
             assert all(tid != main_tid for tid in io_threads)
         finally:
             raw.close()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_offloaded_exception_chains_to_cancelled_error(
+        self, tmp_path: Path
+    ) -> None:
+        import asyncio
+        import threading
+
+        from touchstone.ledger import DEFAULT_LEASE_TTL_SEC, LeaseHeartbeat, commit_heartbeat
+
+        raw = open_ledger(f"sqlite:///{tmp_path / 'ledger.db'}")
+        assert raw is not None
+        entered = threading.Event()
+        proceed = threading.Event()
+
+        class _FailingPutLedger:
+            def __getattr__(self, name: str):
+                return getattr(raw, name)
+
+            def put(self, *args, **kwargs):
+                entered.set()
+                proceed.wait(timeout=5.0)
+                raise RuntimeError("store write failed")
+
+        wrapped = _FailingPutLedger()
+        try:
+            # Without cancellation, the store error propagates directly.
+            c_plain = raw.try_claim("author", "k-plain-err", "owner-1", DEFAULT_LEASE_TTL_SEC)
+            hb_plain = LeaseHeartbeat(wrapped, c_plain).start()  # type: ignore[arg-type]
+            proceed.set()
+            with pytest.raises(RuntimeError, match="store write failed"):
+                await commit_heartbeat(hb_plain, "done", {"kept": True})
+
+            # With cancellation in flight, the store error surfaces as CancelledError chained to it.
+            entered.clear()
+            proceed.clear()
+            claim = raw.try_claim("author", "k-cancel-err", "owner-1", DEFAULT_LEASE_TTL_SEC)
+            hb = LeaseHeartbeat(wrapped, claim).start()  # type: ignore[arg-type]
+            task = asyncio.create_task(commit_heartbeat(hb, "done", {"kept": True}))
+            while not entered.is_set():
+                await asyncio.sleep(0.005)
+            task.cancel()
+            await asyncio.sleep(0.01)
+            proceed.set()
+            with pytest.raises(asyncio.CancelledError) as exc_info:
+                await task
+            assert isinstance(exc_info.value.__cause__, RuntimeError)
+            assert "store write failed" in str(exc_info.value.__cause__)
+        finally:
+            proceed.set()
+            raw.close()
+
+    @pytest.mark.asyncio
+    async def test_offload_claim_cancel_release_error_chains_to_cancelled_error(
+        self, tmp_path: Path
+    ) -> None:
+        import asyncio
+        import threading
+
+        from touchstone.ledger import DEFAULT_LEASE_TTL_SEC, offload_claim
+
+        raw = open_ledger(f"sqlite:///{tmp_path / 'ledger.db'}")
+        assert raw is not None
+        entered = threading.Event()
+        proceed = threading.Event()
+        release_called = threading.Event()
+
+        class _FailingReleaseLedger:
+            def __getattr__(self, name: str):
+                return getattr(raw, name)
+
+            def release(self, *args, **kwargs):
+                release_called.set()
+                raise RuntimeError("release store failed")
+
+        def slow_claim():
+            entered.set()
+            proceed.wait(timeout=5.0)
+            return raw.try_claim("author", "k-rel-err", "owner-1", DEFAULT_LEASE_TTL_SEC)
+
+        try:
+            task = asyncio.create_task(
+                offload_claim(_FailingReleaseLedger(), slow_claim)  # type: ignore[arg-type]
+            )
+            while not entered.is_set():
+                await asyncio.sleep(0.005)
+            task.cancel()
+            await asyncio.sleep(0.01)
+            proceed.set()
+            with pytest.raises(asyncio.CancelledError) as exc_info:
+                await task
+            assert release_called.is_set()
+            assert isinstance(exc_info.value.__cause__, RuntimeError)
+            assert "release store failed" in str(exc_info.value.__cause__)
+        finally:
+            proceed.set()
+            raw.close()
