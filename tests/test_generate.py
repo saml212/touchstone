@@ -170,6 +170,10 @@ class TestAuthor:
             "Hidden-variant contract rule",
             "Zero-leak rule",
             "pg_stat_statements_reset()",
+            "Defeat static one-shotting and self-test hill-climbing",
+            "two-shortcut test",
+            "never rely on planted local bugs or a fast contract-replay loop",
+            "never as an itemized checklist mirroring planted faults",
             "An incident job is always arranged",
             "one collect block and one artifact for each",
             "instruction.md is that request plus how to reach the interface",
@@ -178,6 +182,7 @@ class TestAuthor:
             "it makes a different free choice from solve.sh",
         ):
             assert rule in brief
+        assert "Design for experiment and investigation" not in brief
 
     @pytest.mark.asyncio
     async def test_sets_concurrency_when_asked(self, tmp_path):
