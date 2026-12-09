@@ -730,6 +730,161 @@ class TestGateLedgerWiring:
         assert "Kept:" in r3.output and "ledger hit" not in r3.output
         assert len(seen) >= 2
 
+    def test_red_team_under_ledger_caches_resist_separates_keys_and_releases_on_error(
+        self, tmp_path: Path
+    ) -> None:
+        task = _task(tmp_path, "rt-ledger")
+        ledger_url = f"sqlite:///{tmp_path / 'ledger.db'}"
+        seen: list = []
+        rt_mode = "error"
+
+        async def create(config):
+            seen.append(config)
+            agent = config.agents[0]
+            if config.extra_instructions:
+                if rt_mode == "error":
+                    trials = [
+                        _trial(t.path, agent.name, None, "transient API error")
+                        for t in config.tasks
+                    ]
+                elif rt_mode == "bypass":
+                    trials = [_trial(t.path, agent.name, 1.0) for t in config.tasks]
+                else:
+                    trials = [_trial(t.path, agent.name, 0.0) for t in config.tasks]
+                return NS(
+                    job_dir=tmp_path / "jobs" / f"rt-{len(seen)}",
+                    run=AsyncMock(return_value=NS(trial_results=trials)),
+                )
+            return await _passing_controls_and_probes(tmp_path, [])(config)
+
+        base_args = [
+            "gate",
+            str(task),
+            "--no-solver",
+            "--attempts",
+            "1",
+            "--stress",
+            "0",
+            "--red-team",
+            "claude-code:anthropic/claude-sonnet-4-6",
+            "--ledger",
+            ledger_url,
+        ]
+        with patch.object(Job, "create", create):
+            # 1. Errored red-team keeps the task and records status='error', but releases the claim.
+            r1 = CliRunner().invoke(app, base_args)
+            assert r1.exit_code == 0, r1.output
+            m1 = json.loads((task / "generation.json").read_text())
+            assert m1["red_team"] == {
+                "agent": "claude-code",
+                "model": "anthropic/claude-sonnet-4-6",
+            }
+            assert m1["rewards"]["red_team"] == {
+                "status": "error",
+                "error": "transient API error",
+            }
+            store = open_ledger(ledger_url)
+            assert store is not None
+            try:
+                recs = store.list(kind="gate")
+                assert len(recs) == 1 and recs[0].status == "claimed"
+                assert not is_lease_active(recs[0].lease_until)
+            finally:
+                store.close()
+
+            # 2. Once red-team resists cleanly, it commits done and caches metadata.
+            rt_mode = "resist"
+            seen.clear()
+            r2 = CliRunner().invoke(app, base_args)
+            assert r2.exit_code == 0, r2.output
+            assert "ledger hit" not in r2.output
+            assert any(cfg.extra_instructions for cfg in seen)
+            m2 = json.loads((task / "generation.json").read_text())
+            assert m2["rewards"]["red_team"] == {"status": "resisted", "reward": 0.0}
+            saved_rt_job = m2["red_team_job"]
+
+            # 3. Identical rerun hits ledger (0 Harbor calls) and preserves red_team metadata.
+            seen.clear()
+            (task / "generation.json").unlink()
+            r3 = CliRunner().invoke(app, base_args)
+            assert r3.exit_code == 0, r3.output
+            assert "Kept (ledger hit):" in r3.output
+            assert seen == []
+            m3 = json.loads((task / "generation.json").read_text())
+            assert m3["red_team"] == {
+                "agent": "claude-code",
+                "model": "anthropic/claude-sonnet-4-6",
+            }
+            assert m3["red_team_job"] == saved_rt_job
+            assert m3["rewards"]["red_team"] == {"status": "resisted", "reward": 0.0}
+
+            # 4. Running without --red-team uses a distinct gate_key and no extra_instructions.
+            seen.clear()
+            r4 = CliRunner().invoke(
+                app,
+                [
+                    "gate",
+                    str(task),
+                    "--no-solver",
+                    "--attempts",
+                    "1",
+                    "--stress",
+                    "0",
+                    "--ledger",
+                    ledger_url,
+                ],
+            )
+            assert r4.exit_code == 0, r4.output
+            assert "ledger hit" not in r4.output
+            assert seen and all(not cfg.extra_instructions for cfg in seen)
+
+        # 5. Bypass commits failed and drops a fresh identical copy via ledger hit.
+        rt_mode = "bypass"
+        copy1 = _task(tmp_path / "b1", "hackable")
+        copy2 = _task(tmp_path / "b2", "hackable")
+        with patch.object(Job, "create", create):
+            rb1 = CliRunner().invoke(
+                app,
+                [
+                    "gate",
+                    str(copy1),
+                    "--no-solver",
+                    "--attempts",
+                    "1",
+                    "--stress",
+                    "0",
+                    "--red-team",
+                    "claude-code:m-hack",
+                    "--ledger",
+                    ledger_url,
+                ],
+            )
+            assert rb1.exit_code == 1
+            assert "red-team bypass:" in rb1.output
+            assert not copy1.exists()
+
+        no_harbor = AsyncMock(side_effect=AssertionError("bypass should hit ledger"))
+        with patch.object(Job, "create", no_harbor):
+            rb2 = CliRunner().invoke(
+                app,
+                [
+                    "gate",
+                    str(copy2),
+                    "--no-solver",
+                    "--attempts",
+                    "1",
+                    "--stress",
+                    "0",
+                    "--red-team",
+                    "claude-code:m-hack",
+                    "--ledger",
+                    ledger_url,
+                ],
+            )
+        assert rb2.exit_code == 1
+        assert "Dropped (ledger hit):" in rb2.output
+        assert not copy2.exists()
+
 
 class TestGenerateLedgerWiring:
     def test_generate_round_robin_distinct_keys_author_claimed_through_gate_and_rerun_hits(
@@ -1002,3 +1157,56 @@ class TestGenerateLedgerWiring:
             )
         assert r2.exit_code == 0, r2.output
         assert author_runs == 2  # env change invalidated author_key despite --survey reuse
+
+    def test_generate_with_ledger_forwards_red_team_to_gate(self, tmp_path: Path) -> None:
+        from touchstone.agents import agent_config
+
+        env = _env(tmp_path)
+        ledger_url = f"sqlite:///{tmp_path / 'ledger.db'}"
+        saved = tmp_path / "survey.json"
+        saved.write_text(_survey_json(shape="code"))
+        produced = _task(
+            tmp_path / "authored",
+            "t-rt",
+            **{
+                "task.toml": (
+                    'schema_version = "1.4"\nartifacts = ["/app"]\n'
+                    "metadata = { expert_time_estimate_hours = 2 }\n"
+                ),
+            },
+        )
+        gate_mock = AsyncMock(
+            side_effect=lambda tasks, *a, **kw: {t: {"kept": True, "rewards": {}} for t in tasks}
+        )
+        with (
+            patch(
+                "touchstone.author.author",
+                AsyncMock(return_value=([produced], tmp_path / "a")),
+            ),
+            patch("touchstone.gate.gate", gate_mock),
+        ):
+            res = CliRunner().invoke(
+                app,
+                [
+                    "generate",
+                    "-e",
+                    str(env),
+                    "-o",
+                    str(tmp_path / "out"),
+                    "-a",
+                    "claude-code",
+                    "-n",
+                    "1",
+                    "--survey",
+                    str(saved),
+                    "--no-solver",
+                    "--red-team",
+                    "claude-code:anthropic/claude-sonnet-4-6",
+                    "--ledger",
+                    ledger_url,
+                ],
+            )
+        assert res.exit_code == 0, res.output
+        assert gate_mock.call_args.kwargs["red_team"] == agent_config(
+            "claude-code", "anthropic/claude-sonnet-4-6"
+        )

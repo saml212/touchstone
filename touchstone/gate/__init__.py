@@ -27,6 +27,7 @@ from .probes import (
     WRONG_PROBE,
     _code_lines,
     _probe_mutants,
+    _probe_red_team,
     _stress,
     mutants,
 )
@@ -133,6 +134,19 @@ async def _run_probe_steps(
             await probe(probed, harness, card)
 
 
+async def _run_heavy_and_red_team(
+    ready: list[Path],
+    heavy: list[ProbeStep],
+    red_team: AgentConfig | None,
+    harness: Harness,
+    card: Scorecard,
+) -> dict[str, Any]:
+    await _run_probe_steps(ready, heavy, harness, card)
+    if red_team is None:
+        return {}
+    return await _probe_red_team(ready, red_team, harness, card)
+
+
 async def _run_controls(
     ready: list[Path], harness: Harness, card: Scorecard, attempts: int
 ) -> str | None:
@@ -220,6 +234,7 @@ async def _run_gate_direct(
     fast_kill_sec: float | None,
     probe_first: bool,
     keep_on_drop: bool,
+    red_team: AgentConfig | None = None,
 ) -> dict[Path, dict[str, Any]]:
     card = Scorecard(
         scores={t: {} for t in tasks},
@@ -228,8 +243,9 @@ async def _run_gate_direct(
     ready = card.passing(tasks)
     gate_job = await _run_controls(ready, harness, card, attempts)
     heavy = _heavy_probe_steps(attempts, stress, min_mutants)
+    red_team_meta: dict[str, Any] = {}
     if not probe_first:
-        await _run_probe_steps(ready, heavy, harness, card)
+        red_team_meta = await _run_heavy_and_red_team(ready, heavy, red_team, harness, card)
     solved = (
         await _filter_by_solver(
             tasks,
@@ -244,11 +260,12 @@ async def _run_gate_direct(
         else {}
     )
     if probe_first:
-        await _run_probe_steps(ready, heavy, harness, card)
+        red_team_meta = await _run_heavy_and_red_team(ready, heavy, red_team, harness, card)
     full_record = {
         **(record or {}),
         "gate_job": gate_job,
         "attempts": attempts,
+        **red_team_meta,
         **solved,
     }
     return _apply_gate_verdicts(
@@ -280,6 +297,7 @@ async def gate(
     fast_kill_sec: float | None = FAST_KILL_SEC,
     probe_first: bool = False,
     keep_on_drop: bool = False,
+    red_team: AgentConfig | None = None,
     backend: Backend | None = None,
     ledger: LedgerStore | None = None,
     owner: str | None = None,
@@ -291,13 +309,16 @@ async def gate(
     present) exits 0 and scores 0; the generic cheat attempt (cheat.sh) scores 0; no
     mutant (solution/mutants/*.sh, when present) scores above 0 and at least min_mutants
     run to the end; the alternate solution (solution/alternate.sh, when present) scores 1;
-    and the reference solution scores 1 on `stress` further runs. When a solver is given,
-    run it sequentially up to `solver_k` times, early-stopping and dropping any task that
-    passes 2/2 cleanly under `fast_kill_sec` seconds or exceeds
-    `floor(solver_k * max_pass_rate)` passes. With `probe_first`, run the solver before
-    mutants, alternate.sh, and stress so easy duds fail fast. With `keep_on_drop`, leave
-    dropped task directories on disk instead of deleting them (mutually exclusive with
-    `failed_dir`). Write generation.json for each kept task.
+    and the reference solution scores 1 on `stress` further runs. When `red_team` is
+    given, run that agent after the model-free probes with the adversarial prompt
+    appended and drop any task whose verifier scores above 0 (crashed or ungraded trials
+    are recorded without dropping the task). When a solver is given, run it sequentially
+    up to `solver_k` times, early-stopping and dropping any task that passes 2/2 cleanly
+    under `fast_kill_sec` seconds or exceeds `floor(solver_k * max_pass_rate)` passes.
+    With `probe_first`, run the solver before mutants, alternate.sh, stress, and red-team
+    so easy duds fail fast. With `keep_on_drop`, leave dropped task directories on disk
+    instead of deleting them (mutually exclusive with `failed_dir`). Write generation.json
+    for each kept task.
     """
     _check_gate_args(
         tasks,
@@ -327,6 +348,7 @@ async def gate(
             probe_first=probe_first,
             keep_on_drop=keep_on_drop,
             lint_rules=lint_rules,
+            red_team=red_team,
             record=dict(record or {}),
             backend=harness.active_backend(),
             ledger=ledger,
@@ -349,4 +371,5 @@ async def gate(
         fast_kill_sec=fast_kill_sec,
         probe_first=probe_first,
         keep_on_drop=keep_on_drop,
+        red_team=red_team,
     )

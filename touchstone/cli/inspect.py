@@ -81,6 +81,8 @@ def _format_check(key: str, value: Any) -> str:
         return f"mut={value.get('killed', 0)}/{total}"
     if key == "stress" and isinstance(value, dict):
         return f"stress={value.get('passed', 0)}/{value.get('runs', 0)}"
+    if key == "red_team" and isinstance(value, dict):
+        return f"rt={value.get('status', '?')}"
     return f"{key}={_format_num(value)}"
 
 
