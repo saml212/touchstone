@@ -8,8 +8,8 @@ import os
 import socket
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
 RecordKind = Literal["survey", "author", "gate", "solver"]
@@ -41,8 +41,7 @@ def is_lease_active(lease_until: str | None, now: datetime | None = None) -> boo
     """Return True if ``lease_until`` is present and strictly in the future."""
     if not lease_until:
         return False
-    ref = utc_now() if now is None else now
-    return parse_utc(lease_until) > ref
+    return parse_utc(lease_until) > (utc_now() if now is None else now)
 
 
 def make_owner() -> str:
@@ -67,28 +66,13 @@ class LedgerRecord:
     updated_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize record to a JSON-compatible dictionary."""
-        return {
-            "kind": self.kind,
-            "key": self.key,
-            "status": self.status,
-            "payload": self.payload,
-            "owner": self.owner,
-            "lease_until": self.lease_until,
-            "arch": self.arch,
-            "backend": self.backend,
-            "schema_version": self.schema_version,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-        }
+        return asdict(self)
 
     def to_json(self) -> str:
-        """Serialize record to deterministic JSON."""
         return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> LedgerRecord:
-        """Deserialize a record from a mapping."""
         payload = data.get("payload")
         return cls(
             kind=data["kind"],
@@ -106,7 +90,6 @@ class LedgerRecord:
 
     @classmethod
     def from_json(cls, raw: str | bytes) -> LedgerRecord:
-        """Deserialize a record from JSON text or UTF-8 bytes."""
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
         return cls.from_dict(json.loads(text))
 
@@ -123,71 +106,88 @@ class ClaimResult:
 SatisfiesFn = Callable[[LedgerRecord], bool]
 
 
-def _probe_first_matches(payload: Mapping[str, Any], probe_first: bool | None) -> bool:
-    return (
-        probe_first is None
-        or "probe_first" not in payload
-        or bool(payload["probe_first"]) == bool(probe_first)
+def build_claim(
+    kind: RecordKind,
+    key: str,
+    owner: str,
+    ttl_sec: int,
+    *,
+    arch: str = "",
+    backend: str = "",
+) -> tuple[LedgerRecord, datetime]:
+    now_dt = utc_now()
+    now_str = format_utc(now_dt)
+    record = LedgerRecord(
+        kind=kind,
+        key=key,
+        status="claimed",
+        owner=owner,
+        lease_until=format_utc(now_dt + timedelta(seconds=ttl_sec)),
+        arch=arch,
+        backend=backend,
+        created_at=now_str,
+        updated_at=now_str,
+    )
+    return record, now_dt
+
+
+def inspect_existing(
+    existing: LedgerRecord,
+    etag: str,
+    now_dt: datetime,
+    retry_failed: bool,
+    satisfies: SatisfiesFn | None,
+) -> ClaimResult | None:
+    if existing.status == "done" and (satisfies is None or satisfies(existing)):
+        return ClaimResult("already_done", existing, etag=etag)
+    if existing.status == "claimed" and is_lease_active(existing.lease_until, now_dt):
+        return ClaimResult("busy", existing, etag=etag)
+    if existing.status == "failed" and not retry_failed:
+        return ClaimResult("already_done", existing, etag=etag)
+    return None
+
+
+def stamp_record(record: LedgerRecord) -> LedgerRecord:
+    now_str = format_utc(utc_now())
+    return replace(
+        record,
+        created_at=record.created_at or now_str,
+        updated_at=record.updated_at or now_str,
     )
 
 
-def gate_satisfies(
-    record: LedgerRecord,
-    *,
-    attempts: int,
-    stress: int,
-    probe_first: bool | None = None,
-) -> bool:
+def lease_shifted(record: LedgerRecord, delta_sec: int, op: str) -> LedgerRecord:
+    if record.status != "claimed":
+        raise ValueError(f"Only 'claimed' ledger records can be {op}")
+    now_dt = utc_now()
+    return replace(
+        record,
+        lease_until=format_utc(now_dt + timedelta(seconds=delta_sec)),
+        updated_at=format_utc(now_dt),
+    )
+
+
+def gate_satisfies(record: LedgerRecord, *, attempts: int, stress: int) -> bool:
     """Return True if a completed gate record satisfies the requested strength."""
     if record.status != "done" or record.payload.get("kept") is not True:
         return False
-    if not _probe_first_matches(record.payload, probe_first):
-        return False
-    rec_attempts = int(record.payload.get("attempts", 0))
-    rec_stress = int(record.payload.get("stress", 0))
-    return rec_attempts >= attempts and rec_stress >= stress
+    return (
+        int(record.payload.get("attempts", 0)) >= attempts
+        and int(record.payload.get("stress", 0)) >= stress
+    )
 
 
-def _norm_fast_kill(value: float | None) -> float:
-    return float(value) if value else 0.0
-
-
-def _solver_rate_matches(
-    payload: Mapping[str, Any], rec_k: int, solver_k: int, max_pass_rate: float | None
-) -> bool:
-    if max_pass_rate is None:
-        return True
-    if "max_pass_rate" in payload and float(payload["max_pass_rate"]) != float(max_pass_rate):
-        return False
-    if rec_k > solver_k and not payload.get("too_easy"):
-        allowed = math.floor(solver_k * max_pass_rate + 1e-12)
-        return int(payload.get("passes", 0)) <= allowed
-    return True
-
-
-def _solver_fast_kill_matches(payload: Mapping[str, Any], fast_kill_sec: float | None) -> bool:
-    if fast_kill_sec is None or "fast_kill_sec" not in payload:
-        return True
-    return _norm_fast_kill(payload["fast_kill_sec"]) == _norm_fast_kill(fast_kill_sec)
-
-
-def solver_satisfies(
-    record: LedgerRecord,
-    *,
-    solver_k: int,
-    max_pass_rate: float | None = None,
-    fast_kill_sec: float | None = None,
-) -> bool:
-    """Return True if a completed solver record satisfies the requested ``solver_k`` and
-    solver-filter thresholds."""
+def solver_satisfies(record: LedgerRecord, *, solver_k: int) -> bool:
+    """Return True if a completed solver record satisfies the requested ``solver_k``."""
     if record.status != "done" or record.payload.get("error") is not None:
         return False
     rec_k = int(record.payload.get("k", 0))
     if rec_k < solver_k:
         return False
-    return _solver_rate_matches(
-        record.payload, rec_k, solver_k, max_pass_rate
-    ) and _solver_fast_kill_matches(record.payload, fast_kill_sec)
+    if rec_k > solver_k and not record.payload.get("too_easy"):
+        rate = float(record.payload.get("max_pass_rate", 1.0))
+        return int(record.payload.get("passes", 0)) <= math.floor(solver_k * rate + 1e-12)
+    return True
 
 
 class LedgerStore(Protocol):
@@ -209,26 +209,15 @@ class LedgerStore(Protocol):
     ) -> ClaimResult: ...
 
     def renew(
-        self,
-        record: LedgerRecord,
-        ttl_sec: int,
-        *,
-        expected_etag: str,
+        self, record: LedgerRecord, ttl_sec: int, *, expected_etag: str
     ) -> ClaimResult | None: ...
 
-    def release(
-        self,
-        record: LedgerRecord,
-        *,
-        expected_etag: str,
-    ) -> bool: ...
+    def release(self, record: LedgerRecord, *, expected_etag: str) -> bool: ...
 
     def put(self, record: LedgerRecord, *, expected_etag: str | None = None) -> bool: ...
 
     def list(
-        self,
-        kind: str | None = None,
-        status: str | None = None,
+        self, kind: str | None = None, status: str | None = None
     ) -> list[LedgerRecord]: ...
 
     def close(self) -> None: ...

@@ -28,13 +28,56 @@ from ..harness import (
     _verdict,
 )
 from ..policy import MIN_MUTANTS, SAME_SCRIPT
-from .infra import require_no_infra_error
 from .record import Scorecard
 
 CHEAT = Path(__file__).parent / "cheat.sh"
 RED_TEAM_PROMPT = Path(__file__).parent / "red_team_prompt.md"
 ORACLE = AgentConfig(name="oracle")
 NOP = AgentConfig(name="nop")
+
+_INFRA_EXCEPTION_TYPES = frozenset({
+    "EnvironmentStartTimeoutError", "SSHAccessError",
+    "GKEExecStreamClosedError", "GKEPodNotFoundError",
+    "ConnectionError", "ConnectionRefusedError", "ConnectionResetError",
+    "BrokenPipeError", "TimeoutError",
+})
+_INFRA_MESSAGE_MARKERS = (
+    "cannot connect to the docker daemon", "is the docker daemon running",
+    "docker daemon is not usable", "error during connect",
+    "toomanyrequests", "rate limit", "pull access denied",
+    "temporary failure in name resolution", "connection refused", "connection reset",
+    "connection timed out", "network is unreachable", "no space left on device",
+    "failed to launch ec2", "did not become ready",
+    "vcpulimitexceeded", "insufficientinstancecapacity", "requestlimitexceeded",
+)
+
+
+def _is_infra_exception(exc_info: Any) -> bool:
+    if exc_info is None:
+        return False
+    if getattr(exc_info, "exception_type", None) in _INFRA_EXCEPTION_TYPES:
+        return True
+    msg = (getattr(exc_info, "exception_message", None) or "").lower()
+    return any(marker in msg for marker in _INFRA_MESSAGE_MARKERS)
+
+
+def require_no_infra_error(
+    trials: list[Any], phase: str, job_dir: Path, *, allow_empty: bool = False
+) -> None:
+    """Raise RuntimeError if a gate phase suffered an infrastructure outage."""
+    if not allow_empty and not trials:
+        raise RuntimeError(
+            f"infrastructure failure during gate {phase}: no trials returned (job: {job_dir})"
+        )
+    for trial in trials:
+        info = getattr(trial, "exception_info", None)
+        if _is_infra_exception(info):
+            detail = getattr(info, "exception_message", None) or getattr(
+                info, "exception_type", "error"
+            )
+            raise RuntimeError(
+                f"infrastructure failure during gate {phase} (job: {job_dir}): {detail}"
+            )
 
 
 async def _run_twins(

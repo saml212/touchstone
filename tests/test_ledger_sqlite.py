@@ -230,7 +230,7 @@ def test_sqlite_renew_release_heartbeat_and_strength_upgrade(tmp_path: Path) -> 
             assert hb.renewals >= 2
             assert hb.lost is False
             assert hb.etag != hb_claim.etag
-            assert hb.renew_once(payload={"staged_task": "t-hb"}) is True
+            assert hb.renew_once() is True
         done = replace(hb.record, status="done", lease_until=None, payload={"task_name": "t-hb"})
         assert store.put(done, expected_etag=hb.etag) is True
 
@@ -326,16 +326,7 @@ def test_sqlite_renew_release_heartbeat_and_strength_upgrade(tmp_path: Path) -> 
         store.close()
 
 
-def test_gate_and_solver_satisfies_check_probe_first_max_pass_rate_and_fast_kill() -> None:
-    g_pf = LedgerRecord(
-        kind="gate",
-        key="k",
-        status="done",
-        payload={"kept": True, "attempts": 2, "stress": 5, "probe_first": True},
-    )
-    assert gate_satisfies(g_pf, attempts=2, stress=5, probe_first=True) is True
-    assert gate_satisfies(g_pf, attempts=2, stress=5, probe_first=False) is False
-
+def test_solver_satisfies_checks_pass_count_when_downgrading_k() -> None:
     s_rec = LedgerRecord(
         kind="solver",
         key="k",
@@ -345,17 +336,13 @@ def test_gate_and_solver_satisfies_check_probe_first_max_pass_rate_and_fast_kill
             "passes": 2,
             "too_easy": False,
             "max_pass_rate": 0.4,
-            "fast_kill_sec": 1500.0,
             "error": None,
         },
     )
-    # Exact match passes; differing rate or fast_kill fails.
-    assert solver_satisfies(s_rec, solver_k=5, max_pass_rate=0.4, fast_kill_sec=1500.0) is True
-    assert solver_satisfies(s_rec, solver_k=5, max_pass_rate=0.34, fast_kill_sec=1500.0) is False
-    assert solver_satisfies(s_rec, solver_k=5, max_pass_rate=0.4, fast_kill_sec=0) is False
+    assert solver_satisfies(s_rec, solver_k=5) is True
     # Smaller k=3 with max_pass_rate=0.4 allows floor(3*0.4)=1 pass, so 2 passes does not satisfy.
-    assert solver_satisfies(s_rec, solver_k=3, max_pass_rate=0.4, fast_kill_sec=1500.0) is False
+    assert solver_satisfies(s_rec, solver_k=3) is False
 
     # When passes <= floor(3*0.4)=1, k=5 strictly satisfies k=3.
     s_hard = replace(s_rec, payload={**s_rec.payload, "passes": 1})
-    assert solver_satisfies(s_hard, solver_k=3, max_pass_rate=0.4, fast_kill_sec=1500.0) is True
+    assert solver_satisfies(s_hard, solver_k=3) is True

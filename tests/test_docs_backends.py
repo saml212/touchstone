@@ -30,8 +30,6 @@ def test_documented_toml_examples_load_cleanly(tmp_path: Path) -> None:
         seen_backends.append(settings.backend)
         parsed_settings.append(settings)
     assert seen_backends == ["local", "ssh", "ssh", "ec2"]
-    assert parsed_settings[0].gate.solver_agent == "terminus-2"
-    assert parsed_settings[0].gate.solver_model == "deepseek/deepseek-v4-pro"
 
     ssh_ec2 = RemoteSSHBackend(parsed_settings[2].options_for("ssh"))
     assert ssh_ec2.host == "ubuntu@ec2-worker-1.example"

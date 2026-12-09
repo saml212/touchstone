@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlparse
 
-from touchstone.ledger.heartbeat import LeaseHeartbeat, commit_claim, release_claim
+from touchstone.ledger.heartbeat import LeaseHeartbeat
 from touchstone.ledger.keys import (
     author_key,
     canonical_job_key,
@@ -52,7 +52,6 @@ __all__ = [
     "SqliteLedgerStore",
     "author_key",
     "canonical_job_key",
-    "commit_claim",
     "file_sha256",
     "format_utc",
     "gate_key",
@@ -62,7 +61,6 @@ __all__ = [
     "open_ledger",
     "pack_hash",
     "parse_utc",
-    "release_claim",
     "solver_key",
     "solver_satisfies",
     "survey_key",
@@ -80,7 +78,7 @@ def _parse_s3_url(url: str) -> tuple[str, str]:
     return bucket, parsed.path.strip("/")
 
 
-def _resolve_ledger_args(
+def _resolve_args(
     url: str | None,
     aws_region: str | None,
     aws_profile: str | None,
@@ -112,15 +110,9 @@ def open_ledger(
     endpoint_url: str | None = None,
     s3_client: Any | None = None,
 ) -> LedgerStore | None:
-    """Open a ledger store from a URL (``'off'``, ``'sqlite:///path'``, ``'s3://bucket/prefix'``).
-
-    When ``url`` is ``None``, loads ``[ledger]`` from ``touchstone.settings``.
-    Returns ``None`` when the URL is ``'off'``.
-    """
-    resolved_url, region, profile, endpoint = _resolve_ledger_args(
-        url, aws_region, aws_profile, endpoint_url
-    )
-    cleaned = resolved_url.strip()
+    """Open a ledger store from ``'off'``, ``'sqlite:///path'``, or ``'s3://bucket/prefix'``."""
+    resolved, region, profile, endpoint = _resolve_args(url, aws_region, aws_profile, endpoint_url)
+    cleaned = resolved.strip()
     if cleaned.lower() == "off":
         return None
     if cleaned.startswith("sqlite:///"):
@@ -136,6 +128,6 @@ def open_ledger(
             client=s3_client,
         )
     raise ValueError(
-        f"Unsupported ledger URL {resolved_url!r}. "
+        f"Unsupported ledger URL {resolved!r}. "
         "Expected 'off', 'sqlite:///path', or 's3://bucket/prefix'."
     )

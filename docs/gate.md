@@ -62,11 +62,9 @@ reason.
      0) or `{"status": "ungraded"}`. When the task ledger is enabled, an errored or
      ungraded red-team run releases the gate claim rather than caching it as `done`, so a
      later run can re-test once the agent issue is fixed.
-9. **Solver.** There is no implicit default solver. Either configure one explicitly via
-   `--solver-agent` (plus `--solver-model` for named Harbor agents; aliases such as
-   `agy-host` and `module:Class` agents may omit the model), `[gate]` in
-   `touchstone.toml`, or `TOUCHSTONE_SOLVER_AGENT` / `TOUCHSTONE_SOLVER_MODEL`, or pass
-   `--no-solver` to skip.
+9. **Solver.** There is no implicit default solver. Either pass `--solver-agent`
+   (plus `--solver-model` for named Harbor agents; aliases such as `agy-host` and
+   `module:Class` agents may omit the model) or pass `--no-solver` to skip.
 
    When a solver is configured, Touchstone runs it sequentially one round at a time up to
    `--solver-k` times (default 3) and early-stops (dropping the task immediately) when

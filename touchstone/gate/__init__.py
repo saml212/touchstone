@@ -17,8 +17,7 @@ from ..harness import Harness, _exit_codes, _reward_runs, _trial_errors, _verdic
 from ..ledger import LedgerStore, make_owner
 from ..packs import Pack, load_pack
 from ..policy import ATTEMPTS, FAST_KILL_SEC, MAX_PASS_RATE, MIN_MUTANTS, SOLVER_K, overrides
-from .infra import require_no_infra_error
-from .ledger_gate import GateRunSpec, gate_with_ledger
+from .hook import GateHook, GateOptions, LedgerGateHook
 from .probes import (
     ALTERNATE_PROBE,
     CHEAT_PROBE,
@@ -30,6 +29,7 @@ from .probes import (
     _probe_red_team,
     _stress,
     mutants,
+    require_no_infra_error,
 )
 from .record import Scorecard, _apply_gate_verdicts
 from .solver import _filter_by_solver
@@ -217,65 +217,115 @@ def _check_gate_args(
     _check_failed_dir(tasks, failed_dir)
 
 
-async def _run_gate_direct(
-    tasks: list[Path],
-    loaded_pack: Pack | None,
-    lint_rules: Sequence[RuleSpec],
+async def _run_solver_stage(
+    batch: list[Path],
+    busy: dict[Path, str],
+    cfg: GateOptions,
     harness: Harness,
-    *,
-    record: dict[str, Any] | None,
-    attempts: int,
-    solver: AgentConfig | None,
-    solver_k: int,
-    stress: int,
-    failed_dir: Path | None,
-    min_mutants: int,
-    max_pass_rate: float,
-    fast_kill_sec: float | None,
-    probe_first: bool,
-    keep_on_drop: bool,
-    red_team: AgentConfig | None = None,
-) -> dict[Path, dict[str, Any]]:
-    card = Scorecard(
-        scores={t: {} for t in tasks},
-        reasons={t: _precheck_reasons(t, loaded_pack, lint_rules) for t in tasks},
-    )
-    ready = card.passing(tasks)
-    gate_job = await _run_controls(ready, harness, card, attempts)
-    heavy = _heavy_probe_steps(attempts, stress, min_mutants)
-    red_team_meta: dict[str, Any] = {}
-    if not probe_first:
-        red_team_meta = await _run_heavy_and_red_team(ready, heavy, red_team, harness, card)
-    solved = (
-        await _filter_by_solver(
-            tasks,
-            solver,
-            solver_k,
-            harness,
-            card,
-            max_pass_rate=max_pass_rate,
-            fast_kill_sec=fast_kill_sec,
-        )
-        if solver
-        else {}
-    )
-    if probe_first:
-        red_team_meta = await _run_heavy_and_red_team(ready, heavy, red_team, harness, card)
-    full_record = {
-        **(record or {}),
-        "gate_job": gate_job,
-        "attempts": attempts,
-        **red_team_meta,
-        **solved,
-    }
-    return _apply_gate_verdicts(
-        tasks,
+    card: Scorecard,
+    hook: GateHook,
+) -> tuple[dict[str, Any], dict[Path, str]]:
+    if cfg.solver is None:
+        return {}, {}
+    passing = [t for t in card.passing(batch) if t not in busy]
+    if not passing:
+        return {}, {}
+    need_solver, solver_busy, cached = hook.claim_solver(passing, card)
+    if not need_solver:
+        return cached, solver_busy
+    solved = await _filter_by_solver(
+        need_solver,
+        cfg.solver,
+        cfg.solver_k,
+        harness,
         card,
-        full_record,
-        failed_dir=failed_dir,
-        gate_policy=overrides(min_mutants=min_mutants),
-        keep_on_drop=keep_on_drop,
+        max_pass_rate=cfg.max_pass_rate,
+        fast_kill_sec=cfg.fast_kill_sec,
     )
+    hook.commit_solver(need_solver, card, solved)
+    return {**cached, **solved}, solver_busy
+
+
+async def _finish_heavy(
+    to_commit: list[Path],
+    to_probe: list[Path],
+    heavy: list[ProbeStep],
+    cfg: GateOptions,
+    harness: Harness,
+    card: Scorecard,
+    gate_job: str | None,
+    hook: GateHook,
+) -> dict[str, Any]:
+    rt_meta = await _run_heavy_and_red_team(to_probe, heavy, cfg.red_team, harness, card)
+    hook.commit_gate(to_commit, card, gate_job, rt_meta)
+    return rt_meta
+
+
+def _finalize_batch(
+    batch: list[Path],
+    cfg: GateOptions,
+    card: Scorecard,
+    meta: dict[str, Any],
+    all_busy: dict[Path, str],
+    hook: GateHook,
+) -> dict[Path, dict[str, Any]]:
+    non_busy = [t for t in batch if t not in all_busy]
+    verdicts = {
+        t: {"kept": False, "busy": True, "reason": reason, "job": ""}
+        for t, reason in all_busy.items()
+    }
+    if non_busy:
+        full_record = {**cfg.record, **meta}
+        verdicts.update(
+            _apply_gate_verdicts(
+                non_busy,
+                card,
+                full_record,
+                failed_dir=cfg.failed_dir,
+                gate_policy=overrides(min_mutants=cfg.min_mutants),
+                keep_on_drop=cfg.keep_on_drop,
+            )
+        )
+    return hook.annotate(verdicts, batch)
+
+
+async def _run_controls_stage(
+    active: list[Path], cfg: GateOptions, harness: Harness, card: Scorecard, meta: dict[str, Any]
+) -> tuple[list[Path], str | None]:
+    for task in active:
+        card.reasons[task] = _precheck_reasons(task, cfg.loaded_pack, cfg.lint_rules)
+    ready = card.passing(active)
+    gate_job = await _run_controls(ready, harness, card, cfg.attempts)
+    if active:
+        meta.update({"gate_job": gate_job, "attempts": cfg.attempts})
+    return ready, gate_job
+
+
+async def _gate_batch(
+    batch: list[Path], cfg: GateOptions, harness: Harness, hook: GateHook
+) -> dict[Path, dict[str, Any]]:
+    card = Scorecard(scores={t: {} for t in batch}, reasons={t: [] for t in batch})
+    try:
+        active, busy, meta = hook.claim_gate(batch, card)
+        ready, gate_job = await _run_controls_stage(active, cfg, harness, card, meta)
+        heavy = _heavy_probe_steps(cfg.attempts, cfg.stress, cfg.min_mutants)
+        if not cfg.probe_first:
+            meta.update(
+                await _finish_heavy(active, ready, heavy, cfg, harness, card, gate_job, hook)
+            )
+        else:
+            hook.commit_gate([t for t in active if card.reasons[t]], card, gate_job, {})
+        solved, solver_busy = await _run_solver_stage(batch, busy, cfg, harness, card, hook)
+        meta.update(solved)
+        if cfg.probe_first:
+            hook.release_gate([t for t in active if card.reasons[t] or t in solver_busy])
+            survivors = [t for t in card.passing(active) if t not in solver_busy]
+            meta.update(
+                await _finish_heavy(survivors, survivors, heavy, cfg, harness, card, gate_job, hook)
+            )
+    finally:
+        hook.release_all()
+    return _finalize_batch(batch, cfg, card, meta, {**busy, **solver_busy}, hook)
 
 
 async def gate(
@@ -334,37 +384,14 @@ async def gate(
     loaded_pack = load_pack(pack) if pack is not None else None
     lint_rules = tuple(loaded_pack.load_lint_rules()) if loaded_pack is not None else ()
     harness = Harness(env_type, jobs_dir, quiet, concurrent, backend=backend)
-    if ledger is not None:
-        spec = GateRunSpec(
-            attempts=attempts,
-            solver=solver,
-            solver_k=solver_k,
-            stress=stress,
-            pack=pack,
-            failed_dir=failed_dir,
-            min_mutants=min_mutants,
-            max_pass_rate=max_pass_rate,
-            fast_kill_sec=fast_kill_sec,
-            probe_first=probe_first,
-            keep_on_drop=keep_on_drop,
-            lint_rules=lint_rules,
-            red_team=red_team,
-            record=dict(record or {}),
-            backend=harness.active_backend(),
-            ledger=ledger,
-            owner=owner or make_owner(),
-        )
-        return await gate_with_ledger(tasks, spec, loaded_pack, harness)
-    return await _run_gate_direct(
-        tasks,
-        loaded_pack,
-        lint_rules,
-        harness,
-        record=record,
+    cfg = GateOptions(
         attempts=attempts,
         solver=solver,
         solver_k=solver_k,
         stress=stress,
+        pack=pack,
+        loaded_pack=loaded_pack,
+        lint_rules=lint_rules,
         failed_dir=failed_dir,
         min_mutants=min_mutants,
         max_pass_rate=max_pass_rate,
@@ -372,4 +399,14 @@ async def gate(
         probe_first=probe_first,
         keep_on_drop=keep_on_drop,
         red_team=red_team,
+        record=dict(record or {}),
     )
+    hook: GateHook = (
+        LedgerGateHook(ledger, harness.active_backend(), owner or make_owner(), cfg)
+        if ledger is not None
+        else GateHook()
+    )
+    verdicts: dict[Path, dict[str, Any]] = {}
+    for batch in hook.batches(tasks):
+        verdicts.update(await _gate_batch(batch, cfg, harness, hook))
+    return verdicts
