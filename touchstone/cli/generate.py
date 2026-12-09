@@ -54,6 +54,13 @@ NoSolver = Annotated[
     bool,
     Option("--no-solver", help="Skip the cheap-solver filter (no model calls)."),
 ]
+Pack = Annotated[
+    Path | None,
+    Option(
+        "--pack",
+        help="Pack directory; tests/ copies of its tools/ libraries must match.",
+    ),
+]
 
 
 def _solver(skip: bool, agent: str, model: str | None) -> AgentConfig | None:
@@ -137,6 +144,7 @@ async def _run_generate(
     solver_k: int = gen.SOLVER_K,
     survey_file: Path | None = None,
     stress: int = gen.STRESS,
+    pack: Path | None = None,
 ) -> None:
     if survey_file is not None:
         plan, survey_job = gen.load_survey(survey_file), survey_file
@@ -175,6 +183,7 @@ async def _run_generate(
             solver,
             solver_k,
             stress,
+            pack=pack,
         )
     )
 
@@ -235,6 +244,7 @@ def generate(
             help="A survey.json from an earlier run to reuse instead of surveying again.",
         ),
     ] = None,
+    pack: Pack = None,
 ) -> None:
     """Survey ENV, author one task per job in a privileged copy of it, fence, then gate."""
     try:
@@ -255,6 +265,7 @@ def generate(
                 solver_k,
                 survey_file,
                 stress,
+                pack,
             )
         )
     except (OSError, ValueError, RuntimeError, ValidationError) as e:
@@ -284,10 +295,7 @@ def gate(
     solver_k: SolverK = gen.SOLVER_K,
     no_solver: NoSolver = False,
     stress: Stress = gen.STRESS,
-    pack: Annotated[
-        Path | None,
-        Option("--pack", help="Pack directory; tests/ copies of its tools/ libraries must match."),
-    ] = None,
+    pack: Pack = None,
 ) -> None:
     """Keep each task only if, in every run, oracle scores 1, nop scores 0, the wrong
     attempt and every mutant exit 0 and score 0, the generic cheat scores 0, the

@@ -1829,6 +1829,43 @@ class TestGenerateWiring:
         assert all(a.split("\n")[1] == f"Shape: {shape}" for a in addenda)
         assert gate.call_args.args[4]["survey"] == plan
         assert gate.call_args.args[7:] == (g.SOLVER, g.SOLVER_K, g.STRESS)
+        assert gate.call_args.kwargs["pack"] is None
+
+    def test_generate_passes_pack_to_gate(self, tmp_path):
+        env = _env(tmp_path)
+        plan = g.check_survey(json.loads(_survey_json(shape="code")))
+        task = _task(tmp_path / "out", "job-0")
+        pack = tmp_path / "pack"
+        pack.mkdir()
+        gate = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
+        with (
+            patch(
+                "touchstone.generate.generator.survey",
+                AsyncMock(return_value=(plan, tmp_path / "s")),
+            ),
+            patch(
+                "touchstone.generate.generator.author",
+                AsyncMock(return_value=([task], tmp_path / "j")),
+            ),
+            patch("touchstone.generate.generator.fence"),
+            patch("touchstone.generate.generator.gate", gate),
+        ):
+            result = CliRunner().invoke(
+                app,
+                [
+                    "generate",
+                    "-e",
+                    str(env),
+                    "-o",
+                    str(tmp_path / "out2"),
+                    "-a",
+                    "x",
+                    "--pack",
+                    str(pack),
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        assert gate.call_args.kwargs["pack"] == pack
 
 
 class TestSurveyReuse:
