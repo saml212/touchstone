@@ -56,7 +56,7 @@ Verify tasks and keep only those that pass every gate rule (see docs/gate.md).
 \b
 Keep rules (every applicable check must pass):
   - Pre-checks (local, before any container): vendored --pack libraries match
-    tools/<name>.sha256, any --pack lint rules (lint/ or lint.py) report no
+    tools/<name>.sha256, any --pack lint rules (lint/) report no
     findings, solution/solve.sh exists and is non-empty, and
     solution/wrong.sh (if present) is non-empty.
   - Controls (--attempts runs): oracle exits 0 and scores 1, nop scores 0,
@@ -67,17 +67,14 @@ Keep rules (every applicable check must pass):
     --min-mutants (default 8) run to the end and score 0.
   - Alternate (solution/alternate.sh, if present): distinct, exits 0, scores 1.
   - Stress (--stress runs, CLI default 10): reference scores 1 every run.
-  - Red-team (opt-in --red-team AGENT[:MODEL]): runs after model-free probes
-    with an adversarial prompt; any task it passes (> 0) is dropped. Crashed
-    or ungraded trials are recorded without dropping the task.
   - Solver (explicit --solver-agent, or --no-solver): runs sequentially up to
     --solver-k times, early-stopping on 2/2 clean passes under --fast-kill-sec
     (default 1500s) or passes exceeding floor(solver_k * --max-pass-rate)
     (default 0.34); fails closed on errors.
 
-With --probe-first, the solver runs before mutants, alternate.sh, stress, and
-red-team. Failed task directories are deleted unless --keep-on-drop or
---failed-dir DIR is given (pass at most one).
+With --probe-first, the solver runs before mutants, alternate.sh, and stress.
+Failed task directories are deleted unless --keep-on-drop or --failed-dir DIR
+is given (pass at most one).
 """
 
 
@@ -178,7 +175,6 @@ class GenerateOptions:
     pack: Path | None = None
     probe_first: bool = False
     keep_on_drop: bool = False
-    red_team: AgentConfig | None = None
     no_gate: bool = False
     failed_dir: Path | None = None
     min_mutants: int = policy.MIN_MUTANTS
@@ -448,7 +444,7 @@ async def _author_fence_gate(
         pack=opts.pack, failed_dir=opts.failed_dir, min_mutants=opts.min_mutants,
         max_pass_rate=opts.max_pass_rate, fast_kill_sec=opts.fast_kill_sec,
         probe_first=opts.probe_first, keep_on_drop=opts.keep_on_drop,
-        red_team=opts.red_team, backend=rt.backend,
+        backend=rt.backend,
         ledger=hook.ledger, owner=hook.owner,
     )
     for task, verdict in verdicts.items():
@@ -561,7 +557,6 @@ def generate(
     pack: _cli.PackOption = None,
     probe_first: _cli.ProbeFirstOption = False,
     keep_on_drop: _cli.KeepOnDropOption = False,
-    red_team: _cli.RedTeamOption = None,
     no_gate: Annotated[
         bool,
         Option("--no-gate", help="Stop after collect and fence without running the gate."),
@@ -583,7 +578,6 @@ def generate(
     try:
         _cli.validate_drop_disposition(failed_dir, keep_on_drop)
         solver = None if no_gate else _cli.resolve_solver(no_solver, solver_agent, solver_model)
-        red_team_cfg = _cli.resolve_red_team(red_team)
         opts = GenerateOptions(
             env=env, out=out, agent=agent, model=model, src=src, n=n,
             env_type=env_type, jobs_dir=jobs_dir, quiet=quiet, concurrent=concurrent,
@@ -591,7 +585,7 @@ def generate(
             max_pass_rate=max_pass_rate, fast_kill_sec=fast_kill_sec,
             survey_file=survey_file, stress=stress, pack=pack,
             probe_first=probe_first, keep_on_drop=keep_on_drop,
-            red_team=red_team_cfg, no_gate=no_gate, failed_dir=failed_dir,
+            no_gate=no_gate, failed_dir=failed_dir,
             min_mutants=min_mutants, max_words=max_words,
             backend=backend, ledger=ledger, no_ledger=no_ledger,
         )
@@ -623,7 +617,6 @@ def gate(
     pack: _cli.PackOption = None,
     probe_first: _cli.ProbeFirstOption = False,
     keep_on_drop: _cli.KeepOnDropOption = False,
-    red_team: _cli.RedTeamOption = None,
     failed_dir: _cli.FailedDirOption = None,
     min_mutants: _cli.MinMutantsOption = policy.MIN_MUTANTS,
     ledger: _cli.LedgerOption = None,
@@ -632,7 +625,6 @@ def gate(
     try:
         _cli.validate_drop_disposition(failed_dir, keep_on_drop)
         solver = _cli.resolve_solver(no_solver, solver_agent, solver_model)
-        red_team_cfg = _cli.resolve_red_team(red_team)
         settings = _cli.load_cli_settings(
             backend=backend, env_type=env_type, ledger=ledger, no_ledger=no_ledger
         )
@@ -647,7 +639,7 @@ def gate(
                     solver_k=solver_k, stress=stress, pack=pack, failed_dir=failed_dir,
                     min_mutants=min_mutants, max_pass_rate=max_pass_rate,
                     fast_kill_sec=fast_kill_sec, probe_first=probe_first,
-                    keep_on_drop=keep_on_drop, red_team=red_team_cfg,
+                    keep_on_drop=keep_on_drop,
                     backend=active_backend, ledger=active_ledger,
                 )
             )

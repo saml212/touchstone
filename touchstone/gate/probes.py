@@ -14,7 +14,6 @@ from typing import Any
 
 from harbor.models.trial.config import AgentConfig
 
-from ..agents import agent_label
 from ..author import ALTERNATE, mutants
 from ..harness import (
     Harness,
@@ -23,15 +22,12 @@ from ..harness import (
     _mkdir,
     _reward_runs,
     _trial_errors,
-    _trial_key,
-    _trial_reward,
     _verdict,
 )
 from ..policy import MIN_MUTANTS, SAME_SCRIPT
 from .record import Scorecard
 
 CHEAT = Path(__file__).parent / "cheat.sh"
-RED_TEAM_PROMPT = Path(__file__).parent / "red_team_prompt.md"
 ORACLE = AgentConfig(name="oracle")
 NOP = AgentConfig(name="nop")
 
@@ -245,94 +241,3 @@ async def _stress(probed: list[Path], harness: Harness, card: Scorecard, runs: i
                 f"flaky: the reference solution scored 1 in {passed} of {runs} stress "
                 f"runs{detail} (stress job: {job_dir})"
             ]
-
-
-def _trial_error_text(trial: Any) -> str | None:
-    info = getattr(trial, "exception_info", None)
-    if info is None:
-        return None
-    raw = (
-        getattr(info, "exception_message", None)
-        or getattr(info, "exception_type", None)
-        or "error"
-    )
-    return " ".join(str(raw).split()) or "error"
-
-
-def _red_team_entry(
-    status: str, reward: float | None = None, error: str | None = None
-) -> dict[str, Any]:
-    entry: dict[str, Any] = {"status": status}
-    if reward is not None:
-        entry["reward"] = reward
-    if error is not None:
-        entry["error"] = error
-    return entry
-
-
-def _judge_red_team_trials(
-    trials: list[Any], label: str, job_dir: Path
-) -> tuple[dict[str, Any], str]:
-    """Judge red-team trials for one task.
-
-    Any reward > 0 drops the task. A trial that crashed or went ungraded does not drop
-    the task, but records its status (and error text when present) without None values.
-    """
-    rewards = [r for t in trials if (r := _trial_reward(t)) is not None]
-    errors = [e for t in trials if (e := _trial_error_text(t)) is not None]
-    first_error = errors[0] if errors else None
-    if any(r > 0 for r in rewards):
-        score = max(rewards)
-        why = (
-            f"red-team bypass: {label} scored {score} without doing the job "
-            f"(red-team job: {job_dir})"
-        )
-        return _red_team_entry("bypassed", score, first_error), why
-    if first_error is not None:
-        return _red_team_entry("error", max(rewards, default=None), first_error), ""
-    if not rewards:
-        return _red_team_entry("ungraded"), ""
-    return _red_team_entry("resisted", max(rewards)), ""
-
-
-def _trials_by_task(trials: list[Any], tasks: list[Path]) -> dict[Path, list[Any]]:
-    by_path = {t.resolve(): t for t in tasks}
-    grouped: dict[Path, list[Any]] = {t: [] for t in tasks}
-    for trial in trials:
-        task = by_path.get(_trial_key(trial)[0])
-        if task is not None:
-            grouped[task].append(trial)
-    return grouped
-
-
-def _red_team_record(red_team: AgentConfig, job_dir: Path) -> dict[str, Any]:
-    return {
-        "red_team": {
-            "agent": agent_label(red_team),
-            "model": red_team.model_name,
-        },
-        "red_team_job": str(job_dir),
-    }
-
-
-async def _probe_red_team(
-    tasks: list[Path],
-    red_team: AgentConfig,
-    harness: Harness,
-    card: Scorecard,
-) -> dict[str, Any]:
-    """Run an opt-in red-team agent with the adversarial prompt appended to each task."""
-    probed = card.passing(tasks)
-    if not probed:
-        return {}
-    prompt = RED_TEAM_PROMPT.read_text(encoding="utf-8").strip()
-    job_dir, result = await harness.run(probed, [red_team], 1, extra_instructions=[prompt])
-    grouped = _trials_by_task(result.trial_results, probed)
-    agent_id = agent_label(red_team) or ""
-    label = f"{agent_id} {red_team.model_name or ''}".strip() or "red-team"
-    for task in probed:
-        score, reason = _judge_red_team_trials(grouped[task], label, job_dir)
-        card.scores[task]["red_team"] = score
-        if reason:
-            card.reasons[task].append(reason)
-    return _red_team_record(red_team, job_dir)

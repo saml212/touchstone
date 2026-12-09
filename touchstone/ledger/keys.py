@@ -104,7 +104,7 @@ def _opt_tree(path: Path) -> str:
 
 
 def pack_hash(pack: Path | None) -> str:
-    """Hash gate-relevant pack inputs (``tools/*.sha256`` pins and ``lint`` rules), or ``""``."""
+    """Hash gate-relevant pack inputs (``tools/*.sha256`` pins and ``lint/`` rules), or ``""``."""
     if pack is None:
         return ""
     pack_dir = Path(pack)
@@ -114,12 +114,10 @@ def pack_hash(pack: Path | None) -> str:
         if tools.is_dir()
         else []
     )
-    lint_dir_hash, lint_file_hash = _opt_tree(pack_dir / "lint"), _opt_file(pack_dir / "lint.py")
-    if not pins and not lint_dir_hash and not lint_file_hash:
+    lint_dir_hash = _opt_tree(pack_dir / "lint")
+    if not pins and not lint_dir_hash:
         return ""
-    return _hash_obj(
-        {"v": 1, "pins": pins, "lint_dir_hash": lint_dir_hash, "lint_file_hash": lint_file_hash}
-    )
+    return _hash_obj({"v": 1, "pins": pins, "lint_dir_hash": lint_dir_hash})
 
 
 def canonical_job_key(job: Mapping[str, Any]) -> tuple[str, ...]:
@@ -191,14 +189,9 @@ def gate_key(
     arch: str,
     cheat: Path,
     pack: Path | None = None,
-    red_team: bool = False,
-    red_team_agent: str = "",
-    red_team_model: str = "",
-    red_team_prompt: Path | None = None,
     thresholds: Mapping[str, Any] | None = None,
 ) -> str:
     """Content key for a model-free gate record."""
-    rt = bool(red_team)
     return _hash_obj(
         {
             "v": 1,
@@ -207,10 +200,6 @@ def gate_key(
             "arch": arch,
             "cheat_hash": file_sha256(cheat),
             "pack_hash": pack_hash(pack),
-            "red_team": rt,
-            "red_team_agent": red_team_agent if rt else "",
-            "red_team_model": red_team_model if rt else "",
-            "red_team_prompt_hash": file_sha256(red_team_prompt) if rt and red_team_prompt else "",
             "thresholds": dict(thresholds) if thresholds else {},
         }
     )
