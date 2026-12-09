@@ -102,9 +102,12 @@ class TestFence:
         assert not (task / "tests" / "Dockerfile").exists()
 
     def test_refuses_an_instruction_that_spells_out_a_checklist(self, tmp_path):
+        assert MAX_WORDS == 450
         long = " ".join(["word"] * (MAX_WORDS + 1))
         task = _task(tmp_path, "t", **{"instruction.md": long})
-        with pytest.raises(ValueError, match=f"121 words; a request is at most {MAX_WORDS}"):
+        with pytest.raises(
+            ValueError, match=f"{MAX_WORDS + 1} words; a request is at most {MAX_WORDS}"
+        ):
             fence(task, [], True)
         assert not (task / "tests" / "Dockerfile").exists()
 

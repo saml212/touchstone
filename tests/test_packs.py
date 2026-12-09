@@ -300,6 +300,7 @@ class TestPackCliGenerate:
                     "claude-code",
                     "-n",
                     "1",
+                    "--no-solver",
                 ],
             )
         assert res.exit_code == 0, res.output
@@ -332,6 +333,7 @@ class TestPackCliGenerate:
                     str(tmp_path / "out"),
                     "-a",
                     "claude-code",
+                    "--no-solver",
                 ],
             )
         assert res.exit_code == 1
@@ -342,7 +344,7 @@ class TestPackCliGenerate:
 
     def test_generate_fails_when_neither_env_nor_pack_environment_is_given(self, tmp_path):
         res1 = CliRunner().invoke(
-            app, ["generate", "-o", str(tmp_path / "out"), "-a", "claude-code"]
+            app, ["generate", "-o", str(tmp_path / "out"), "-a", "claude-code", "--no-solver"]
         )
         assert res1.exit_code == 1
         assert "-e/--env" in res1.output
@@ -358,6 +360,7 @@ class TestPackCliGenerate:
                 str(tmp_path / "out"),
                 "-a",
                 "claude-code",
+                "--no-solver",
             ],
         )
         assert res2.exit_code == 1

@@ -3,6 +3,7 @@
 """Fake tasks, trials and Harbor jobs shared by the pipeline tests."""
 
 import json
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
@@ -37,11 +38,27 @@ def _task(root: Path, name: str, **files: str) -> Path:
 
 
 def _trial(
-    task: str | Path, agent: str, reward: float | None, error: str | None = None,
-    *, task_name: str | None = None, trial_dir: Path | None = None,
+    task: str | Path,
+    agent: str,
+    reward: float | None,
+    error: str | None = None,
+    *,
+    task_name: str | None = None,
+    trial_dir: Path | None = None,
+    duration_sec: float | None = None,
+    timing_field: str = "agent_execution",
 ):
     path = Path(task)
     trial_name = f"{path.name}__{agent}"
+    timing: dict[str, object] = {}
+    if duration_sec is not None:
+        t0 = datetime(2026, 12, 8, 12, 0, 0)
+        t1 = t0 + timedelta(seconds=duration_sec)
+        if timing_field == "agent_execution":
+            timing["agent_execution"] = NS(started_at=t0, finished_at=t1)
+        else:
+            timing["started_at"] = t0
+            timing["finished_at"] = t1
     return NS(
         task_name=task_name or path.name,
         trial_name=trial_name,
@@ -49,6 +66,7 @@ def _trial(
         config=NS(task=NS(path=path), agent=NS(name=agent)),
         verifier_result=None if reward is None else NS(rewards={"reward": reward}),
         exception_info=None if error is None else NS(exception_message=error),
+        **timing,
     )
 
 
@@ -64,8 +82,20 @@ def _job(tmp_path: Path, trials):
 
 
 def _solver_create(tmp_path, controls, solver_runs, seen):
-    """A fake Job.create: the oracle/nop job returns `controls`; the solver job
-    returns one trial per reward in solver_runs[task name]."""
+    """A fake Job.create: the oracle/nop job returns `controls`; each sequential solver
+    round pops the next entry from solver_runs[task name] (a reward, a (reward, error)
+    pair, a (reward, error, duration_sec) triple, or a prebuilt trial; 'missing' skips)."""
+    queues = {name: list(entries) for name, entries in solver_runs.items()}
+
+    def _make_trial(path, agent_name, entry):
+        if isinstance(entry, NS):
+            return entry
+        if isinstance(entry, tuple):
+            reward = entry[0]
+            error = entry[1] if len(entry) > 1 else None
+            dur = entry[2] if len(entry) > 2 else None
+            return _trial(path, agent_name, reward, error, duration_sec=dur)
+        return _trial(path, agent_name, entry)
 
     async def create(config):
         seen.append(config)
@@ -73,12 +103,15 @@ def _solver_create(tmp_path, controls, solver_runs, seen):
         if agent.name in ("oracle", "nop"):
             trials = controls * config.n_samples
         else:
-            trials = [
-                _trial(t.path, agent.name, r)
-                for t in config.tasks
-                for r in solver_runs[t.path.name]
-            ]
-        job_dir = tmp_path / "jobs" / agent.name
+            trials = []
+            for t in config.tasks:
+                q = queues.get(t.path.name, [])
+                if not q:
+                    continue
+                entry = q.pop(0)
+                if entry != "missing":
+                    trials.append(_make_trial(t.path, agent.name, entry))
+        job_dir = tmp_path / "jobs" / (agent.name or "solver")
         return NS(job_dir=job_dir, run=AsyncMock(return_value=NS(trial_results=trials)))
 
     return create
@@ -126,13 +159,15 @@ def _battery(n: int = 10, **more: str) -> dict[str, str]:
 
 def _alias_solver_create(tmp_path, controls, rewards):
     """Like _solver_create, for a solver named only by import path (an alias)."""
+    remaining = list(rewards)
 
     async def create(config):
         agent = config.agents[0]
         if agent.name in ("oracle", "nop"):
             trials = controls * config.n_samples
         else:
-            trials = [_trial(t.path, agent.name, r) for t in config.tasks for r in rewards]
+            reward = remaining.pop(0)
+            trials = [_trial(t.path, agent.name, reward) for t in config.tasks]
         job_dir = tmp_path / "jobs" / (agent.name or "solver")
         return NS(job_dir=job_dir, run=AsyncMock(return_value=NS(trial_results=trials)))
 

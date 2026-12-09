@@ -34,14 +34,19 @@ from .common import (
     EnvOption,
     EnvTypeOption,
     FailedDirOption,
+    FastKillSec,
     FromOption,
+    GateConcurrentOption,
     JobsDirOption,
+    KeepOnDropOption,
     LedgerOption,
+    MaxPassRate,
     MinMutantsOption,
     ModelOption,
     NoLedgerOption,
     NoSolver,
     PackOption,
+    ProbeFirstOption,
     QuietOption,
     SolverAgent,
     SolverK,
@@ -53,6 +58,7 @@ from .common import (
     open_settings_ledger,
     prepare_backend,
     resolve_solver,
+    validate_drop_disposition,
 )
 from .ledger_generate import run_generate_with_ledger
 
@@ -66,18 +72,25 @@ Verify tasks and keep only those that pass every gate rule (see docs/gate.md).
 
 \b
 Keep rules (every applicable check must pass):
-  - Controls (--attempts runs): oracle=1, nop=0, nothing raises.
-  - Pack pins (--pack): tests/<name> matches tools/<name>.sha256 if vendored.
+  - Pre-checks (local, before any container): vendored --pack libraries match
+    tools/<name>.sha256, solution/solve.sh exists and is non-empty, and
+    solution/wrong.sh (if present) is non-empty.
+  - Controls (--attempts runs): oracle exits 0 and scores 1, nop scores 0,
+    nothing raises.
   - Wrong attempt (solution/wrong.sh, if present): exits 0 and scores 0.
   - Generic cheat (cheat.sh): scores 0.
   - Mutants (solution/mutants/*.sh, if present): none > 0, and at least
     --min-mutants (default 8) run to the end and score 0.
-  - Alternate (solution/alternate.sh, if present): distinct and scores 1.
+  - Alternate (solution/alternate.sh, if present): distinct, exits 0, scores 1.
   - Stress (--stress runs, CLI default 10): reference scores 1 every run.
-  - Solver (unless --no-solver): does not pass all --solver-k runs; fails
-    closed if no solver trial reaches grading.
+  - Solver (explicit --solver-agent / [gate] / TOUCHSTONE_SOLVER_AGENT, or
+    --no-solver): runs sequentially up to --solver-k times, early-stopping on
+    2/2 clean passes under --fast-kill-sec (default 1500s) or passes exceeding
+    floor(solver_k * --max-pass-rate) (default 0.34); fails closed on errors.
 
-Failed task directories are deleted unless --failed-dir DIR is given.
+With --probe-first, the solver runs before mutants, alternate.sh, and stress.
+Failed task directories are deleted unless --keep-on-drop or --failed-dir DIR
+is given (pass at most one).
 """
 
 
@@ -96,11 +109,12 @@ def _format_verdict(task: Path, verdict: dict[str, Any]) -> str:
         return f"[blue]Kept{note}:[/blue] {task}"
     if verdict.get("busy"):
         return f"[yellow]Skipped (busy):[/yellow] {task.name}: {verdict['reason']}"
-    moved = f"; moved to {verdict['moved_to']}" if verdict.get("moved_to") else ""
-    return (
-        f"[red]Dropped{note}:[/red] {task.name}: {verdict['reason']} "
-        f"(job: {verdict['job']}{moved})"
-    )
+    details = [
+        *(f"job: {verdict['job']}" for _ in (1,) if verdict.get("job")),
+        *(f"moved to {verdict['moved_to']}" for _ in (1,) if verdict.get("moved_to")),
+    ]
+    suffix = f" ({'; '.join(details)})" if details else ""
+    return f"[red]Dropped{note}:[/red] {task.name}: {verdict['reason']}{suffix}"
 
 
 def _report(verdicts: dict[Path, dict[str, Any]]) -> None:
@@ -144,9 +158,13 @@ class GenerateOptions:
     attempts: int = policy.ATTEMPTS
     solver: AgentConfig | None = None
     solver_k: int = policy.SOLVER_K
+    max_pass_rate: float = policy.MAX_PASS_RATE
+    fast_kill_sec: float | None = policy.FAST_KILL_SEC
     survey_file: Path | None = None
     stress: int = policy.STRESS
     pack: Path | None = None
+    probe_first: bool = False
+    keep_on_drop: bool = False
     no_gate: bool = False
     failed_dir: Path | None = None
     min_mutants: int = policy.MIN_MUTANTS
@@ -156,7 +174,11 @@ class GenerateOptions:
     no_ledger: bool = False
 
 
-def _dispose_fenced_failure(task: Path, failed_dir: Path | None) -> str:
+def _dispose_fenced_failure(
+    task: Path, failed_dir: Path | None, keep_on_drop: bool = False
+) -> str:
+    if keep_on_drop:
+        return ""
     if failed_dir is None:
         shutil.rmtree(task)
         return ""
@@ -175,7 +197,11 @@ def _collect_and_fence_one(
         _fence.fence(task, internals, is_service, max_words=opts.max_words)
         return task
     except ValueError as e:
-        moved = _dispose_fenced_failure(task, opts.failed_dir) if task is not None else ""
+        moved = (
+            _dispose_fenced_failure(task, opts.failed_dir, opts.keep_on_drop)
+            if task is not None
+            else ""
+        )
         console.print(f"[red]Dropped:[/red] {one.name}: {e}{moved}")
         return None
 
@@ -281,12 +307,17 @@ async def _run_generate_direct(
         pack=opts.pack,
         failed_dir=opts.failed_dir,
         min_mutants=opts.min_mutants,
+        max_pass_rate=opts.max_pass_rate,
+        fast_kill_sec=opts.fast_kill_sec,
+        probe_first=opts.probe_first,
+        keep_on_drop=opts.keep_on_drop,
         backend=active_backend,
     )
     _report(verdicts)
 
 
 async def _run_generate(opts: GenerateOptions) -> None:
+    validate_drop_disposition(opts.failed_dir, opts.keep_on_drop)
     loaded_pack = load_pack(opts.pack) if opts.pack is not None else None
     resolved_env = resolve_env(opts.env, loaded_pack)
     settings = load_cli_settings(
@@ -330,6 +361,8 @@ def generate(
     solver_agent: SolverAgent = None,
     solver_model: SolverModel = None,
     solver_k: SolverK = policy.SOLVER_K,
+    max_pass_rate: MaxPassRate = policy.MAX_PASS_RATE,
+    fast_kill_sec: FastKillSec = policy.FAST_KILL_SEC,
     no_solver: NoSolver = False,
     stress: Stress = policy.STRESS,
     survey_file: Annotated[
@@ -340,6 +373,8 @@ def generate(
         ),
     ] = None,
     pack: PackOption = None,
+    probe_first: ProbeFirstOption = False,
+    keep_on_drop: KeepOnDropOption = False,
     no_gate: Annotated[
         bool,
         Option("--no-gate", help="Stop after collect and fence without running the gate."),
@@ -359,6 +394,7 @@ def generate(
 ) -> None:
     """Survey ENV, author one task per job in a privileged copy of it, fence, then gate."""
     try:
+        validate_drop_disposition(failed_dir, keep_on_drop)
         settings = load_cli_settings(
             backend=backend,
             env_type=env_type,
@@ -366,6 +402,11 @@ def generate(
             no_ledger=no_ledger,
             solver_agent=solver_agent,
             solver_model=solver_model,
+        )
+        solver = (
+            None
+            if no_gate
+            else resolve_solver(no_solver, solver_agent, solver_model, settings=settings)
         )
         opts = GenerateOptions(
             env=env,
@@ -379,11 +420,15 @@ def generate(
             quiet=quiet,
             concurrent=concurrent,
             attempts=attempts,
-            solver=resolve_solver(no_solver, solver_agent, solver_model, settings=settings),
+            solver=solver,
             solver_k=solver_k,
+            max_pass_rate=max_pass_rate,
+            fast_kill_sec=fast_kill_sec,
             survey_file=survey_file,
             stress=stress,
             pack=pack,
+            probe_first=probe_first,
+            keep_on_drop=keep_on_drop,
             no_gate=no_gate,
             failed_dir=failed_dir,
             min_mutants=min_mutants,
@@ -408,20 +453,25 @@ def gate(
     env_type: EnvTypeOption = None,
     jobs_dir: JobsDirOption = None,
     quiet: QuietOption = False,
-    concurrent: ConcurrentOption = None,
+    concurrent: GateConcurrentOption = 1,
     attempts: AttemptsOption = policy.ATTEMPTS,
     solver_agent: SolverAgent = None,
     solver_model: SolverModel = None,
     solver_k: SolverK = policy.SOLVER_K,
+    max_pass_rate: MaxPassRate = policy.MAX_PASS_RATE,
+    fast_kill_sec: FastKillSec = policy.FAST_KILL_SEC,
     no_solver: NoSolver = False,
     stress: Stress = policy.STRESS,
     pack: PackOption = None,
+    probe_first: ProbeFirstOption = False,
+    keep_on_drop: KeepOnDropOption = False,
     failed_dir: FailedDirOption = None,
     min_mutants: MinMutantsOption = policy.MIN_MUTANTS,
     ledger: LedgerOption = None,
     no_ledger: NoLedgerOption = False,
 ) -> None:
     try:
+        validate_drop_disposition(failed_dir, keep_on_drop)
         settings = load_cli_settings(
             backend=backend,
             env_type=env_type,
@@ -449,6 +499,10 @@ def gate(
                     pack=pack,
                     failed_dir=failed_dir,
                     min_mutants=min_mutants,
+                    max_pass_rate=max_pass_rate,
+                    fast_kill_sec=fast_kill_sec,
+                    probe_first=probe_first,
+                    keep_on_drop=keep_on_drop,
                     backend=active_backend,
                     ledger=active_ledger,
                 )

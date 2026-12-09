@@ -373,3 +373,25 @@ def test_gate_key_tracks_red_team_pack_lint_and_thresholds(tmp_path: Path) -> No
         thresholds={"max_words": 200, "min_mutants": 12},
     )
     assert with_thresholds != with_lint_file
+
+    # probe_first changes gate_key; max_pass_rate and fast_kill_sec change solver_key.
+    pf_off = gate_key(task_dir, arch="linux/amd64", cheat=cheat, pack=pack, probe_first=False)
+    pf_on = gate_key(task_dir, arch="linux/amd64", cheat=cheat, pack=pack, probe_first=True)
+    assert pf_off == with_lint_file
+    assert pf_on != pf_off
+
+    sol_default = solver_key(task_dir, arch="linux/amd64", agent="terminus-2", model="m")
+    sol_rate = solver_key(
+        task_dir, arch="linux/amd64", agent="terminus-2", model="m", max_pass_rate=0.5
+    )
+    sol_fk = solver_key(
+        task_dir, arch="linux/amd64", agent="terminus-2", model="m", fast_kill_sec=900.0
+    )
+    sol_fk_zero = solver_key(
+        task_dir, arch="linux/amd64", agent="terminus-2", model="m", fast_kill_sec=0
+    )
+    sol_fk_none = solver_key(
+        task_dir, arch="linux/amd64", agent="terminus-2", model="m", fast_kill_sec=None
+    )
+    assert len({sol_default, sol_rate, sol_fk, sol_fk_zero}) == 4
+    assert sol_fk_zero == sol_fk_none

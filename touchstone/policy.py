@@ -4,16 +4,17 @@
 
 from __future__ import annotations
 
-from harbor.models.trial.config import AgentConfig
-
 # Gate runs each control this many times; one flaky pass or fail drops the task.
 ATTEMPTS = 2
-# The cheap solver: a task it passes on every one of SOLVER_K runs is too easy to keep.
-SOLVER = AgentConfig(name="terminus-2", model_name="deepseek/deepseek-v4-pro")
+# Default number of solver runs per task when a solver is configured.
 SOLVER_K = 3
+# Drop a task when solver passes exceed floor(solver_k * MAX_PASS_RATE).
+MAX_PASS_RATE = 0.34
+# Drop immediately on 2/2 clean passes each faster than this many seconds (0 disables).
+FAST_KILL_SEC = 1500.0
 # The least time a student gets, whatever the teacher wrote in task.toml.
 MIN_AGENT_SEC = 1800.0
-MAX_WORDS = 120
+MAX_WORDS = 450
 # Stress: extra oracle runs a kept task must all pass, so a flaky verifier is dropped.
 STRESS = 10
 # A task that ships mutants needs this many that ran to the end and scored 0.

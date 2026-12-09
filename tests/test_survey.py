@@ -155,6 +155,10 @@ class TestSurveyMix:
     def test_survey_template_asks_for_the_mix(self):
         text = (SURVEY / "instruction.md").read_text()
         for phrase in (
+            "Coupled multi-gate synthesis",
+            "Performance and correctness under an SLO",
+            "Multi-artifact noisy forensics and triage",
+            "Coupled multi-invariant state machines",
             "read-then-decide, about a third",
             "partly-forbidden, about a quarter",
             "fifteen or more operations",
@@ -168,7 +172,7 @@ class TestSurveyMix:
     def test_author_template_keeps_rules_and_steps_out_of_the_instruction(self):
         text = (TEMPLATE / "instruction.md").read_text()
         for phrase in (
-            "two to four sentences",
+            "At most 450 words in all",
             "No numbered steps",
             "Leave out any rule the system enforces",
             "accept every\n       end state it allows",
@@ -211,6 +215,7 @@ class TestSurveyReuse:
                     "2",
                     "--survey",
                     str(saved),
+                    "--no-solver",
                 ],
             )
         assert result.exit_code == 1, result.output
@@ -239,6 +244,7 @@ class TestSurveyReuse:
                     "claude-code",
                     "--survey",
                     str(saved),
+                    "--no-solver",
                 ],
             )
         assert result.exit_code == 1

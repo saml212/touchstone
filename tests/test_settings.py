@@ -10,7 +10,6 @@ from fakes import _task
 from harbor.models.trial.config import AgentConfig
 from typer.testing import CliRunner
 
-from touchstone import policy
 from touchstone.cli import app
 from touchstone.settings import DEFAULT_BACKEND, DEFAULT_LEDGER, load_settings
 
@@ -112,6 +111,10 @@ def test_rejects_unsupported_sections(tmp_path: Path, section: str) -> None:
         ("max_words", "500"),
         ("min_agent_sec", "60"),
         ("same_script", "0.5"),
+        ("max_pass_rate", "0.5"),
+        ("fast_kill_sec", "600"),
+        ("probe_first", "true"),
+        ("keep_on_drop", "true"),
     ],
 )
 def test_gate_section_rejects_numeric_thresholds(
@@ -123,10 +126,10 @@ def test_gate_section_rejects_numeric_thresholds(
 
 
 def test_solver_precedence_and_mismatch_guard(tmp_path: Path) -> None:
-    # Default falls back to policy.SOLVER.
+    # No implicit default solver when nothing is configured.
     s_default = load_settings(env={}, cwd=tmp_path)
-    assert s_default.gate.solver_agent == policy.SOLVER.name
-    assert s_default.gate.solver_model == policy.SOLVER.model_name
+    assert s_default.gate.solver_agent is None
+    assert s_default.gate.solver_model is None
 
     # [gate] in touchstone.toml sets solver_agent and solver_model.
     (tmp_path / "touchstone.toml").write_text(
@@ -151,11 +154,11 @@ def test_solver_precedence_and_mismatch_guard(tmp_path: Path) -> None:
         "openai/gpt-5",
     )
 
-    # CLI --solver-agent terminus-2 skips file's codex model and uses policy.SOLVER's model.
-    s_cli_policy = load_settings(solver_agent=policy.SOLVER.name, env={}, cwd=tmp_path)
-    assert (s_cli_policy.gate.solver_agent, s_cli_policy.gate.solver_model) == (
-        policy.SOLVER.name,
-        policy.SOLVER.model_name,
+    # CLI --solver-agent terminus-2 skips file's codex model and has no implicit model fallback.
+    s_cli_other2 = load_settings(solver_agent="terminus-2", env={}, cwd=tmp_path)
+    assert (s_cli_other2.gate.solver_agent, s_cli_other2.gate.solver_model) == (
+        "terminus-2",
+        None,
     )
 
     # Env overrides file; changing only TOUCHSTONE_SOLVER_AGENT never pairs with file model.
@@ -203,20 +206,26 @@ def test_cli_gate_applies_gate_section_env_mismatch_guard_and_rejects_thresholds
     )
     fake_gate = AsyncMock(return_value={task: {"kept": True, "rewards": {}}})
     with patch("touchstone.gate.gate", fake_gate):
+        # [gate] counts as explicit solver configuration.
         r1 = CliRunner().invoke(app, ["gate", str(task)])
         assert r1.exit_code == 0, r1.output
         assert fake_gate.call_args.kwargs["solver"] == AgentConfig(
             name="codex", model_name="openai/o4-mini"
         )
 
-        # CLI --solver-agent must NOT inherit codex's model from touchstone.toml.
+        # CLI --solver-agent must NOT inherit codex's model from touchstone.toml:
+        # non-alias agents therefore fail requiring --solver-model, while aliases run with None.
         r2 = CliRunner().invoke(app, ["gate", str(task), "--solver-agent", "claude-code"])
-        assert r2.exit_code == 0, r2.output
+        assert r2.exit_code == 1
+        assert "--solver-model" in r2.output
+        r2_alias = CliRunner().invoke(app, ["gate", str(task), "--solver-agent", "agy-host"])
+        assert r2_alias.exit_code == 0, r2_alias.output
         assert fake_gate.call_args.kwargs["solver"] == AgentConfig(
-            name="claude-code", model_name=None
+            import_path="touchstone.agents.agy_host:AgyHost",
+            model_name=None,
         )
 
-        # Env overrides file.
+        # Env overrides file and counts as explicit solver configuration.
         monkeypatch.setenv("TOUCHSTONE_SOLVER_AGENT", "agy-host")
         monkeypatch.setenv("TOUCHSTONE_SOLVER_MODEL", "gemini-4-neon-low")
         r3 = CliRunner().invoke(app, ["gate", str(task)])

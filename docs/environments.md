@@ -99,4 +99,4 @@ reach the interface and cannot read sidecar state files. Then run `survey` on it
 check `shape`, `internals`, and the proposed `jobs` before paying for `author`:
 
     touchstone survey -e ./my-env -o survey.json -a claude-code -m <model>
-    touchstone generate -e ./my-env --survey survey.json -o ./tasks -a claude-code -m <model>
+    touchstone generate -e ./my-env --survey survey.json -o ./tasks -a claude-code -m <model> --no-solver

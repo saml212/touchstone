@@ -41,10 +41,20 @@ CODE_EXT = {
     ".diff", ".patch", ".html", ".css", ".yaml", ".yml", ".toml", ".nml",
 }
 COMMENT_PREFIXES = ("#", "//", "--", "(*", "/*", "*")
+VENDORED_LIBS = frozenset({"pgops_grade.py", "scicomp_grade.py", "scigrade.py"})
 _TEST_DEF = re.compile(
     r"^\s*(?:async\s+)?def\s+(?:test|check)\w*\s*\(|^\s*@test\b|\b(?:it|test)\(\s*['\"]"
 )
-_ASSERT = re.compile(r"^\s*assert\b|\bexpect\(|\bassert_\w+\(")
+_DEF_OR_CLASS = re.compile(r"^\s*(?:async\s+)?(?:def|class)\b")
+_ASSERT = re.compile(
+    r"^\s*assert\b|\bexpect\(|\bassert_\w+\("
+    r"|\.(?:at_most|at_least|true)\("
+    r"|\bclose\(\s*(?:['\"]|[^)\s][^)]*,)"
+    r"|\b(?:check_run|check_rank_invariance|check_extras|check_trace|virial_check)\("
+    r"|\b(?:scg|scicomp_grade)\.grade\("
+    r"|\bdiff_(?:data|catalog|facts|shop|published|cross|slo)\("
+    r"|\b(?:Finding|bad)\("
+)
 _SERVICE = re.compile(r"^  ([A-Za-z0-9_.-]+):\s*(?:#.*)?$")
 
 
@@ -123,6 +133,25 @@ def _count_services(env_dir: Path) -> int:
     return len(names)
 
 
+def _is_assert_line(line: str) -> bool:
+    return (
+        _is_command_line(line)
+        and not _DEF_OR_CLASS.match(line)
+        and bool(_ASSERT.search(line))
+    )
+
+
+def _count_tests(tests_dir: Path) -> tuple[int, int]:
+    n_tests = n_asserts = 0
+    for f in _code_files(tests_dir):
+        if f.name in VENDORED_LIBS:
+            continue
+        for line in _read(f).splitlines():
+            n_tests += bool(_TEST_DEF.search(line))
+            n_asserts += _is_assert_line(line)
+    return n_tests, n_asserts
+
+
 def static_features(task_dir: str | Path) -> dict[str, float]:
     """Static features of one Harbor task directory."""
     task_dir = Path(task_dir)
@@ -131,11 +160,7 @@ def static_features(task_dir: str | Path) -> dict[str, float]:
         lines = _read(f).splitlines()
         sol_lines += len(lines)
         cmd_lines += sum(_is_command_line(x) for x in lines)
-    n_tests = n_asserts = 0
-    for f in _code_files(task_dir / "tests"):
-        for line in _read(f).splitlines():
-            n_tests += bool(_TEST_DEF.search(line))
-            n_asserts += bool(_ASSERT.search(line))
+    n_tests, n_asserts = _count_tests(task_dir / "tests")
     instr = task_dir / "instruction.md"
     return {
         "sol_lines": sol_lines,

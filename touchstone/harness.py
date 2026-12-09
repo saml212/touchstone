@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import shutil
 import tempfile
 import uuid
@@ -117,6 +118,9 @@ def _trial_errors(result: Any) -> dict[Key, str]:
     }
 
 
+_EXIT_CODE_RE = re.compile(r"\bcode\s+(-?\d+)\b")
+
+
 def _read_exit_code(path: Path) -> int | str | None:
     raw = path.read_text(errors="replace").strip()
     try:
@@ -126,13 +130,26 @@ def _read_exit_code(path: Path) -> int | str | None:
     return code or None
 
 
+def _exception_exit_code(info: Any) -> int | str | None:
+    if info is None or getattr(info, "exception_type", None) != "NonZeroAgentExitCodeError":
+        return None
+    m = _EXIT_CODE_RE.search(getattr(info, "exception_message", "") or "")
+    return int(m.group(1)) if m else "non-zero"
+
+
+def _trial_exit_code(trial: Any) -> int | str | None:
+    path = Path(unquote(urlparse(trial.trial_uri).path)) / "agent" / "exit-code.txt"
+    if path.is_file():
+        return _read_exit_code(path)
+    return _exception_exit_code(trial.exception_info)
+
+
 def _exit_codes(result: Any) -> dict[Key, list[int | str]]:
     """Non-zero exit codes of each trial's agent; Harbor's oracle writes
-    agent/exit-code.txt in the trial directory when solve.sh exits non-zero."""
+    agent/exit-code.txt and raises NonZeroAgentExitCodeError when solve.sh exits non-zero."""
     codes: dict[Key, list[int | str]] = {}
     for trial in result.trial_results:
-        path = Path(unquote(urlparse(trial.trial_uri).path)) / "agent" / "exit-code.txt"
-        if path.is_file() and (code := _read_exit_code(path)) is not None:
+        if (code := _trial_exit_code(trial)) is not None:
             codes.setdefault(_trial_key(trial), []).append(code)
     return codes
 
