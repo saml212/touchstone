@@ -133,21 +133,3 @@ class LeaseHeartbeat:
         tb: TracebackType | None,
     ) -> None:
         self.stop()
-
-
-def commit_claim(
-    store: LedgerStore,
-    heartbeat: LeaseHeartbeat,
-    *,
-    status: RecordStatus,
-    payload: dict[str, Any],
-) -> bool:
-    """Stop ``heartbeat`` and CAS-commit a terminal record if the lease is still held."""
-    del store
-    return heartbeat.commit(status, payload)
-
-
-def release_claim(store: LedgerStore, heartbeat: LeaseHeartbeat) -> None:
-    """Stop ``heartbeat`` and best-effort CAS-release the lease after an error."""
-    del store
-    heartbeat.release()

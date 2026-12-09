@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlparse
 
-from touchstone.ledger.heartbeat import LeaseHeartbeat, commit_claim, release_claim
+from touchstone.ledger.heartbeat import LeaseHeartbeat
 from touchstone.ledger.keys import (
     author_key,
     canonical_job_key,
@@ -52,7 +52,6 @@ __all__ = [
     "SqliteLedgerStore",
     "author_key",
     "canonical_job_key",
-    "commit_claim",
     "file_sha256",
     "format_utc",
     "gate_key",
@@ -62,7 +61,6 @@ __all__ = [
     "open_ledger",
     "pack_hash",
     "parse_utc",
-    "release_claim",
     "solver_key",
     "solver_satisfies",
     "survey_key",
