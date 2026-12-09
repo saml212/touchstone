@@ -120,6 +120,13 @@ class TestAuthor:
             "when two clauses claim the same record",
             "at least one record must end differently when that branch is ignored",
             "it makes a different free choice from solve.sh",
+            "pinned real upstream system or daemon under a novel regime or extension",
+            "never a replayed historical fix",
+            "effort journal",
+            "at least three empirical redesigns",
+            "samples shipped to the student must never mirror hidden grader topologies",
+            "declare every hidden input family",
+            "neutral defensive framing for security tasks",
         ):
             assert rule in brief
         assert "Design for experiment and investigation" not in brief

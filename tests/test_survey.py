@@ -188,6 +188,13 @@ class TestSurveyMix:
             '"records"',
         ):
             assert phrase in text
+        flat = " ".join(text.split())
+        for gate_c_rule in (
+            "pinned real upstream system or daemon under a novel failing regime",
+            "never replay a historical commit or CVE fix",
+            "neutral defensive framing",
+        ):
+            assert gate_c_rule in flat
 
     def test_author_template_keeps_rules_and_steps_out_of_the_instruction(self):
         text = (TEMPLATE / "instruction.md").read_text()
