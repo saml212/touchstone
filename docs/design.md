@@ -85,7 +85,7 @@ from the start.
 | 18 | Feature commits | Separate from the structural refactor | Interleaved, then agreed | **Separate.** Structure first, every test unchanged; each addition in its own commit. |
 | 19 | Remote Docker host | Not addressed | Run one Harbor job on the host over SSH with rsync, not `DOCKER_HOST=ssh://` | **Neon.** A remote daemon resolves bind mounts on the wrong machine. |
 | 20 | Ledger store | Not addressed | sqlite locally, S3 with conditional writes when shared | **Neon.** No server. `boto3` is declared through an optional `aws` extra (Harbor's `ec2` extra), not left to arrive transitively. |
-| 21 | What to take from outside research now | Red-team probe and pack lint rules now, the rest on a roadmap | Ranked by impact: rewardkit worker, hacker/fixer loop, lint, solver-failure classifier (a ranking, not a request to bundle them into this refactor) | **Red-team probe and lint now.** Both are additive and opt-in. The rewardkit worker is a prompt change, which belongs to the prompt owners; the repair loop and classifier are larger than a refactor should carry. |
+| 21 | What to take from outside research now | Pack lint rules now, the rest on a roadmap (an opt-in red-team probe was built and then dropped on re-check) | Ranked by impact: rewardkit worker, hacker/fixer loop, lint, solver-failure classifier; agreed to keep simplified pack lint rules (`lint/` via Harbor's `@rule` API) and drop `--red-team` | **Pack lint rules (`lint/`) only.** Deterministic, zero-LLM, and reuses Harbor 0.28's `@rule` API. `--red-team` was dropped because without trajectory review it deletes legitimate solves; `rewardkit.Worker` belongs to the prompt owners; the repair loop and solver-failure classifier stay on the roadmap. |
 | 22 | AWS at scale (raised by Hydrogen: ephemeral `ec2` boots two VMs per trial because fenced tasks grade in a separate verifier, about 660 VMs for a 10-task gate) | Long-lived EC2 Docker hosts reached through `ssh` are the primary AWS path; ephemeral `ec2` stays for isolation | Agreed, and added a multi-host `ssh` pool | **Claude, built by Neon.** Warm layer cache and no per-trial boots. Ephemeral `ec2` is kept and made safe: every instance carries `project=touchstone` and a per-run tag and is terminated when the run ends, on errors too. Tested on a real AWS account. |
 | 23 | Default solver (raised by Hydrogen: a hard-coded solver means every worker repeats `--solver-*` as models change) | `[gate] solver_agent` and `solver_model` may be set in `touchstone.toml`; numeric thresholds may not | Agreed, with two guardrails: `[gate]` rejects every numeric threshold, and a CLI `--solver-agent` never pairs with a file model set for another agent | **Both.** The solver is a calibration choice, not a keep rule, and every solve rate records which solver produced it. This narrows decision 9: the file may now also name the solver. |
 | 24 | `--max-words` on `gate` | Fence rule only | Added a word-count check to every gate run | **Claude** (Neon agreed and removed it). A check on every gate run is a new keep rule: a hand-written task that gates today would be deleted tomorrow. The limit stays where tasks are written, in `fence`. |
@@ -118,7 +118,7 @@ One record per unit of work (claimed, done or failed), keyed by a hash of what p
 |---|---|---|
 | survey | environment tree, material tree, survey prompt, pack survey overlay | the survey |
 | author | survey key, environment and material trees, job, its addendum and which repeat it is, author prompt, pack overlay and tools, helpers | authoring a job |
-| gate | task content (without gate output), architecture, cheat, pack pins and lint rules, non-default thresholds, probe order, red-team on or off | the model-free gate |
+| gate | task content (without gate output), architecture, cheat, pack pins and lint rules, non-default thresholds, probe order | the model-free gate |
 | solver | task content (without gate output), architecture, solver agent and model, max pass rate, fast-kill time | the solver runs |
 
 A worker claims a key with a lease before doing the work, so two workers do not author
@@ -136,21 +136,17 @@ Researched in December 2026. Only Apache-2.0 and MIT code is copied, with attrib
 | Source | Licence | Taken |
 |---|---|---|
 | Harbor's task generator (the saml212/harbor fork, b8835d6) | Apache-2.0 | The pipeline itself, ported in 2026-12 and changed since. |
-| Harbor 0.28 (harbor-framework/harbor) | Apache-2.0 | Environment types and the EC2 environment (backends), the `harbor lint` rule API (lint rules in packs). Used as a dependency, not copied. |
-| Terminal-Bench (harbor-framework/terminal-bench) | Apache-2.0 | The red-team prompt (`docs/prompts/hack-trial-prompt.md`) for the optional red-team probe; the cheat taxonomy behind `cheat.sh`. |
-| harden-v0 (few-sh/harden-v0) | Apache-2.0 | The idea that an agent, not a fixed script, finds task-specific holes. Its repair loop is on the roadmap. |
-| Artificial Analysis Optima | none | Ideas only: clean-control jobs where the right answer is "nothing to change". On the roadmap. |
-| SWE-gen, SETA, SWE-smith, R2E-Gym, SWE-rebench V2, SWE-bench-Live | Apache-2.0 / MIT | Roadmap only: solver-failure classification, programmatic mutants, clarity rubrics. |
+| Harbor 0.28 (harbor-framework/harbor) | Apache-2.0 | Environment types and the EC2 environment (backends), the `harbor lint` rule API (lint rules in packs). Used as a dependency, not copied. `rewardkit.Worker` is on the roadmap. |
+| Terminal-Bench (harbor-framework/terminal-bench) | Apache-2.0 | The cheat taxonomy behind `cheat.sh` (issue 2086). |
+| harden-v0 (few-sh/harden-v0) | Apache-2.0 | Roadmap only: iterative hacker/fixer verifier-hardening loop. |
+| SWE-gen (abundant-ai/SWE-gen), SETA (camel-ai/seta) | Apache-2.0 | Roadmap only: solver-failure classification (spec bug versus genuine difficulty). |
 
 ## Roadmap (not in this refactor)
 
 - Run the student's code in tests through `rewardkit.Worker` instead of hand-written
-  privilege dropping (a prompt change, for the prompt owners).
-- A hacker/fixer repair loop instead of deleting tasks a probe defeats.
-- Classify solver failures (spec bug versus real difficulty) before counting them.
-- Programmatic mutants for code-shape tasks.
-- Clean-control jobs in the survey.
-- A Postgres ledger store, if S3 is not enough.
+  privilege dropping (a prompt change, for the prompt owners; Linux/Colima/EC2).
+- A bounded hacker/fixer repair loop instead of deleting tasks a probe defeats.
+- Classify solver failures (spec bug versus genuine difficulty) before counting them.
 
 ## Compatibility
 
