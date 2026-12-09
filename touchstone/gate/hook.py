@@ -47,6 +47,7 @@ class GateOptions:
     fast_kill_sec: float | None = FAST_KILL_SEC
     probe_first: bool = False
     keep_on_drop: bool = False
+    triage: AgentConfig | None = None
 
 
 class GateHook:

@@ -67,12 +67,28 @@ def _require_graded(trials: list[Any], job_dir: Path) -> None:
     raise RuntimeError(f"solver never reached grading (job: {job_dir}){why}")
 
 
+def _trial_ref(trial: Any, round_num: int, job_dir: Path) -> dict[str, Any]:
+    info = getattr(trial, "exception_info", None)
+    return {
+        "round": round_num,
+        "trial_id": str(getattr(trial, "trial_name", "") or f"round-{round_num}"),
+        "trial_uri": getattr(trial, "trial_uri", None),
+        "job": str(job_dir),
+        "reward": _solver_graded_reward(trial),
+        "agent_wall_sec": _trial_duration_sec(trial),
+        "exception_type": getattr(info, "exception_type", None) if info is not None else None,
+    }
+
+
 def _record_solver_round(
     trials: list[Any],
     by_path: dict[Path, Path],
     runs: dict[Path, list[float | None]],
     durations: dict[Path, list[float | None]],
     errors: dict[Path, str],
+    round_num: int,
+    job_dir: Path,
+    card: Scorecard,
 ) -> None:
     for trial in trials:
         task = by_path.get(_trial_key(trial)[0])
@@ -80,6 +96,9 @@ def _record_solver_round(
             continue
         runs[task].append(_solver_graded_reward(trial))
         durations[task].append(_trial_duration_sec(trial))
+        card.extras.setdefault(task, {}).setdefault("_solver_trial_refs", []).append(
+            _trial_ref(trial, round_num, job_dir)
+        )
         err = _solver_trial_error(trial)
         if err is not None:
             errors.setdefault(task, err)
@@ -222,6 +241,9 @@ async def _filter_by_solver(
             runs,
             durations,
             errors,
+            round_num,
+            job_dir,
+            card,
         )
         active = _prune_early_stops(
             active,

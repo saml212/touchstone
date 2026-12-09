@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import shutil
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +23,7 @@ class Scorecard:
 
     scores: dict[Path, dict[str, Any]]
     reasons: dict[Path, list[str]]
+    extras: dict[Path, dict[str, Any]] = field(default_factory=dict)
 
     def passing(self, tasks: list[Path]) -> list[Path]:
         return [t for t in tasks if not self.reasons[t]]
@@ -119,15 +120,21 @@ def _merge_policy(
     return merged
 
 
+def _public_extras(card: Scorecard, task: Path) -> dict[str, Any]:
+    raw = card.extras.get(task) or {}
+    return {k: v for k, v in raw.items() if not k.startswith("_")}
+
+
 def _merge_manifest(
     task: Path,
     record: dict[str, Any],
     scores: dict[str, Any],
     gate_policy: dict[str, int],
+    task_extras: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     earlier = _earlier_manifest(task)
     rates = _solve_rates(earlier.get("solve_rates") or [], record, scores)
-    manifest = {**earlier, **record, "rewards": scores}
+    manifest = {**earlier, **record, **(task_extras or {}), "rewards": scores}
     merged_policy = _merge_policy(earlier, record, gate_policy)
     if merged_policy:
         manifest["policy"] = merged_policy
@@ -136,6 +143,12 @@ def _merge_manifest(
     if rates:
         manifest["solve_rates"] = rates
     return manifest, rates
+
+
+def _attach_triage(verdict: dict[str, Any], task_extras: dict[str, Any]) -> dict[str, Any]:
+    if "triage" in task_extras:
+        verdict["triage"] = task_extras["triage"]
+    return verdict
 
 
 def _apply_gate_verdicts(
@@ -153,13 +166,15 @@ def _apply_gate_verdicts(
     verdicts: dict[Path, dict[str, Any]] = {}
     for task in tasks:
         why, scores = "; ".join(card.reasons[task]), card.scores[task]
+        task_extras = _public_extras(card, task)
         if why:
-            verdicts[task] = _dispose_failed(
+            verdict = _dispose_failed(
                 task, why, record["gate_job"], failed_dir, keep_on_drop=keep_on_drop
             )
+            verdicts[task] = _attach_triage(verdict, task_extras)
             continue
-        manifest, rates = _merge_manifest(task, record, scores, gate_policy or {})
+        manifest, rates = _merge_manifest(task, record, scores, gate_policy or {}, task_extras)
         (task / "generation.json").write_text(json.dumps(manifest, indent=2))
         _publish(task, record["attempts"], scores, rates)
-        verdicts[task] = {"kept": True, "rewards": scores}
+        verdicts[task] = _attach_triage({"kept": True, "rewards": scores}, task_extras)
     return verdicts

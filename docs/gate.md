@@ -70,6 +70,17 @@ reason.
    stops with an error, and a task must accumulate at least
    `solver_k - floor(solver_k * max_pass_rate)` clean solver failures (when
    `max_passes < solver_k`) to prove the pass bar holds despite ungraded or errored runs.
+9. **Trajectory triage** (when `--triage-agent` is given alongside a solver). After the
+   solver stage, Touchstone runs the named triage agent (`--triage-agent`, plus
+   `--triage-model` for named Harbor agents; aliases such as `agy-host` and
+   `module:Class` agents may omit the model) on each surviving task using the read-only
+   template under [`touchstone/prompts/triage/`](../touchstone/prompts/triage/). It mounts
+   the task definition, gate context, and solver trial directories read-only and writes
+   `triage.json` in the task directory with per-trial labels (`GOOD_SUCCESS`,
+   `BAD_SUCCESS`, `GOOD_FAILURE`, `BAD_FAILURE`, `HARNESS_ERROR`) and cited reasons, pass
+   counts, and a fairness verdict (`FAIR`, `UNFAIR`, `INCONCLUSIVE`). Missing or
+   malformed `triage.json` drops the task; infrastructure outages raise without deleting
+   it.
 
 ## Probe order with `--probe-first`
 
@@ -88,9 +99,13 @@ run only on tasks that survive the solver.
 
 - `generation.json`: the gate job (`gate_job`), the solver metadata (`solver`, including
   `k` and `max_pass_rate`), the last solver job (`solver_job`) and per-round list
-  (`solver_jobs`) when a solver ran, the survey and author jobs when `generate` made the
+  (`solver_jobs`) when a solver ran, `triage` and `triage_job` when trajectory triage ran,
+  the survey and author jobs when `generate` made the
   task, `attempts`, non-default `policy` overrides (such as `--min-mutants` or
   `--max-words`), this run's scores (`rewards`), and `solve_rates`.
+- `triage.json` (when `--triage-agent` ran): per-trial rubric checks, 5-way labels and
+  rationales, pass counts, `zero_of_k_certification`, `fairness_verdict`, and
+  `task_verdict`.
 - `task.toml [metadata]`: `verification` (this run's checks and scores) and
   `solve_rates`, one entry per solver agent and model.
 
