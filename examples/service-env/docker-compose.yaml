@@ -1,0 +1,24 @@
+# Minimal service-shape environment.
+# State lives inside the `store` container at /var/lib/store/store.db with no
+# shared volumes, so the student in `main` reaches it only through HTTP.
+# Tasks snapshot state after `main` stops using [[verifier.collect]] on `store`
+# (writing e.g. /tmp/state.json and listing it in task.toml `artifacts`).
+services:
+  main:
+    depends_on:
+      store:
+        condition: service_healthy
+    environment:
+      API_URL: http://store:8000
+  store:
+    build:
+      context: ./service
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"
+      interval: 2s
+      timeout: 2s
+      retries: 10
