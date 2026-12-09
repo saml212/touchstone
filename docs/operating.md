@@ -9,7 +9,8 @@ of it. [`AGENTS.md`](../AGENTS.md) is for changing Touchstone itself.
   ([environments.md](environments.md), [packs.md](packs.md)).
 - A Docker daemon, or a backend configured in `touchstone.toml`
   ([backends.md](backends.md)).
-- Credentials for one authoring agent, set the way Harbor expects them for that agent.
+- Credentials for one authoring agent, exported in your shell (for `claude-code`,
+  `ANTHROPIC_API_KEY`).
 - For the solver filter, credentials for the solver too.
 
 ## The loop
@@ -59,18 +60,19 @@ trial logs before changing anything.
 | `solution/solve.sh is missing` or `is empty` | The author did not finish. | Author the job again. |
 | `oracle exited N` or `oracle scored` below 1 | The reference solution does not pass its own test. | Usually a broken task. Read the verifier log; re-author. |
 | `nop scored` above 0 | Doing nothing passes. | The test checks too little. Re-author. |
-| `wrong.sh scored` above 0 | The tempting wrong answer passes. | The test is too loose. Re-author. |
-| `replaced tools scored` | The generic cheat passed. | The verifier trusts something the student controls. Re-author. |
+| `wrong attempt scored` above 0 | The tempting wrong answer (`wrong.sh`) passes. | The test is too loose. Re-author. |
+| `the test can be gamed` | The generic cheat passed. | The verifier trusts something the student controls. Re-author. |
 | `the test accepts a wrong solution: <mutants>` | A mutant passed. | Same: the test misses a fault it should catch. |
 | `only K of N mutants ran to the end` | Too few mutants proved anything. | Mutants crash or the author wrote too few. Re-author. |
 | `the test rejects a correct solution: alternate.sh` | A different correct approach fails. | The test is tied to one implementation. Re-author. |
 | `flaky: the reference solution scored 1 in K of N stress runs` | The verdict depends on luck. | Timing or ordering in the test or environment. Re-author, or fix the environment. |
 | `too easy: <solver> passed` | The solver beat the pass bar. | Expected for some tasks. Use harder jobs, not a weaker bar. |
 | `solver raised` or `solver graded only` | The solver did not run cleanly. | An infrastructure or credentials problem, not a verdict. Fix it and gate again. |
-| a lint rule name and file | A pack lint rule found something. | Fix what the rule names, or the rule. |
+| `lint [rule] file:line` | A pack lint rule found something. | Fix what the rule names, or the rule. |
 
 Errors that mention the backend, Docker, or credentials are not drops. The task directory
-stays and nothing is recorded as a verdict; fix the cause and rerun.
+stays and nothing is recorded as a verdict; fix the cause and rerun. If you interrupt a
+run, check `docker ps` for a container it left behind.
 
 ## When to stop
 
@@ -91,12 +93,12 @@ values are recorded in every task.
 
 Rough figures; they depend on the environment's build time and the models.
 
-- Gate smoke test on the example task, no model calls: about 3 minutes on a laptop.
+- Gate trial on the example task, no model calls: a few minutes on a laptop.
 - Survey: one agent run, usually 5 to 20 minutes.
 - Authoring: one agent run per task, usually 10 to 40 minutes each.
 - Gate without a solver: 10 to 30 container runs per task.
 - Solver filter: up to three solver runs per task. A task worth keeping often takes the
   solver 25 minutes or more per run, so budget hours for a batch.
-- Ephemeral cloud VMs add boot time to every run. On EC2 the smoke test took 40 minutes
-  where local Docker took under 3. See [backends.md](backends.md) for the long-lived host
+- Ephemeral cloud VMs add boot time to every run. On EC2 the same gate trial took 40 minutes
+  where local Docker took under 5. See [backends.md](backends.md) for the long-lived host
   option.

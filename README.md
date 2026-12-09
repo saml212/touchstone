@@ -7,33 +7,54 @@ task behind a separate verifier, and the gate drops every task that fails its ch
 
 ## What you need
 
-- **Docker**, or a remote or cloud backend ([docs/backends.md](docs/backends.md)).
-- **Credentials for one authoring agent**: any Harbor agent, such as `claude-code`, set up
-  the way Harbor expects.
+- **Docker**, or a remote or cloud backend ([docs/backends.md](docs/backends.md)). If
+  `docker ps` works in your shell, Touchstone can use it; set `DOCKER_HOST` when Docker
+  listens on a socket of its own.
+- **[uv](https://docs.astral.sh/uv/)** to install and run it.
+- **Credentials for one authoring agent.** Any Harbor agent works. For `claude-code`,
+  export `ANTHROPIC_API_KEY`.
 - **A solver's credentials too**, once you filter by difficulty. Your first run can skip
   it with `--no-solver`.
-- **Time.** The gate smoke test below takes about 3 minutes and calls no model. A first
+- **Time.** The gate trial below takes a few minutes and calls no model. A first
   `generate` of two tasks is an agent run for the survey and one per task, then the gate:
   plan for roughly an hour. A batch with the solver filter takes hours.
 
 ## Install
 
-    uv tool install git+https://github.com/saml212/touchstone
+    git clone https://github.com/saml212/touchstone && cd touchstone
+    uv tool install .
 
-Or run from a checkout with `uv run touchstone`. Harbor is installed as a dependency.
+The commands below run from this checkout, which also holds the examples. To install
+without one: `uv tool install git+https://github.com/saml212/touchstone`. Harbor comes
+with it as a dependency.
+
+## Try the gate first
+
+This needs Docker and nothing else. Gate a copy of the example task (a failed gate
+deletes the task, so work on a copy):
+
+    mkdir scratch && cp -R examples/count-the-lines scratch/
+    touchstone gate scratch/count-the-lines --no-solver --stress 0
+
+The last line is `Kept: scratch/count-the-lines`, and the exit code is 0.
 
 ## First run
 
-Start with the small code example in [`examples/code-env/`](examples/code-env/) (see
-[docs/environments.md](docs/environments.md) for code and service environments):
+Generate two tasks from the small code example in
+[`examples/code-env/`](examples/code-env/):
 
-    touchstone generate -e examples/code-env -o ./tasks -a claude-code -m <model> -n 2 --no-solver
+    touchstone generate -e examples/code-env -o ./tasks -a claude-code \
+      -m anthropic/claude-opus-5-5 -n 2 --no-solver
+
+`-a` is the authoring agent and `-m` its model, written `provider/model`. Kept tasks land
+in `./tasks`, and each stage's Harbor logs in `./jobs`. Your own environment is a
+directory with a `Dockerfile`; see [docs/environments.md](docs/environments.md).
 
 `--no-solver` skips the solver filter, so this run only needs your authoring agent. There
 is no default solver. Later runs name one:
 
     touchstone generate -e examples/code-env -o ./tasks -a claude-code -m <model> \
-      --solver-agent terminus-2 --solver-model <solver-model>
+      --solver-agent claude-code --solver-model <solver-model>
 
 Useful options: `--from DIR` mounts read-only reference material for the author only,
 `--survey FILE` reuses an earlier `survey.json`, and `touchstone survey` runs stage 1 on
@@ -75,9 +96,6 @@ kept task records are in [docs/gate.md](docs/gate.md).
 
 **The gate deletes failed task directories.** Pass `--keep-on-drop` to leave them in
 place, or `--failed-dir ./rejected` to move them aside.
-
-To try the gate without a model, run it on a copy of
-[`examples/count-the-lines/`](examples/count-the-lines/) with `--no-solver --stress 0`.
 
 `touchstone inspect ./tasks` prints a table of kept tasks with their checks, solve rates,
 and indicative expert-time bands. Gating a task again with another solver adds that
