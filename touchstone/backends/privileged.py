@@ -34,8 +34,9 @@ from harbor.models.task.config import (
     NetworkPolicy,
     TaskOS,
 )
+from harbor.models.trial.config import EnvironmentConfig as TrialEnvConfig
 from harbor.models.trial.paths import TrialPaths
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 _OPTION_KEYS = frozenset({"inner_type", "inner_kwargs", "uploads", "auto_mounting"})
 
@@ -54,6 +55,13 @@ class PrivilegedUploadOptions(EnvironmentOptions):
     inner_type: EnvironmentType
     inner_kwargs: dict[str, Any] = Field(default_factory=dict)
     uploads: list[PrivilegedUploadItem] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_inner_options(self) -> PrivilegedUploadOptions:
+        EnvironmentFactory.validate_options(
+            TrialEnvConfig(type=self.inner_type, kwargs=dict(self.inner_kwargs))
+        )
+        return self
 
 
 class PrivilegedUploadEnvironment(BaseEnvironment):
@@ -78,6 +86,12 @@ class PrivilegedUploadEnvironment(BaseEnvironment):
         self.options = parsed
 
         inner_runtime = {k: v for k, v in kwargs.items() if k != "mounts"}
+        inner_kwargs = dict(self.options.inner_kwargs)
+        if (
+            "auto_mounting" in self.options.model_fields_set
+            and "auto_mounting" not in inner_kwargs
+        ):
+            inner_kwargs["auto_mounting"] = self.options.auto_mounting
         self._inner = EnvironmentFactory.create_environment(
             type=self.options.inner_type,
             environment_dir=environment_dir,
@@ -88,7 +102,10 @@ class PrivilegedUploadEnvironment(BaseEnvironment):
             logger=logger,
             mounts=[],
             **inner_runtime,
-            **self.options.inner_kwargs,
+            **inner_kwargs,
+        )
+        self.options = self.options.model_copy(
+            update={"auto_mounting": self._inner.auto_mounting}
         )
         super().__init__(
             environment_dir=environment_dir,
@@ -98,7 +115,7 @@ class PrivilegedUploadEnvironment(BaseEnvironment):
             task_env_config=task_env_config,
             logger=logger,
             mounts=[],
-            auto_mounting=self.options.auto_mounting,
+            auto_mounting=self._inner.auto_mounting,
             **inner_runtime,
         )
 
@@ -131,12 +148,32 @@ class PrivilegedUploadEnvironment(BaseEnvironment):
     def context_id(self, value: UUID | None) -> None:
         self._inner.context_id = value
 
+    @property
+    def auto_mounting(self) -> bool:  # type: ignore[override]
+        return self._inner.auto_mounting
+
+    @auto_mounting.setter
+    def auto_mounting(self, value: bool) -> None:
+        self._inner.auto_mounting = value
+
+    @property
+    def default_user(self) -> str | int | None:  # type: ignore[override]
+        return self._inner.default_user
+
+    @default_user.setter
+    def default_user(self, value: str | int | None) -> None:
+        self._inner.default_user = value
+
     def _validate_definition(self) -> None:
         self._inner._validate_definition()
+
+    def _validate_resource_mode_support(self) -> None:
+        self._inner._validate_resource_mode_support()
 
     async def _upload_item(self, item: PrivilegedUploadItem) -> None:
         source = Path(item.source)
         if source.is_dir():
+            await self._inner.ensure_dirs([item.target])
             await self._inner.upload_dir(source, item.target)
             return
         if source.is_file():

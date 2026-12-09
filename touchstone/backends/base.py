@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import subprocess
+import threading
 from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -100,17 +101,51 @@ def normalize_arch(raw: str) -> str:
     return f"{os_name}/{mapped}"
 
 
+_DOCKER_HOST_LOCK = threading.Lock()
+_managed_docker_host: str | None = None
+_managed_refcount = 0
+
+
+def _acquire_docker_host(docker_host: str) -> bool:
+    global _managed_docker_host, _managed_refcount
+    with _DOCKER_HOST_LOCK:
+        if _managed_refcount > 0:
+            if _managed_docker_host != docker_host:
+                raise RuntimeError(
+                    "Cannot run concurrent local Docker jobs with conflicting docker_host "
+                    f"({_managed_docker_host!r} vs {docker_host!r})"
+                )
+            _managed_refcount += 1
+            return True
+        if os.environ.get("DOCKER_HOST"):
+            return False
+        os.environ["DOCKER_HOST"] = docker_host
+        _managed_docker_host = docker_host
+        _managed_refcount = 1
+        return True
+
+
+def _release_docker_host() -> None:
+    global _managed_docker_host, _managed_refcount
+    with _DOCKER_HOST_LOCK:
+        _managed_refcount -= 1
+        if _managed_refcount == 0:
+            os.environ.pop("DOCKER_HOST", None)
+            _managed_docker_host = None
+
+
 @contextlib.contextmanager
 def docker_host_env(docker_host: str | None) -> Generator[None, None, None]:
-    """Set ``DOCKER_HOST`` only if it is currently unset in ``os.environ``."""
-    if not docker_host or os.environ.get("DOCKER_HOST"):
+    """Refcounted ``DOCKER_HOST`` guard safe for concurrent in-process jobs."""
+    if not docker_host:
         yield
         return
-    os.environ["DOCKER_HOST"] = docker_host
+    acquired = _acquire_docker_host(docker_host)
     try:
         yield
     finally:
-        os.environ.pop("DOCKER_HOST", None)
+        if acquired:
+            _release_docker_host()
 
 
 def env_with_docker_host(

@@ -17,8 +17,33 @@ from harbor.models.trial.config import EnvironmentConfig, ServiceVolumeConfig
 from touchstone.backends.base import CommandRunner, normalize_arch, run_subprocess
 
 PRIVILEGED_IMPORT_PATH = "touchstone.backends.privileged:PrivilegedUploadEnvironment"
+AGY_HOST_IMPORT_PATH = "touchstone.agents.agy_host:AgyHost"
 _GRAVITON_RE = re.compile(r"^(?:a1|[a-z]+\d+g)")
 _DEFAULT_EC2_INSTANCE_TYPE = "m7i-flex.large"
+_ARCH_TOKENS = frozenset({"amd64", "x86_64", "x64", "arm64", "aarch64", "arm64v8"})
+
+
+def _platform_to_arch(platform: Any) -> str | None:
+    if not isinstance(platform, str) or not platform.strip():
+        return None
+    parts = [p.strip().lower() for p in platform.strip().split("/") if p.strip()]
+    if not any(part in _ARCH_TOKENS for part in parts):
+        return None
+    return normalize_arch(platform)
+
+
+def _check_ec2_credentials(kwargs: Mapping[str, Any]) -> None:
+    import boto3
+
+    session = boto3.Session(
+        profile_name=kwargs.get("aws_profile"),
+        region_name=kwargs.get("region"),
+    )
+    if session.get_credentials() is None:
+        raise RuntimeError(
+            "AWS credentials not found for EC2 backend. "
+            "Configure AWS_PROFILE, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, SSO, or an IAM role."
+        )
 
 
 def ec2_instance_arch(instance_type: str | None) -> str:
@@ -118,8 +143,7 @@ class HarborBackend:
         if self.env_type in (EnvironmentType.DOCKER, EnvironmentType.PODMAN):
             self._cached_arch = self._detect_local_engine_arch(self.env_type.value)
             return self._cached_arch
-        platform = self._env_kwargs.get("platform")
-        return normalize_arch(str(platform)) if platform else "linux/amd64"
+        return _platform_to_arch(self._env_kwargs.get("platform")) or "linux/amd64"
 
     def preflight(self) -> None:
         self._validate_options(self._env_kwargs)
@@ -127,6 +151,8 @@ class HarborBackend:
             EnvironmentFactory.run_preflight(self.env_type, kwargs=self._env_kwargs)
         except SystemExit as exc:
             raise RuntimeError(str(exc)) from None
+        if self.env_type == EnvironmentType.EC2:
+            _check_ec2_credentials(self._env_kwargs)
 
     def _check_concurrency(self, config: JobConfig, merged_kwargs: Mapping[str, Any]) -> None:
         if (
@@ -140,17 +166,32 @@ class HarborBackend:
                 "n_concurrent_trials=1, or backend='ssh'."
             )
 
+    def _check_agent_compatibility(self, config: JobConfig) -> None:
+        if self.env_type == EnvironmentType.DOCKER:
+            return
+        if any((agent.import_path or "") == AGY_HOST_IMPORT_PATH for agent in config.agents):
+            raise ValueError(
+                f"Agent 'agy-host' requires Docker ('local' or 'ssh' backend) and is not "
+                f"supported on backend '{self.name}'. Use a Harbor in-container agent instead."
+            )
+
     def _prepare_config(self, config: JobConfig) -> JobConfig:
         prepared = config.model_copy(deep=True)
         merged_kwargs = {**self._env_kwargs, **prepared.environment.kwargs}
         self._validate_options(merged_kwargs)
         self._check_concurrency(prepared, merged_kwargs)
+        self._check_agent_compatibility(prepared)
 
         updates: dict[str, Any] = {}
         if self.delete is not None:
             updates["delete"] = self.delete
         if self.force_build is not None:
             updates["force_build"] = self.force_build
+
+        inner_env_cfg = prepared.environment.model_copy(
+            update={**updates, "type": self.env_type, "import_path": None, "kwargs": merged_kwargs}
+        )
+        EnvironmentFactory.validate_resource_policies(inner_env_cfg)
 
         mounts = prepared.environment.mounts
         if mounts:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shlex
@@ -16,17 +17,22 @@ import boto3
 import pytest
 from botocore.stub import Stubber
 from harbor.environments.base import BaseEnvironment, ExecResult
-from harbor.environments.capabilities import EnvironmentCapabilities
+from harbor.environments.capabilities import (
+    EnvironmentCapabilities,
+    EnvironmentResourceCapabilities,
+)
 from harbor.environments.ec2 import EC2Environment
 from harbor.environments.factory import EnvironmentFactory
 from harbor.models.environment_type import EnvironmentType
 from harbor.models.job.config import JobConfig
 from harbor.models.job.result import JobResult, JobStats
 from harbor.models.task.config import EnvironmentConfig as TaskEnvConfig
+from harbor.models.task.config import NetworkMode, NetworkPolicy
 from harbor.models.task.id import LocalTaskId
 from harbor.models.trial.config import (
     AgentConfig,
     EnvironmentConfig,
+    ResourceMode,
     TaskConfig,
     TrialConfig,
 )
@@ -113,9 +119,30 @@ class _FakeInnerEnv(BaseEnvironment):
     def type() -> str:
         return "fake-cloud"
 
+    @classmethod
+    def resource_capabilities(cls) -> EnvironmentResourceCapabilities:
+        return EnvironmentResourceCapabilities(
+            cpu_limit=True,
+            memory_limit=True,
+            fractional_cpus=True,
+        )
+
     @property
     def capabilities(self) -> EnvironmentCapabilities:
-        return EnvironmentCapabilities(docker_compose=True, disable_internet=True)
+        return EnvironmentCapabilities(
+            docker_compose=True,
+            disable_internet=True,
+            mounted=True,
+        )
+
+    async def ensure_dirs(
+        self,
+        dirs: Any,
+        *,
+        chmod: bool = True,
+    ) -> ExecResult | None:
+        self.events.append(("ensure_dirs", list(dirs), chmod))
+        return await super().ensure_dirs(dirs, chmod=chmod)
 
     def _validate_definition(self) -> None:
         self.events.append(("validate_definition",))
@@ -282,6 +309,55 @@ class TestLocalBackend:
         await backend.run(JobConfig(job_name="j2", jobs_dir=tmp_path))
         assert seen_hosts == ["unix:///env-wins.sock", "unix:///env-wins.sock"]
 
+    async def test_concurrent_runs_refcount_docker_host_and_reject_conflicts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import harbor.job
+
+        monkeypatch.delenv("DOCKER_HOST", raising=False)
+        first_entered = asyncio.Event()
+        release_first = asyncio.Event()
+        second_started = asyncio.Event()
+        observed_after_first_exit: list[str | None] = []
+
+        class _Job:
+            def __init__(self, name: str) -> None:
+                self.job_dir = tmp_path / name
+                self._name = name
+
+            async def run(self) -> JobResult:
+                if self._name == "first":
+                    first_entered.set()
+                    await release_first.wait()
+                elif self._name == "second":
+                    second_started.set()
+                    await asyncio.sleep(0.05)
+                    observed_after_first_exit.append(os.environ.get("DOCKER_HOST"))
+                return _fake_job_result([])
+
+        async def fake_create(config: JobConfig) -> _Job:
+            return _Job(config.job_name)
+
+        monkeypatch.setattr(harbor.job.Job, "create", fake_create)
+        backend = LocalBackend({"docker_host": "unix:///shared.sock"})
+
+        t1 = asyncio.create_task(backend.run(JobConfig(job_name="first", jobs_dir=tmp_path)))
+        await first_entered.wait()
+
+        # Conflicting docker_host fails closed while first is active.
+        other = LocalBackend({"docker_host": "unix:///other.sock"})
+        with pytest.raises(RuntimeError, match="conflicting docker_host"):
+            await other.run(JobConfig(job_name="conflict", jobs_dir=tmp_path))
+
+        # Same docker_host refcounts safely: first exiting does not wipe second's DOCKER_HOST.
+        t2 = asyncio.create_task(backend.run(JobConfig(job_name="second", jobs_dir=tmp_path)))
+        await second_started.wait()
+        release_first.set()
+        await t1
+        await t2
+        assert observed_after_first_exit == ["unix:///shared.sock"]
+        assert "DOCKER_HOST" not in os.environ
+
 
 class TestHarborCloudBackend:
     @pytest.mark.parametrize(
@@ -291,11 +367,15 @@ class TestHarborCloudBackend:
             ("c7i.xlarge", "linux/amd64"),
             ("t3.large", "linux/amd64"),
             ("g5.xlarge", "linux/amd64"),
+            ("g6.xlarge", "linux/amd64"),
             ("m7g.large", "linux/arm64"),
             ("c7gn.xlarge", "linux/arm64"),
             ("t4g.medium", "linux/arm64"),
             ("r8gd.2xlarge", "linux/arm64"),
             ("g5g.xlarge", "linux/arm64"),
+            ("is4gen.medium", "linux/arm64"),
+            ("im4gn.large", "linux/arm64"),
+            ("hpc7g.4xlarge", "linux/arm64"),
             ("a1.medium", "linux/arm64"),
         ],
     )
@@ -330,6 +410,102 @@ class TestHarborCloudBackend:
                 EnvironmentType.EC2,
                 {"region": "us-west-2", "ami_id": "ami-123", "use_public_ip": False},
             ).preflight()
+
+        # Touchstone-owned 'arch' option is stripped before Harbor's extra='forbid' options.
+        ec2_with_arch = HarborBackend(
+            EnvironmentType.EC2,
+            {"region": "us-west-2", "ami_id": "ami-123", "arch": "linux/arm64"},
+        )
+        assert ec2_with_arch.arch() == "linux/arm64"
+        ec2_with_arch._validate_options(ec2_with_arch._env_kwargs)
+
+        modal_with_arch = HarborBackend(
+            EnvironmentType.MODAL,
+            {"arch": "linux/arm64", "region": "us-east"},
+        )
+        assert modal_with_arch.arch() == "linux/arm64"
+        modal_with_arch._validate_options(modal_with_arch._env_kwargs)
+
+        # Non-arch platform values (e.g. OS names) fall back to linux/amd64.
+        cua = HarborBackend(EnvironmentType.CUA_CLOUD, {"platform": "ubuntu"})
+        assert cua.arch() == "linux/amd64"
+
+    def test_ec2_preflight_checks_aws_credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(EnvironmentFactory, "run_preflight", lambda *a, **kw: None)
+
+        class _NoCredsSession:
+            def __init__(self, **kw: Any) -> None:
+                pass
+
+            def get_credentials(self) -> None:
+                return None
+
+        monkeypatch.setattr(boto3, "Session", _NoCredsSession)
+        backend = HarborBackend(
+            EnvironmentType.EC2,
+            {"region": "us-west-2", "ami_id": "ami-123"},
+        )
+        with pytest.raises(RuntimeError, match="AWS credentials not found"):
+            backend.preflight()
+
+        class _HasCredsSession:
+            def __init__(self, **kw: Any) -> None:
+                pass
+
+            def get_credentials(self) -> object:
+                return object()
+
+        monkeypatch.setattr(boto3, "Session", _HasCredsSession)
+        backend.preflight()
+
+    @pytest.mark.parametrize(
+        "env_type",
+        [EnvironmentType.PODMAN, EnvironmentType.APPLE_CONTAINER, EnvironmentType.EC2],
+    )
+    async def test_agy_host_rejected_on_non_docker_backends(
+        self, env_type: EnvironmentType, tmp_path: Path
+    ) -> None:
+        opts = (
+            {"region": "us-west-2", "ami_id": "ami-123"}
+            if env_type == EnvironmentType.EC2
+            else {}
+        )
+        backend = HarborBackend(env_type, opts)
+        cfg = JobConfig(
+            job_name="agy-check",
+            jobs_dir=tmp_path,
+            agents=[AgentConfig(import_path="touchstone.agents.agy_host:AgyHost")],
+        )
+        with pytest.raises(ValueError, match="agy-host"):
+            await backend.run(cfg)
+
+    async def test_wrapped_mounts_still_validate_inner_resource_policies(
+        self, tmp_path: Path
+    ) -> None:
+        src_dir = tmp_path / "material"
+        src_dir.mkdir()
+        backend = HarborBackend(
+            EnvironmentType.EC2,
+            {"region": "us-west-2", "ami_id": "ami-123"},
+        )
+        cfg = JobConfig(
+            job_name="fractional-cpu",
+            jobs_dir=tmp_path,
+            environment=EnvironmentConfig(
+                override_cpus=0.5,
+                cpu_enforcement_policy=ResourceMode.LIMIT,
+                mounts=[
+                    {
+                        "type": "bind",
+                        "source": str(src_dir),
+                        "target": "/privileged/material",
+                        "read_only": True,
+                    }
+                ],
+            ),
+        )
+        with pytest.raises(ValueError, match="fractional|whole|integer|cpu"):
+            await backend.run(cfg)
 
     async def test_ec2_rejects_attach_with_concurrency_gt_one(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -553,12 +729,19 @@ class TestPrivilegedUploadEnvironment:
 
         await wrapper.start(force_build=False)
         assert ("start", False) in inner.events
-        assert ("upload_dir", str(mat_dir), "/privileged/material") in inner.events
-        assert ("upload_file", str(helper_file), "/privileged/helpers/scigrade.py") in inner.events
+        ensure_mat_idx = inner.events.index(("ensure_dirs", ["/privileged/material"], True))
+        upload_mat_idx = inner.events.index(("upload_dir", str(mat_dir), "/privileged/material"))
+        assert ensure_mat_idx < upload_mat_idx
+        ensure_helper_idx = inner.events.index(("ensure_dirs", ["/privileged/helpers"], True))
+        upload_helper_idx = inner.events.index(
+            ("upload_file", str(helper_file), "/privileged/helpers/scigrade.py")
+        )
+        assert ensure_helper_idx < upload_helper_idx
         chmod_calls = [
             ev for ev in inner.events if ev[0] == "exec" and "chmod -R a-w" in str(ev[1])
         ]
         assert len(chmod_calls) == 1
+        assert chmod_calls[0][2] == "root"
         assert "/privileged/material" in chmod_calls[0][1]
         assert "/privileged/helpers/scigrade.py" in chmod_calls[0][1]
 
@@ -591,6 +774,66 @@ class TestPrivilegedUploadEnvironment:
                 }
             )
         assert called == []
+
+    def test_validate_options_delegates_to_inner_type(self) -> None:
+        with pytest.raises(ValueError, match="Unknown option 'bogus_inner'"):
+            EnvironmentFactory.validate_options(
+                EnvironmentConfig(
+                    import_path=PRIVILEGED_IMPORT_PATH,
+                    kwargs={
+                        "inner_type": "ec2",
+                        "inner_kwargs": {"region": "us-west-2", "bogus_inner": True},
+                        "uploads": [],
+                    },
+                )
+            )
+
+    def test_create_environment_from_config_forwards_runtime_args_and_properties(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env_dir = tmp_path / "env"
+        env_dir.mkdir()
+        (env_dir / "Dockerfile").write_text("FROM alpine:3\n")
+        trial_dir = tmp_path / "trial"
+        trial_dir.mkdir()
+        created_inners: list[_FakeInnerEnv] = []
+
+        def fake_create_env(**kwargs: Any) -> _FakeInnerEnv:
+            kwargs.pop("type")
+            inner = _FakeInnerEnv(**kwargs)
+            created_inners.append(inner)
+            return inner
+
+        monkeypatch.setattr(EnvironmentFactory, "create_environment", fake_create_env)
+        env_cfg = EnvironmentConfig(
+            import_path=PRIVILEGED_IMPORT_PATH,
+            override_cpus=0.5,
+            override_memory_mb=1024,
+            env={"FOO": "bar"},
+            kwargs={
+                "inner_type": "modal",
+                "inner_kwargs": {"auto_mounting": True},
+                "uploads": [],
+            },
+        )
+        wrapper = EnvironmentFactory.create_environment_from_config(
+            env_cfg,
+            environment_dir=env_dir,
+            environment_name="author",
+            session_id="author__1__env",
+            trial_paths=TrialPaths(trial_dir=trial_dir),
+            task_env_config=TaskEnvConfig(cpus=0.5),
+            network_policy=NetworkPolicy(network_mode=NetworkMode.NO_NETWORK),
+        )
+        assert isinstance(wrapper, PrivilegedUploadEnvironment)
+        inner = created_inners[0]
+        assert inner.init_kwargs["override_cpus"] == 0.5
+        assert inner.init_kwargs["override_memory_mb"] == 1024
+        assert inner.init_kwargs["persistent_env"] == {"FOO": "bar"}
+        assert inner.auto_mounting is True
+        assert wrapper.auto_mounting is True
+        wrapper.default_user = "student"
+        assert inner.default_user == "student"
 
 
 class _FakeSSHHandler:
