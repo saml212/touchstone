@@ -65,7 +65,9 @@ def _trial(
         trial_uri=(trial_dir or Path("/nonexistent-trials") / trial_name).as_uri(),
         config=NS(task=NS(path=path), agent=NS(name=agent)),
         verifier_result=None if reward is None else NS(rewards={"reward": reward}),
-        exception_info=None if error is None else NS(exception_message=error),
+        exception_info=(
+            None if error is None else NS(exception_type="RuntimeError", exception_message=error)
+        ),
         **timing,
     )
 

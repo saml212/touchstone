@@ -11,7 +11,7 @@ from typing import Any
 
 from .agents import agent_config
 from .backends import Backend
-from .harness import Harness, _reward_runs, _run_template
+from .harness import Harness, _failure_note, _reward_runs, _run_template
 from .packs import load_pack
 
 SURVEY = Path(__file__).parent / "prompts" / "survey"
@@ -106,7 +106,9 @@ async def survey(
     )
     plan = next((o / "survey.json" for o in outs if (o / "survey.json").is_file()), None)
     if plan is None or not any(1.0 in r for r in _reward_runs(result).values()):
-        raise ValueError(f"survey wrote no survey.json (job: {job_dir})")
+        raise ValueError(
+            f"survey wrote no survey.json{_failure_note(result)} (job: {job_dir})"
+        )
     try:
         return check_survey(json.loads(plan.read_text())), job_dir
     except (ValueError, json.JSONDecodeError) as e:

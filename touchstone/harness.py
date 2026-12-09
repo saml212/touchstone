@@ -118,6 +118,14 @@ def _trial_errors(result: Any) -> dict[Key, str]:
     }
 
 
+def _failure_note(result: Any) -> str:
+    """Name what the agent runs raised, for an error a reader can act on."""
+    kinds = sorted(
+        {t.exception_info.exception_type for t in result.trial_results if t.exception_info}
+    )
+    return f": the agent run raised {', '.join(kinds)}" if kinds else ""
+
+
 _EXIT_CODE_RE = re.compile(r"\bcode\s+(-?\d+)\b")
 
 

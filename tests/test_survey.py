@@ -3,6 +3,7 @@
 """Stage 1: survey validation, the job mix, and reusing a saved survey."""
 
 import json
+from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -52,6 +53,25 @@ class TestSurvey:
         with (
             patch.object(Job, "create", create),
             pytest.raises(ValueError, match="survey"),
+        ):
+            await survey(
+                env, "claude-code", None, None, "docker", tmp_path / "jobs", True
+            )
+
+    @pytest.mark.asyncio
+    async def test_error_names_what_the_agent_run_raised(self, tmp_path):
+        env = _env(tmp_path)
+        trial = _trial("shop", "claude-code", None)
+        trial.exception_info = NS(
+            exception_type="AgentAuthenticationError", exception_message="no key"
+        )
+        create, _ = _job(tmp_path, [trial])
+        with (
+            patch.object(Job, "create", create),
+            pytest.raises(
+                ValueError,
+                match="no survey.json: the agent run raised AgentAuthenticationError",
+            ),
         ):
             await survey(
                 env, "claude-code", None, None, "docker", tmp_path / "jobs", True
