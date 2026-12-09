@@ -66,8 +66,13 @@ model speed instead.
   proof that run time is uninformative.
 
 ## Reproduce
-    python3 /Volumes/1TB_SSD/pebble/tb41/fit/fit.py     # writes features.csv, fit_output.txt, fit_result.json
+The frozen coefficients in `touchstone/human_time.py` were fit on 2026-12-04 (see `FIT_DATE`)
+from the 66 Terminal-Bench 4.1.0 task directories and their public Harbor Hub run directories
+(5 trials per task across the four frontier models listed above), using the leave-one-out
+forward-selection OLS procedure described in [Model](#model).
+
+Verify the frozen model and feature extractors with:
+
     uv run --locked pytest -q tests/test_human_time.py
 
-Run data: `/Volumes/1TB_SSD/pebble/tb41/runs/`. Fit date: 2026-12-04 (see `FIT_DATE`).
-Use `estimate_hours(static_features(task_dir))` for a (hours, low, high) triple.
+Use `estimate_hours(static_features(task_dir))` for a `(hours, low, high)` triple.
