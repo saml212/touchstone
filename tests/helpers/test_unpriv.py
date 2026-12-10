@@ -185,7 +185,7 @@ def test_unpriv_cwd_and_option_validation(tmp_path: Path) -> None:
         (["--rw", str(link), "--", "true"], "refusing symlink directory"),
         (["--rw", "/", "--", "true"], "refusing protected --rw path"),
         (["--rw", "/usr", "--", "true"], "refusing protected --rw path"),
-        (["--rw", "/bin", "--", "true"], "refusing protected --rw path"),
+        (["--rw", "/dev", "--", "true"], "refusing protected --rw path"),
         (["--rw", "bad\npath", "--", "true"], "invalid newline"),
     ):
         err = _run_unpriv(bad_args)

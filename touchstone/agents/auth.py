@@ -220,18 +220,12 @@ def _prepare_harbor_check_env(
     return env
 
 
-def _uses_litellm_chatgpt(
-    agent_name: str,
-    cfg: AgentConfig,
-    conn: ResolvedModelConnection,
-) -> bool:
+def _uses_litellm_chatgpt(agent_name: str, cfg: AgentConfig) -> bool:
     if agent_name in _NON_LITELLM_AGENTS:
         return False
     if (cfg.kwargs or {}).get("llm_backend", "litellm") != "litellm":
         return False
-    return conn.provider == "chatgpt" or is_chatgpt_model(
-        cfg.model_name, skip_model_parsing=cfg.skip_model_parsing
-    )
+    return is_chatgpt_model(cfg.model_name, skip_model_parsing=cfg.skip_model_parsing)
 
 
 def _check_chatgpt_auth(
@@ -425,14 +419,17 @@ def check_agent_credentials(
     env = os.environ if environ is None else environ
     effective_env_explicit = _resolve_explicit_env(cfg.env, env)
     effective_env = {**env, **effective_env_explicit}
+    agent_name = agent_cls.name()
+    if is_chatgpt_model(cfg.model_name, skip_model_parsing=cfg.skip_model_parsing):
+        # LiteLLM starts a device-code login and waits when it parses a chatgpt/ model
+        # with no cached token, so check the file before anything resolves the model.
+        _check_chatgpt_auth(label, effective_env, home)
+        if _uses_litellm_chatgpt(agent_name, cfg):
+            return
     try:
         conn = _resolve_connection(agent_cls, cfg, effective_env, effective_env_explicit)
     except ValueError as exc:
         raise ValueError(f"{label}: {exc}") from None
-    agent_name = agent_cls.name()
-    if _uses_litellm_chatgpt(agent_name, cfg, conn):
-        _check_chatgpt_auth(label, effective_env, home)
-        return
     _check_agent_specific_auth(agent_name, label, cfg, conn, effective_env, home)
     _run_harbor_credential_check(
         agent_cls, cfg, conn, label, effective_env, effective_env_explicit, home

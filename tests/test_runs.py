@@ -1502,3 +1502,15 @@ class TestSkepticRunSafety:
         assert state2.stopped_reason == "time_budget_reached"
         assert outcomes == [{"task": "t1", "status": "cap_skipped"}]
         assert not t1.exists()
+
+    def test_consecutive_triage_errors_classified_as_crashed(self) -> None:
+        from touchstone.runs import EXIT_ERROR, _classify_state
+
+        assert _classify_state("consecutive_triage_errors", kept=0, goal=None) == (
+            "crashed",
+            EXIT_ERROR,
+        )
+        assert _classify_state("consecutive_triage_errors", kept=1, goal=5) == (
+            "crashed",
+            EXIT_ERROR,
+        )

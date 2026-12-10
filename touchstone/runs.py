@@ -233,7 +233,7 @@ def _classify_state(stopped_reason: str, *, kept: int, goal: int | None) -> tupl
         return "stopped", EXIT_STOPPED
     if stopped_reason in _LIMIT_REASONS:
         return "limit_reached", EXIT_LIMIT_REACHED
-    if stopped_reason in ("error", "consecutive_solver_errors"):
+    if stopped_reason in ("error", "consecutive_solver_errors", "consecutive_triage_errors"):
         return "crashed", EXIT_ERROR
     if goal is not None and kept >= goal:
         return "goal_met", EXIT_OK

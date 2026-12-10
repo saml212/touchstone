@@ -33,6 +33,18 @@ def _fake_local_docker(
 
 
 @pytest.fixture(autouse=True)
+def _no_chatgpt_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail at once, on signed-in and signed-out machines alike, if a test reaches a login."""
+
+    def _refuse(*_args: Any, **_kwargs: Any) -> str:
+        pytest.fail("A test tried to read or request a real ChatGPT login", pytrace=True)
+
+    monkeypatch.setattr(
+        "litellm.llms.chatgpt.authenticator.Authenticator.get_access_token", _refuse
+    )
+
+
+@pytest.fixture(autouse=True)
 def _offline_local_docker_preflight(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
