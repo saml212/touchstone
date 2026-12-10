@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 from touchstone.author import TEMPLATE, author
 from touchstone.cli import app
 from touchstone.gate import gate
-from touchstone.harness import SCIGRADE
+from touchstone.harness import SCIGRADE, UNPRIV
 from touchstone.packs import PACK_TOOLS_MOUNT, load_pack, resolve_env
 from touchstone.survey import SURVEY, check_survey, survey
 
@@ -160,6 +160,7 @@ class TestPackSurveyAndAuthor:
         config = create.call_args.args[0]
         mounts = {m["target"]: m for m in config.environment.mounts}
         assert mounts["/privileged/helpers/scigrade.py"]["source"] == str(SCIGRADE.resolve())
+        assert mounts["/privileged/helpers/unpriv.sh"]["source"] == str(UNPRIV.resolve())
         assert mounts[PACK_TOOLS_MOUNT]["source"] == str((pack / "tools").resolve())
         assert mounts[PACK_TOOLS_MOUNT]["read_only"] is True
 

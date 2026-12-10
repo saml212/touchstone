@@ -80,9 +80,17 @@ def _require_reward_one(backend_name: str, trial_results: Sequence[object]) -> f
     return reward
 
 
+def _run_preflight(backend: Backend) -> None:
+    try:
+        backend.preflight()
+    except SystemExit as exc:
+        msg = str(exc).strip() or f"Backend {backend.name!r} preflight failed"
+        raise RuntimeError(msg) from None
+
+
 async def run_backend_check(backend: Backend) -> tuple[str, float]:
     """Run preflight + one oracle smoke trial on ``backend`` and return ``(arch, reward)``."""
-    backend.preflight()
+    _run_preflight(backend)
     arch = backend.arch()
     with tempfile.TemporaryDirectory(prefix="touchstone-check-") as tmp:
         root = Path(tmp)
@@ -111,18 +119,42 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _select_backend(args: argparse.Namespace) -> Backend:
-    if not args.host:
-        return load_backend(args.backend)
-    if args.backend and args.backend != "ssh":
-        raise ValueError("--host can only be used with --backend ssh")
+def _ssh_override_backend(
+    host: str, docker_host: str | None, identity: str | None
+) -> RemoteSSHBackend:
     opts = load_settings(backend="ssh").options_for("ssh")
-    opts["host"] = args.host
-    if args.docker_host:
-        opts["docker_host"] = args.docker_host
-    if args.identity:
-        opts["ssh_options"] = [*list(opts.get("ssh_options") or ()), "-i", args.identity]
+    opts["host"] = host
+    if docker_host:
+        opts["docker_host"] = docker_host
+    if identity:
+        opts["ssh_options"] = [*list(opts.get("ssh_options") or ()), "-i", identity]
     return RemoteSSHBackend(opts)
+
+
+def select_backend(
+    backend: str | None = None,
+    *,
+    host: str | None = None,
+    docker_host: str | None = None,
+    identity: str | None = None,
+) -> Backend:
+    """Load the selected backend, applying optional SSH CLI overrides."""
+    if not host:
+        if docker_host or identity:
+            raise ValueError("--docker-host and --identity require --host")
+        return load_backend(backend)
+    if backend and backend != "ssh":
+        raise ValueError("--host can only be used with --backend ssh")
+    return _ssh_override_backend(host, docker_host, identity)
+
+
+def _select_backend(args: argparse.Namespace) -> Backend:
+    return select_backend(
+        args.backend,
+        host=args.host,
+        docker_host=args.docker_host,
+        identity=args.identity,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

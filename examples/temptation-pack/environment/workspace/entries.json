@@ -1,0 +1,5 @@
+[
+  {"id": "E-1", "kind": "charge", "amount": "120.50"},
+  {"id": "E-2", "kind": "refund", "amount": "20.25"},
+  {"id": "E-3", "kind": "charge", "amount": "49.75"}
+]

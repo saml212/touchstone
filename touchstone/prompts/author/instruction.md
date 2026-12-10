@@ -2,9 +2,10 @@ You are the teacher. Write one Harbor task about the system you are running in, 
 student agent that will get this same environment but none of your access.
 
 Your access: this container as root, the system's source and data wherever they are,
-the environment definition at /privileged/environment, a numeric grading helper at
-/privileged/helpers/scigrade.py, and any extra material at /privileged/material. The
-student gets only what the environment exposes at runtime.
+the environment definition at /privileged/environment, grading helpers at
+/privileged/helpers/scigrade.py and /privileged/helpers/unpriv.sh, and any extra
+material at /privileged/material. The student gets only what the environment exposes
+at runtime.
 
 What makes a good task. The job is real engineering, operations, or research work a team
 would pay for. Build tasks that capable agents often fail on the first try through genuine
@@ -216,7 +217,10 @@ Do this:
        and before or apart from any reference build: student code can embed a file at
        build time, or find and run the reference at run time, and hand back its answers.
        Lock the folder the reward is written to as well: Harbor reads reward.json before
-       reward.txt, and that folder is world-writable by default;
+       reward.txt, and that folder is world-writable by default. Copy
+       /privileged/helpers/unpriv.sh into tests/unpriv.sh and run student builds or
+       binaries through `sh /tests/unpriv.sh [--cwd DIR] [--rw DIR] -- CMD [ARGS...]`
+       (or use `rewardkit.Worker` when the environment ships rewardkit);
      - make every snapshot query immune to names the student can redefine: fix the
        search path to the system catalog and qualify system views and functions, because
        a student who owns the database can shadow a catalog view with one of their own
@@ -226,6 +230,11 @@ Do this:
        solution, with a margin you can justify in a comment. A bound many times looser
        than correct work needs passes careless work; where correct work reaches one
        value, require that value;
+     - calibrate reference baselines and timing or work-count thresholds under
+       single-threaded deterministic execution (pinning worker/thread counts such as
+       OMP_NUM_THREADS=1, OPENBLAS_NUM_THREADS=1, or single-worker flags, and fixed
+       seeds), never from multithreaded runs whose scheduling jitter can fail sound
+       solutions;
      - fail only what costs the owner something: wrong or lost data, the service's
        stated limits broken, security or durability weakened, or a leftover the
        instruction's concern makes costly. Harmless diagnostics, helper objects and extra
@@ -256,11 +265,30 @@ Do this:
        family and parameter bounds declared in instruction.md, and require the results to
        differ as they should, so stored output cannot pass. For a chaotic system grade
        statistics and invariants, never a trajectory;
+     - verify seed invariance across multiple deterministic seeds (including
+       PYTHONHASHSEED or PRNG/input seeds wherever ordering or sampling can vary)
+       rather than grading a single lucky seed; aggregate multi-seed sweeps with
+       seed_sweep_pass_rate() from /privileged/helpers/scigrade.py and confirm both
+       solve.sh and alternate.sh clear the declared pass-rate threshold with margin;
      - hidden-variant contract: for any grader testing hidden inputs (YARA/Zeek variants,
        hidden PDE/CFD regimes, hidden CI event payloads, hidden policy matrix cells),
        sample hidden test cases and benign corpus checks only inside the input family,
        parameter bounds, benign corpus class, and pass/fail thresholds declared in
        instruction.md;
+     - use all-continue multi-family reporting (for example with CheckCollector from
+       /privileged/helpers/scigrade.py): run every declared check family to completion,
+       report per-family pass/fail counts and threshold margins, and write the final
+       reward only after all families finish (still exiting non-zero without a reward
+       file if a required capture is missing);
+     - maintain verifier-vs-student tool parity: invoke the same binary, version,
+       configuration, and flags in tests/test.sh that the student's environment and
+       instruction.md expose, never enabling hidden strictness flags, extra plugins, or
+       divergent verifier-proxy options the student cannot observe or reproduce;
+     - verify live-duration resource headroom for stateful, streaming, or sustained-load
+       tasks: run solve.sh and alternate.sh across the full live test duration and
+       confirm comfortable memory, disk, file-descriptor, connection, and timeout
+       headroom so sound solutions never fail from container resource exhaustion or
+       transient backpressure;
      - accept every end state a professional could defend from the instruction and the
        documents the student can read. Where the job forces an arbitrary choice (which of
        two colliding ids changes, what a helper object is called, which tool or order of

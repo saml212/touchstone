@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import difflib
+import math
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -96,6 +98,41 @@ async def _run_twins(
     return twins, runs, job_dir
 
 
+def _one_metric_expectation(
+    label: str, name: str, want: float, metric_runs: list[dict[str, float]]
+) -> str:
+    vals = [run.get(name) for run in metric_runs]
+    missing = sum(1 for v in vals if v is None)
+    if missing:
+        tally = f" in {missing} of {len(vals)} runs" if len(vals) > 1 else ""
+        return f"{label} missing expected metric {name!r}{tally}"
+    off = [
+        v
+        for v in vals
+        if v is not None and not math.isclose(v, want, rel_tol=0.0, abs_tol=1e-9)
+    ]
+    if off:
+        tally = f" in {len(off)} of {len(vals)} runs" if len(vals) > 1 else ""
+        return f"{label} metric {name!r} scored {off[0]}{tally} (expected {want:g})"
+    return ""
+
+
+def metric_expectation_reasons(
+    label: str,
+    metric_runs: list[dict[str, float]],
+    expected: Mapping[str, float],
+    attempts: int,
+) -> list[str]:
+    """Return drop reasons for expected non-reward verifier metrics that are missing or wrong."""
+    if not expected or len(metric_runs) < attempts:
+        return []
+    return [
+        reason
+        for name, want in sorted(expected.items())
+        if (reason := _one_metric_expectation(label, name, want, metric_runs))
+    ]
+
+
 def _wrong_reason(task: Path, key: Key, runs: Runs, attempts: int) -> tuple[Any, str]:
     """Score a wrong attempt; it must raise nothing, exit 0 every run and score 0."""
     score, why = _verdict(runs.rewards.get(key, []), 0, attempts)
@@ -105,6 +142,35 @@ def _wrong_reason(task: Path, key: Key, runs: Runs, attempts: int) -> tuple[Any,
     if key in runs.errors:
         return score, f"wrong attempt raised: {runs.errors[key]}"
     return score, f"wrong attempt {why}" if why else ""
+
+
+def _wrong_reason_with_metrics(
+    task: Path,
+    key: Key,
+    runs: Runs,
+    attempts: int,
+    *,
+    expected: Mapping[str, float],
+) -> tuple[Any, str]:
+    score, base_reason = _wrong_reason(task, key, runs, attempts)
+    if base_reason:
+        return score, base_reason
+    reasons = metric_expectation_reasons(
+        "wrong attempt", runs.metrics.get(key, []), expected, attempts
+    )
+    return score, "; ".join(reasons)
+
+
+def wrong_probe_for(expected: Mapping[str, float]) -> TwinProbe:
+    """Return the wrong.sh probe with optional additive profile metric expectations."""
+    if not expected:
+        return WRONG_PROBE
+    return TwinProbe(
+        "wrong",
+        "solution/wrong.sh",
+        partial(_wrong_reason_with_metrics, expected=dict(expected)),
+        "wrong-attempt",
+    )
 
 
 def _cheat_reason(task: Path, key: Key, runs: Runs, attempts: int) -> tuple[Any, str]:

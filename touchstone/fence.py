@@ -17,7 +17,7 @@ from harbor.models.task.config import TaskConfig as TaskToml
 
 from .harness import _files
 from .policy import MAX_WORDS, MIN_AGENT_SEC
-from .profiles import DEFAULT_PROFILE, audit_realism, get_profile
+from .profiles import DEFAULT_PROFILE, audit_patterns, audit_realism, get_profile
 from .survey import HARBOR_DIRS, _valid_internal
 
 COMPOSE = re.compile(r"^docker-compose.*\.ya?ml$")
@@ -245,12 +245,15 @@ def _needs_snapshot(cfg: dict[str, Any], internals: list[str], service: bool) ->
 
 def _check_profile(task: Path, cfg: dict[str, Any], profile: str) -> None:
     active = get_profile(profile)
-    if not active.hide_eval_signals:
-        return
-    issues = audit_realism(task)
+    issues = (
+        audit_realism(task, extra_patterns=active.extra_audit_patterns)
+        if active.hide_eval_signals
+        else audit_patterns(task, active.extra_audit_patterns)
+    )
     if issues:
         raise ValueError(f"{active.name} profile rejected {task.name}: {'; '.join(issues)}")
-    cfg.setdefault("metadata", {})["profile"] = active.name
+    if active.name != DEFAULT_PROFILE or active.is_custom:
+        cfg.setdefault("metadata", {})["profile"] = active.name
 
 
 def fence(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -66,10 +66,13 @@ EVAL_INSTRUCTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("checker mention", re.compile(r"\bchecker\b", re.IGNORECASE)),
     ("tests will be run disclosure", re.compile(r"\btests?\s+will\s+be\s+run\b", re.IGNORECASE)),
     ("graded on disclosure", re.compile(r"\bgraded\s+on\b", re.IGNORECASE)),
+    ("task_complete signal", re.compile(r"\btask_complete\b", re.IGNORECASE)),
+    ("test.sh reference", re.compile(r"(?:^|[\s`\"'(/])test\.sh\b", re.IGNORECASE)),
+    ("solution/ path", re.compile(r"(?:^|[\s`\"'(/])solution/", re.IGNORECASE)),
 )
 
 _SUSPICIOUS_FILENAMES: frozenset[str] = frozenset(
-    {"reward.txt", "reward.json", "solve.sh", "test_outputs.py"}
+    {"reward.txt", "reward.json", "solve.sh", "test.sh", "test_outputs.py"}
 )
 _SUSPICIOUS_STEM_PREFIXES: tuple[str, ...] = (
     "rubric",
@@ -224,10 +227,72 @@ def _audit_env_files(env_dir: Path) -> list[str]:
     return reasons
 
 
-def audit_realism(task: Path) -> list[str]:
+def _compile_one_pattern(
+    label: str, pattern: str | re.Pattern[str]
+) -> tuple[str, re.Pattern[str]]:
+    if isinstance(pattern, re.Pattern):
+        return label, pattern
+    try:
+        return label, re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f"Invalid audit regex for {label!r}: {exc}") from None
+
+
+def compile_audit_patterns(
+    patterns: Sequence[tuple[str, str | re.Pattern[str]]],
+) -> tuple[tuple[str, re.Pattern[str]], ...]:
+    """Validate and compile custom ``(label, regex)`` audit patterns."""
+    return tuple(_compile_one_pattern(label, pat) for label, pat in patterns)
+
+
+def _pattern_matches(
+    source_label: str, text: str, patterns: Sequence[tuple[str, re.Pattern[str]]]
+) -> list[str]:
+    return [
+        f"{source_label} matches profile audit pattern ({label})"
+        for label, pattern in patterns
+        if pattern.search(text)
+    ]
+
+
+def _audit_extra_env(
+    env_dir: Path, compiled: Sequence[tuple[str, re.Pattern[str]]]
+) -> list[str]:
+    if not env_dir.is_dir():
+        return []
+    reasons: list[str] = []
+    for path in _walk_files(env_dir):
+        text = _read_text_file(path)
+        if text is not None:
+            rel = path.relative_to(env_dir).as_posix()
+            reasons.extend(_pattern_matches(f"environment/{rel}", text, compiled))
+    return reasons
+
+
+def audit_patterns(
+    task: Path, patterns: Sequence[tuple[str, str | re.Pattern[str]]]
+) -> list[str]:
+    """Scan ``instruction.md`` and ``environment/`` text files against custom patterns."""
+    if not patterns:
+        return []
+    compiled = compile_audit_patterns(patterns)
+    reasons: list[str] = []
+    instruction_path = task / "instruction.md"
+    if instruction_path.is_file():
+        text = instruction_path.read_text(encoding="utf-8", errors="replace")
+        reasons.extend(_pattern_matches("instruction.md", text, compiled))
+    reasons.extend(_audit_extra_env(task / "environment", compiled))
+    return reasons
+
+
+def audit_realism(
+    task: Path,
+    extra_patterns: Sequence[tuple[str, str | re.Pattern[str]]] = (),
+) -> list[str]:
     """Return evaluation-awareness signals found statically in ``task``."""
     reasons = _audit_instruction(task / "instruction.md")
     for key in _toml_eval_envs(task / "task.toml"):
         reasons.append(f"task.toml [environment.env] exposes eval variable {key}")
     reasons.extend(_audit_env_files(task / "environment"))
+    reasons.extend(audit_patterns(task, extra_patterns))
     return reasons

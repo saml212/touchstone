@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .heartbeat import LeaseHeartbeat
-from .keys import author_key, survey_key
+from .keys import author_key, harden_key, survey_key
 from .models import (
     DEFAULT_LEASE_TTL_SEC,
     ClaimOutcome,
@@ -19,12 +19,22 @@ from .models import (
     LedgerRecord,
     LedgerStore,
     RecordStatus,
+    SatisfiesFn,
 )
 
 
 @dataclass(frozen=True)
 class AuthorClaim:
     """Outcome of claiming one stage-2 author work unit in the ledger."""
+
+    outcome: ClaimOutcome
+    record: LedgerRecord | None = None
+    heartbeat: LeaseHeartbeat | None = None
+
+
+@dataclass(frozen=True)
+class HardenClaim:
+    """Outcome of claiming one harden/repair work unit in the ledger."""
 
     outcome: ClaimOutcome
     record: LedgerRecord | None = None
@@ -202,6 +212,9 @@ def _claim_author_sync(
     owner: str,
     arch: str,
     backend_name: str,
+    agent: str | None = None,
+    model: str | None = None,
+    kwargs: Mapping[str, Any] | None = None,
 ) -> ClaimResult:
     a_key = author_key(
         survey_id,
@@ -214,6 +227,9 @@ def _claim_author_sync(
         pack=pack,
         occurrence=occurrence,
         profile=profile,
+        agent=agent,
+        model=model,
+        kwargs=kwargs,
     )
     return ledger.try_claim(
         "author",
@@ -241,6 +257,9 @@ async def claim_author_unit(
     owner: str,
     arch: str,
     backend_name: str,
+    agent: str | None = None,
+    model: str | None = None,
+    kwargs: Mapping[str, Any] | None = None,
 ) -> AuthorClaim:
     """Claim one stage-2 author work unit off the event loop."""
     if ledger is None:
@@ -262,7 +281,112 @@ async def claim_author_unit(
         owner=owner,
         arch=arch,
         backend_name=backend_name,
+        agent=agent,
+        model=model,
+        kwargs=kwargs,
     )
     if claim.outcome == "claimed":
         return AuthorClaim("claimed", claim.record, LeaseHeartbeat(ledger, claim).start())
     return AuthorClaim(claim.outcome, claim.record)
+
+
+def _claim_harden_sync(
+    ledger: LedgerStore,
+    prior_task: Path,
+    triage_report: Mapping[str, Any] | Path,
+    *,
+    harden_template: Path,
+    round_num: int,
+    mode: str,
+    addendum: str = "",
+    scigrade: Path | None,
+    env_dir: Path | None,
+    material: Path | None,
+    pack: Path | None,
+    profile: str,
+    owner: str,
+    arch: str,
+    backend_name: str,
+    agent: str | None = None,
+    model: str | None = None,
+    kwargs: Mapping[str, Any] | None = None,
+    satisfies: SatisfiesFn | None = None,
+) -> ClaimResult:
+    h_key = harden_key(
+        prior_task,
+        triage_report,
+        harden_template=harden_template,
+        round_num=round_num,
+        mode=mode,
+        addendum=addendum,
+        scigrade=scigrade,
+        env_dir=env_dir,
+        material=material,
+        pack=pack,
+        profile=profile,
+        agent=agent,
+        model=model,
+        kwargs=kwargs,
+    )
+    return ledger.try_claim(
+        "harden",
+        h_key,
+        owner,
+        DEFAULT_LEASE_TTL_SEC,
+        arch=arch,
+        backend=backend_name,
+        satisfies=satisfies,
+    )
+
+
+async def claim_harden_unit(
+    ledger: LedgerStore | None,
+    prior_task: Path,
+    triage_report: Mapping[str, Any] | Path,
+    *,
+    harden_template: Path,
+    round_num: int,
+    mode: str,
+    addendum: str = "",
+    scigrade: Path | None,
+    env_dir: Path | None,
+    material: Path | None,
+    pack: Path | None,
+    profile: str,
+    owner: str,
+    arch: str,
+    backend_name: str,
+    agent: str | None = None,
+    model: str | None = None,
+    kwargs: Mapping[str, Any] | None = None,
+    satisfies: SatisfiesFn | None = None,
+) -> HardenClaim:
+    """Claim one harden/repair work unit off the event loop."""
+    if ledger is None:
+        return HardenClaim("claimed")
+    claim = await offload_claim(
+        ledger,
+        _claim_harden_sync,
+        ledger,
+        prior_task,
+        triage_report,
+        harden_template=harden_template,
+        round_num=round_num,
+        mode=mode,
+        addendum=addendum,
+        scigrade=scigrade,
+        env_dir=env_dir,
+        material=material,
+        pack=pack,
+        profile=profile,
+        owner=owner,
+        arch=arch,
+        backend_name=backend_name,
+        agent=agent,
+        model=model,
+        kwargs=kwargs,
+        satisfies=satisfies,
+    )
+    if claim.outcome == "claimed":
+        return HardenClaim("claimed", claim.record, LeaseHeartbeat(ledger, claim).start())
+    return HardenClaim(claim.outcome, claim.record)

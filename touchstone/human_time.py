@@ -1,6 +1,6 @@
 """Human-time estimator for benchmark tasks, calibrated on Terminal-Bench 4.1.
 
-Stdlib only. See docs/human-time.md for the method and its limits.
+Stdlib only. See docs/gate.md for the method and its limits.
 
 Three pieces:
   * ``static_features(task_dir)``  - measured from a Harbor task directory.
@@ -23,7 +23,7 @@ MODEL_NAME = "static-only OLS: log(hours) ~ log1p(sol_cmd_lines) + log1p(n_asser
 # log(hours) = INTERCEPT + sum(COEFS[name] * transformed feature)
 INTERCEPT = -1.8720055469817711
 # Each feature enters as log1p(value). Run features are NOT in the frozen model:
-# they did not improve leave-one-out error (see docs/human-time.md).
+# they did not improve leave-one-out error (see docs/gate.md).
 COEFS: dict[str, float] = {"sol_cmd_lines": 0.4951746238948702, "n_asserts": 0.1619534566269038}
 # Leave-one-out multiplicative error of the frozen model on the reference set.
 LOO_MEDIAN_FACTOR = 1.6557

@@ -101,6 +101,16 @@ def _note(conn: sqlite3.Connection, order_id: str, note: str) -> tuple[int, dict
     return HTTPStatus.OK, {"id": order_id, "note": note}
 
 
+def _parse_json_object(raw: bytes) -> dict[str, Any] | None:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 class StoreHandler(BaseHTTPRequestHandler):
     db_path: Path = DEFAULT_DB
 
@@ -130,13 +140,24 @@ class StoreHandler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.NOT_FOUND, {"error": "not found"})
             return
         order_id, action = parts[1], parts[2]
-        length = int(self.headers.get("Content-Length", "0"))
-        payload = json.loads(self.rfile.read(length) or b"{}") if length else {}
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
+            return
+        if length < 0:
+            self._send(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
+            return
+        payload = _parse_json_object(self.rfile.read(length) if length else b"")
+        if payload is None:
+            self._send(HTTPStatus.BAD_REQUEST, {"error": "request body must be a JSON object"})
+            return
         with _connect(self.db_path) as conn:
             if action == "ship":
                 status, body = _ship(conn, order_id)
             elif action == "note":
-                status, body = _note(conn, order_id, str(payload.get("note", "")))
+                raw_note = payload.get("note")
+                status, body = _note(conn, order_id, raw_note if isinstance(raw_note, str) else "")
             else:
                 status, body = HTTPStatus.NOT_FOUND, {"error": "not found"}
         self._send(status, body)

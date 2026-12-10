@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -18,14 +20,60 @@ from ..harness import (
     Harness,
     _trial_reward,
     trial_key,
+    trial_rewards,
 )
 from ..policy import FAST_KILL_SEC, MAX_PASS_RATE
 from .record import Scorecard
 
 # Harbor's SingleStepTrial still runs the verifier after AgentTimeoutError and
-# NonZeroAgentExitCodeError; only timeout and safety refusal are valid solver failures.
-_VALID_SOLVER_EXCEPTIONS = frozenset({"AgentTimeoutError", "AgentSafetyRefusalError"})
-_SHELL_TOOLS = frozenset({"run_command", "bash", "shell", "execute_command", "exec_command"})
+# NonZeroAgentExitCodeError; only timeout is a valid solver failure. Safety refusals
+# are void and never count as failures.
+_VALID_SOLVER_EXCEPTIONS = frozenset({"AgentTimeoutError"})
+_CONVENTION_ARTIFACT_SOURCES = frozenset({"/logs/artifacts", "C:/logs/artifacts"})
+_CONVENTION_ARTIFACT_DESTS = frozenset(
+    {"artifacts/logs/artifacts", "artifacts/C/logs/artifacts"}
+)
+_SHELL_TOOLS = frozenset(
+    {
+        "run_command",
+        "run_shell_command",
+        "bash",
+        "bash_command",
+        "execute_bash",
+        "shell",
+        "shell_command",
+        "execute_command",
+        "exec_command",
+        "local_shell_call",
+        "container.exec",
+        "terminal",
+    }
+)
+_SEC_DURATION_KEYS = (
+    "duration_seconds",
+    "duration_sec",
+    "execution_time_sec",
+    "wall_time_sec",
+    "elapsed_sec",
+)
+_MS_DURATION_KEYS = ("duration_ms", "durationMs", "execution_time_ms", "elapsed_ms")
+_NESTED_META_KEYS = ("metadata", "tool_metadata", "tool_result_metadata", "tool_use_result")
+_SHELL_METRIC_KEYS = ("shell_sec", "shell_duration_sec", "command_duration_sec")
+_COMMAND_ARG_KEYS = ("command", "cmd", "CommandLine", "keystrokes", "script", "input")
+_BUILD_TEST_CMD_RE = re.compile(
+    r"(?i)(?:^|[\s;&|()])(?:"
+    r"pytest|py\.test|unittest|tox|nox|mypy|ruff|flake8|pylint"
+    r"|cargo\s+(?:build|test|check|clippy|bench|run)"
+    r"|go\s+(?:build|test|vet|run)"
+    r"|make|cmake|ninja|meson|bazel|scons|ctest|autoreconf"
+    r"|gcc|g\+\+|clang|clang\+\+|rustc|javac|tsc|dotnet\s+(?:build|test)"
+    r"|mvn|gradle|gradlew|sbt|ant"
+    r"|(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|build|check|lint)|build)"
+    r"|jest|vitest|mocha|rspec|phpunit|mix\s+(?:test|compile)"
+    r"|python3?\s+-m\s+(?:pytest|unittest|compileall)"
+    r"|(?:\./)?(?:test|build|check|verify)[A-Za-z0-9_.-]*\.sh"
+    r")(?=$|[\s;&|()/\"'])"
+)
 _AGY_TOKEN_KEYS = (
     ("input_tokens", "input"),
     ("output_tokens", "output"),
@@ -43,14 +91,98 @@ _ATIF_TOKEN_KEYS = (
     ("total_completion_tokens", "output"),
     ("total_cached_tokens", "cache_read"),
 )
+_ATIF_STEP_TOKEN_KEYS = (
+    ("prompt_tokens", "input"),
+    ("completion_tokens", "output"),
+    ("cached_tokens", "cache_read"),
+)
+
+
+@dataclass(frozen=True)
+class _TrialTelemetry:
+    wall_sec: float | None = None
+    shell_sec: float | None = None
+    steps: int | None = None
+    shell_calls: int | None = None
+    build_test_cycles: int | None = None
+    tokens: dict[str, int] = field(default_factory=dict)
+
+
+def _trial_dir(trial: Any) -> Path | None:
+    uri = getattr(trial, "trial_uri", None)
+    if not isinstance(uri, str) or not uri:
+        return None
+    parsed = urlparse(uri)
+    if parsed.scheme and parsed.scheme != "file":
+        return None
+    trial_dir = Path(unquote(parsed.path))
+    return trial_dir if trial_dir.is_dir() else None
+
+
+def _is_convention_artifact(entry: Mapping[str, Any]) -> bool:
+    src = entry.get("source")
+    if not isinstance(src, str) or src.rstrip("/") not in _CONVENTION_ARTIFACT_SOURCES:
+        return False
+    if entry.get("service") not in (None, "", "main"):
+        return False
+    dest = entry.get("destination")
+    return not dest or (isinstance(dest, str) and dest.rstrip("/") in _CONVENTION_ARTIFACT_DESTS)
+
+
+def _manifest_entries(data: Any) -> list[Any] | None:
+    if isinstance(data, list):
+        return data
+    if not isinstance(data, Mapping):
+        return None
+    if isinstance(data.get("entries"), list):
+        return list(data["entries"])
+    return [data] if "status" in data else None
+
+
+def _format_broken_artifact(entry: Mapping[str, Any]) -> str:
+    label = str(entry.get("source") or entry.get("destination") or "<artifact>")
+    service = entry.get("service")
+    status = entry.get("status")
+    if isinstance(service, str) and service and service != "main":
+        return f"{label} (service={service}): status={status!r}"
+    return f"{label}: status={status!r}"
+
+
+def _check_manifest_entries(entries: list[Any]) -> str | None:
+    broken: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            return "invalid artifacts/manifest.json: entry must be an object"
+        if _is_convention_artifact(entry):
+            continue
+        if entry.get("status") != "ok":
+            broken.append(_format_broken_artifact(entry))
+    return f"artifact capture failed: {', '.join(broken)}" if broken else None
+
+
+def artifact_capture_error(trial_dir: Path | None) -> str | None:
+    """Return an error if a trial's artifacts/manifest.json records a failed capture."""
+    if trial_dir is None:
+        return None
+    manifest = trial_dir / "artifacts" / "manifest.json"
+    if not manifest.is_file():
+        return None
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return f"unreadable artifacts/manifest.json: {exc}"
+    entries = _manifest_entries(data)
+    if entries is None:
+        return "invalid artifacts/manifest.json: expected a list of entries"
+    return _check_manifest_entries(entries)
 
 
 def solver_trial_error(trial: Any) -> str | None:
-    """Return a solver trial's non-valid exception message, or None if clean/valid failure."""
-    info = trial.exception_info
-    if info is None or getattr(info, "exception_type", None) in _VALID_SOLVER_EXCEPTIONS:
-        return None
-    return info.exception_message or getattr(info, "exception_type", "error")
+    """Return a solver trial's non-valid exception or capture error, or None if clean."""
+    info = getattr(trial, "exception_info", None)
+    if info is not None and getattr(info, "exception_type", None) not in _VALID_SOLVER_EXCEPTIONS:
+        return info.exception_message or getattr(info, "exception_type", "error")
+    return artifact_capture_error(_trial_dir(trial))
 
 
 _solver_trial_error = solver_trial_error
@@ -62,6 +194,13 @@ def solver_graded_reward(trial: Any) -> float | None:
 
 
 _solver_graded_reward = solver_graded_reward
+
+
+def solver_graded_metrics(trial: Any) -> dict[str, float]:
+    """Return all numeric verifier metrics only if the trial reached grading cleanly."""
+    if solver_graded_reward(trial) is None:
+        return {}
+    return trial_rewards(trial)
 
 
 def solver_passes(runs: list[float | None]) -> int:
@@ -111,7 +250,34 @@ def _pos_int(value: Any) -> int | None:
 def _nonneg_float(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value) if value >= 0 else None
+    num = float(value)
+    return num if math.isfinite(num) and num >= 0 else None
+
+
+def _is_shell_tool(name: Any) -> bool:
+    return isinstance(name, str) and name.strip().lower() in _SHELL_TOOLS
+
+
+def _command_from_mapping(args: Mapping[str, Any]) -> str | None:
+    for key in _COMMAND_ARG_KEYS:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+        if isinstance(val, list) and val:
+            return " ".join(str(item) for item in val)
+    return None
+
+
+def _shell_command_text(args: Any) -> str | None:
+    if isinstance(args, str):
+        return args.strip() or None
+    if isinstance(args, Mapping):
+        return _command_from_mapping(args)
+    return None
+
+
+def _is_build_test_command(cmd: str) -> bool:
+    return bool(_BUILD_TEST_CMD_RE.search(cmd))
 
 
 def _extract_tokens(
@@ -138,13 +304,10 @@ def _add_token_counts(totals: dict[str, int], extra: Mapping[str, int]) -> None:
 
 
 def _trial_agent_dir(trial: Any) -> Path | None:
-    uri = getattr(trial, "trial_uri", None)
-    if not isinstance(uri, str) or not uri:
+    trial_dir = _trial_dir(trial)
+    if trial_dir is None:
         return None
-    parsed = urlparse(uri)
-    if parsed.scheme and parsed.scheme != "file":
-        return None
-    agent_dir = Path(unquote(parsed.path)) / "agent"
+    agent_dir = trial_dir / "agent"
     return agent_dir if agent_dir.is_dir() else None
 
 
@@ -172,23 +335,35 @@ def _agy_step_key(su: Mapping[str, Any], seq: int) -> int | str:
     return idx if isinstance(idx, int) else f"seq-{seq}"
 
 
-def _record_agy_step(
-    su: Mapping[str, Any],
-    shell_by_step: dict[int | str, float],
-    usage_by_step: dict[int | str, dict[str, int]],
-    seq: int,
-) -> None:
+def _agy_tool_command(su: Mapping[str, Any]) -> str | None:
+    for key in ("tool_input", "arguments", "input"):
+        if (cmd := _shell_command_text(su.get(key))) is not None:
+            return cmd
+    return _command_from_mapping(su)
+
+
+def _record_agy_tool(su: Mapping[str, Any], step_key: int | str, state: dict[str, Any]) -> None:
+    if not _is_shell_tool(su.get("tool_name")):
+        return
+    state["shell_steps"].add(step_key)
+    if (dur := _nonneg_float(su.get("duration_seconds"))) is not None:
+        state["shell_by_step"][step_key] = dur
+    if (cmd := _agy_tool_command(su)) is not None:
+        state["cmd_steps"].add(step_key)
+        if _is_build_test_command(cmd):
+            state["build_steps"].add(step_key)
+
+
+def _record_agy_step(su: Mapping[str, Any], state: dict[str, Any], seq: int) -> None:
     if su.get("state") != "DONE":
         return
     step_key = _agy_step_key(su, seq)
+    state["done_steps"].add(step_key)
     st = su.get("step_type")
-    if st == "tool" and su.get("tool_name") in _SHELL_TOOLS:
-        if (dur := _nonneg_float(su.get("duration_seconds"))) is not None:
-            shell_by_step[step_key] = dur
-        return
-    if st == "agent_response":
-        if usage := _extract_tokens(su.get("usage"), _AGY_TOKEN_KEYS):
-            usage_by_step[step_key] = usage
+    if st == "tool":
+        _record_agy_tool(su, step_key, state)
+    elif st == "agent_response" and (usage := _extract_tokens(su.get("usage"), _AGY_TOKEN_KEYS)):
+        state["usage_by_step"][step_key] = usage
 
 
 def _sum_step_usage(usage_by_step: Mapping[int | str, dict[str, int]]) -> dict[str, int]:
@@ -206,40 +381,263 @@ def _agy_result_event(obj: Mapping[str, Any]) -> tuple[bool, float | None, dict[
     )
 
 
-def _apply_agy_event(
-    obj: Mapping[str, Any],
-    seq: int,
-    shell_by_step: dict[int | str, float],
-    usage_by_step: dict[int | str, dict[str, int]],
-    result_state: dict[str, Any],
-) -> None:
+def _apply_agy_event(obj: Mapping[str, Any], seq: int, state: dict[str, Any]) -> None:
     if obj.get("event") == "step_update" and isinstance(su := obj.get("step_update"), Mapping):
-        _record_agy_step(su, shell_by_step, usage_by_step, seq)
+        _record_agy_step(su, state, seq)
         return
     is_res, wall, usage = _agy_result_event(obj)
     if is_res:
-        result_state.update({"seen": True, "wall": wall, "usage": usage})
+        state.update({"seen": True, "wall": wall, "usage": usage})
 
 
-def _parse_agy_log(path: Path) -> tuple[float | None, float | None, dict[str, int]]:
-    shell_by_step: dict[int | str, float] = {}
-    usage_by_step: dict[int | str, dict[str, int]] = {}
-    result_state: dict[str, Any] = {"seen": False, "wall": None, "usage": {}}
+def _agy_shell_sec(state: Mapping[str, Any]) -> float | None:
+    if state["shell_by_step"]:
+        return sum(state["shell_by_step"].values())
+    return 0.0 if state["seen"] and not state["shell_steps"] else None
+
+
+def _agy_build_cycles(state: Mapping[str, Any]) -> int | None:
+    if state["cmd_steps"]:
+        return len(state["build_steps"])
+    return 0 if state["seen"] and not state["shell_steps"] else None
+
+
+def _parse_agy_log(path: Path) -> _TrialTelemetry:
+    state: dict[str, Any] = {
+        "done_steps": set(),
+        "shell_steps": set(),
+        "shell_by_step": {},
+        "cmd_steps": set(),
+        "build_steps": set(),
+        "usage_by_step": {},
+        "seen": False,
+        "wall": None,
+        "usage": {},
+    }
     for seq, obj in enumerate(_iter_json_lines(path)):
-        _apply_agy_event(obj, seq, shell_by_step, usage_by_step, result_state)
-    tokens = dict(result_state["usage"]) or _sum_step_usage(usage_by_step)
-    has_shell = bool(shell_by_step) or result_state["seen"]
-    shell_sec = sum(shell_by_step.values()) if has_shell else None
-    return result_state["wall"], shell_sec, tokens
+        _apply_agy_event(obj, seq, state)
+    tokens = dict(state["usage"]) or _sum_step_usage(state["usage_by_step"])
+    has_steps = bool(state["done_steps"]) or state["seen"]
+    steps = len(state["done_steps"]) if has_steps else None
+    shell_calls = len(state["shell_steps"]) if has_steps else None
+    return _TrialTelemetry(
+        state["wall"],
+        _agy_shell_sec(state),
+        steps,
+        shell_calls,
+        _agy_build_cycles(state),
+        tokens,
+    )
 
 
-def _parse_trajectory_tokens(path: Path) -> dict[str, int]:
+def _first_nonneg(obj: Mapping[str, Any], keys: tuple[str, ...]) -> float | None:
+    return next((val for k in keys if (val := _nonneg_float(obj.get(k))) is not None), None)
+
+
+def _direct_duration_sec(obj: Mapping[str, Any], *, allow_bare: bool = False) -> float | None:
+    sec_keys = (*_SEC_DURATION_KEYS, "duration") if allow_bare else _SEC_DURATION_KEYS
+    if (sec := _first_nonneg(obj, sec_keys)) is not None:
+        return sec
+    ms = _first_nonneg(obj, _MS_DURATION_KEYS)
+    return ms / 1000.0 if ms is not None else None
+
+
+def _nested_duration_sec(obj: Any, *, depth: int = 3) -> float | None:
+    if depth <= 0 or not isinstance(obj, Mapping):
+        return None
+    if (sec := _direct_duration_sec(obj, allow_bare=True)) is not None:
+        return sec
+    for key in _NESTED_META_KEYS:
+        if (nested := _nested_duration_sec(obj.get(key), depth=depth - 1)) is not None:
+            return nested
+    return None
+
+
+def _step_obs_by_call(step: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    obs = step.get("observation")
+    results = obs.get("results") if isinstance(obs, Mapping) else None
+    if not isinstance(results, list):
+        return {}
+    return {
+        cid: res
+        for res in results
+        if isinstance(res, Mapping) and isinstance(cid := res.get("source_call_id"), str) and cid
+    }
+
+
+def _terminus_command_duration(tc: Mapping[str, Any]) -> float | None:
+    func = tc.get("function_name")
+    if not isinstance(func, str) or func.strip().lower() != "bash_command":
+        return None
+    args = tc.get("arguments")
+    return _nonneg_float(args.get("duration")) if isinstance(args, Mapping) else None
+
+
+def _call_duration_sources(
+    tc: Mapping[str, Any],
+    obs_by_call: Mapping[str, Mapping[str, Any]],
+    step_extra: Mapping[str, Any],
+    *,
+    single_call: bool,
+) -> tuple[Any, ...]:
+    cid = tc.get("tool_call_id")
+    call_id = cid if isinstance(cid, str) else ""
+    details = step_extra.get("tool_call_details")
+    call_details = details.get(call_id) if call_id and isinstance(details, Mapping) else None
+    obs_res = obs_by_call.get(call_id)
+    obs_extra = obs_res.get("extra") if isinstance(obs_res, Mapping) else None
+    return (obs_extra, call_details, tc.get("extra"), step_extra if single_call else None)
+
+
+def _tool_call_duration_sec(
+    tc: Mapping[str, Any],
+    obs_by_call: Mapping[str, Mapping[str, Any]],
+    step_extra: Mapping[str, Any],
+    *,
+    single_call: bool,
+) -> float | None:
+    for src in _call_duration_sources(tc, obs_by_call, step_extra, single_call=single_call):
+        if (sec := _nested_duration_sec(src)) is not None:
+            return sec
+    return _terminus_command_duration(tc)
+
+
+def _shell_call_durations(
+    calls: list[Mapping[str, Any]],
+    obs_by_call: Mapping[str, Mapping[str, Any]],
+    step_extra: Mapping[str, Any],
+) -> tuple[int, list[float]]:
+    single = len(calls) == 1
+    shell_calls = [tc for tc in calls if _is_shell_tool(tc.get("function_name"))]
+    durations = [
+        sec
+        for tc in shell_calls
+        if (sec := _tool_call_duration_sec(tc, obs_by_call, step_extra, single_call=single))
+        is not None
+    ]
+    return len(shell_calls), durations
+
+
+def _step_shell_stats(step: Mapping[str, Any]) -> tuple[int, list[float]]:
+    if step.get("is_copied_context") is True:
+        return 0, []
+    raw_calls = step.get("tool_calls")
+    if not isinstance(raw_calls, list):
+        return 0, []
+    calls = [tc for tc in raw_calls if isinstance(tc, Mapping)]
+    if not calls:
+        return 0, []
+    raw_extra = step.get("extra")
+    step_extra = raw_extra if isinstance(raw_extra, Mapping) else {}
+    return _shell_call_durations(calls, _step_obs_by_call(step), step_extra)
+
+
+def _sum_trajectory_shells(steps: list[Mapping[str, Any]]) -> tuple[int | None, list[float]]:
+    if not steps:
+        return None, []
+    total_calls = 0
+    durations: list[float] = []
+    for step in steps:
+        calls, durs = _step_shell_stats(step)
+        total_calls += calls
+        durations.extend(durs)
+    return total_calls, durations
+
+
+def _parse_iso_dt(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _trajectory_wall_sec(steps: list[Mapping[str, Any]]) -> float | None:
+    stamps = [dt for s in steps if (dt := _parse_iso_dt(s.get("timestamp"))) is not None]
+    if len(stamps) < 2:
+        return None
+    first, last = stamps[0], stamps[-1]
+    if (first.tzinfo is None) != (last.tzinfo is None):
+        return None
+    return max(0.0, (last - first).total_seconds())
+
+
+def _trajectory_step_tokens(steps: list[Mapping[str, Any]]) -> dict[str, int]:
+    totals: dict[str, int] = {}
+    for step in steps:
+        if step.get("is_copied_context") is True:
+            continue
+        if usage := _extract_tokens(step.get("metrics"), _ATIF_STEP_TOKEN_KEYS):
+            _add_token_counts(totals, usage)
+    return totals
+
+
+def _trajectory_shell_sec(
+    shell_calls: int | None, durations: list[float], final_metrics: Any
+) -> float | None:
+    if durations:
+        return sum(durations)
+    extra = final_metrics.get("extra") if isinstance(final_metrics, Mapping) else None
+    if isinstance(extra, Mapping) and (sec := _first_nonneg(extra, _SHELL_METRIC_KEYS)) is not None:
+        return sec
+    return 0.0 if shell_calls == 0 else None
+
+
+def _count_step_build_cmds(step: Mapping[str, Any]) -> tuple[int, int]:
+    if step.get("is_copied_context") is True:
+        return 0, 0
+    raw_calls = step.get("tool_calls")
+    if not isinstance(raw_calls, list):
+        return 0, 0
+    cmds = [
+        cmd
+        for tc in raw_calls
+        if isinstance(tc, Mapping)
+        and _is_shell_tool(tc.get("function_name"))
+        and (cmd := _shell_command_text(tc.get("arguments"))) is not None
+    ]
+    return len(cmds), sum(1 for cmd in cmds if _is_build_test_command(cmd))
+
+
+def _trajectory_build_cycles(
+    steps: list[Mapping[str, Any]], shell_calls: int | None
+) -> int | None:
+    if not steps:
+        return None
+    seen_cmds = 0
+    cycles = 0
+    for step in steps:
+        n_cmds, n_build = _count_step_build_cmds(step)
+        seen_cmds += n_cmds
+        cycles += n_build
+    if seen_cmds > 0:
+        return cycles
+    return 0 if shell_calls == 0 else None
+
+
+def _parse_trajectory_log(path: Path) -> _TrialTelemetry:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
-    metrics = data.get("final_metrics") if isinstance(data, Mapping) else None
-    return _extract_tokens(metrics, _ATIF_TOKEN_KEYS)
+        return _TrialTelemetry()
+    if not isinstance(data, Mapping):
+        return _TrialTelemetry()
+    final_metrics = data.get("final_metrics")
+    raw_steps = data.get("steps")
+    steps = [s for s in raw_steps if isinstance(s, Mapping)] if isinstance(raw_steps, list) else []
+    tokens = _extract_tokens(final_metrics, _ATIF_TOKEN_KEYS) or _trajectory_step_tokens(steps)
+    total_steps = (
+        _pos_int(final_metrics.get("total_steps")) if isinstance(final_metrics, Mapping) else None
+    )
+    if total_steps is None and steps:
+        total_steps = len(steps)
+    shell_calls, durations = _sum_trajectory_shells(steps)
+    shell_sec = _trajectory_shell_sec(shell_calls, durations, final_metrics)
+    build_cycles = _trajectory_build_cycles(steps, shell_calls)
+    return _TrialTelemetry(
+        _trajectory_wall_sec(steps), shell_sec, total_steps, shell_calls, build_cycles, tokens
+    )
 
 
 def _claude_line_usage(obj: Mapping[str, Any]) -> tuple[bool, dict[str, int]]:
@@ -276,48 +674,83 @@ def _agent_result_tokens(trial: Any) -> dict[str, int]:
     return {k: n for k, v in raw.items() if (n := _pos_int(v)) is not None}
 
 
-def _collect_trial_metrics(trial: Any) -> tuple[float | None, float | None, dict[str, int]]:
-    wall_sec = _trial_duration_sec(trial)
-    shell_sec: float | None = None
-    tokens = _agent_result_tokens(trial)
+def _merge_telemetry(base: _TrialTelemetry, extra: _TrialTelemetry) -> _TrialTelemetry:
+    tokens = dict(base.tokens)
+    _merge_tokens(tokens, extra.tokens)
+    return _TrialTelemetry(
+        wall_sec=extra.wall_sec if base.wall_sec is None else base.wall_sec,
+        shell_sec=extra.shell_sec if base.shell_sec is None else base.shell_sec,
+        steps=extra.steps if base.steps is None else base.steps,
+        shell_calls=extra.shell_calls if base.shell_calls is None else base.shell_calls,
+        build_test_cycles=(
+            extra.build_test_cycles
+            if base.build_test_cycles is None
+            else base.build_test_cycles
+        ),
+        tokens=tokens,
+    )
+
+
+def _collect_trial_metrics(trial: Any) -> _TrialTelemetry:
+    tel = _TrialTelemetry(wall_sec=_trial_duration_sec(trial), tokens=_agent_result_tokens(trial))
     agent_dir = _trial_agent_dir(trial)
     if agent_dir is None:
-        return wall_sec, shell_sec, tokens
-    agy_log = agent_dir / "agy.txt"
-    if agy_log.is_file():
-        log_wall, shell_sec, agy_tokens = _parse_agy_log(agy_log)
-        wall_sec = log_wall if wall_sec is None else wall_sec
-        _merge_tokens(tokens, agy_tokens)
-    traj_log = agent_dir / "trajectory.json"
-    if not tokens and traj_log.is_file():
-        _merge_tokens(tokens, _parse_trajectory_tokens(traj_log))
-    claude_log = agent_dir / "claude-code.txt"
-    if not tokens and claude_log.is_file():
-        _merge_tokens(tokens, _parse_claude_tokens(claude_log))
-    return wall_sec, shell_sec, tokens
+        return tel
+    if (agy_log := agent_dir / "agy.txt").is_file():
+        tel = _merge_telemetry(tel, _parse_agy_log(agy_log))
+    if (traj_log := agent_dir / "trajectory.json").is_file():
+        tel = _merge_telemetry(tel, _parse_trajectory_log(traj_log))
+    if not tel.tokens and (claude_log := agent_dir / "claude-code.txt").is_file():
+        tel = _merge_telemetry(tel, _TrialTelemetry(tokens=_parse_claude_tokens(claude_log)))
+    return tel
 
 
-def _trial_record(
+def _optional_trial_fields(
+    tel: _TrialTelemetry,
+    metrics: dict[str, float],
+    exc_type: str | None,
+    capture_err: str | None,
+) -> dict[str, Any]:
+    pairs: tuple[tuple[str, Any], ...] = (
+        ("metrics", metrics or None),
+        ("exception_type", exc_type or None),
+        ("capture_error", capture_err or None),
+        ("shell_sec", round(tel.shell_sec, 2) if tel.shell_sec is not None else None),
+        ("steps", tel.steps),
+        ("shell_calls", tel.shell_calls),
+        ("build_test_cycles", tel.build_test_cycles),
+        ("tokens", tel.tokens or None),
+    )
+    return {k: v for k, v in pairs if v is not None}
+
+
+def trial_record(
     trial: Any, round_num: int, job_dir: Path
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build ``(public_record, full_ref)`` telemetry dicts for one solver trial."""
     info = getattr(trial, "exception_info", None)
     exc_type = getattr(info, "exception_type", None) if info is not None else None
-    wall_sec, shell_sec, tokens = _collect_trial_metrics(trial)
+    tdir = _trial_dir(trial)
+    capture_err = artifact_capture_error(tdir)
+    tel = _collect_trial_metrics(trial)
     record: dict[str, Any] = {
         "round": round_num,
         "trial_id": str(getattr(trial, "trial_name", "") or f"round-{round_num}"),
         "job": str(job_dir),
         "reward": solver_graded_reward(trial),
-        "agent_wall_sec": round(wall_sec, 2) if wall_sec is not None else None,
+        "agent_wall_sec": round(tel.wall_sec, 2) if tel.wall_sec is not None else None,
+        **_optional_trial_fields(tel, solver_graded_metrics(trial), exc_type, capture_err),
     }
-    if exc_type:
-        record["exception_type"] = exc_type
-    if shell_sec is not None:
-        record["shell_sec"] = round(shell_sec, 2)
-    if tokens:
-        record["tokens"] = tokens
-    ref = {**record, "trial_uri": getattr(trial, "trial_uri", None)}
+    ref: dict[str, Any] = dict(record)
+    uri = getattr(trial, "trial_uri", None)
+    if isinstance(uri, str) and uri:
+        ref["trial_uri"] = uri
+    if tdir is not None:
+        ref["trial_dir"] = str(tdir)
     return record, ref
+
+
+_trial_record = trial_record
 
 
 def _record_solver_round(
@@ -505,6 +938,7 @@ async def _filter_by_solver(
             "model": solver.model_name,
             "k": k,
             "max_pass_rate": max_pass_rate,
+            **({"kwargs": dict(solver.kwargs)} if solver.kwargs else {}),
         },
         "solver_job": str(job_dirs[-1]),
         "solver_jobs": [str(d) for d in job_dirs],

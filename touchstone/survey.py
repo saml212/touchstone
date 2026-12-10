@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -99,6 +100,7 @@ async def survey(
     pack: Path | None = None,
     backend: Backend | None = None,
     profile: str = DEFAULT_PROFILE,
+    agent_kwargs: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Ask the agent what the system's interface, internals and jobs are."""
     active_profile = get_profile(profile)
@@ -106,7 +108,12 @@ async def survey(
     addendum = combine_prompt(pack_overlay, active_profile.survey_overlay)
     harness = Harness(env_type, jobs_dir, quiet, backend=backend)
     outs, job_dir, result = await _run_template(
-        SURVEY, env, agent_config(agent, model), material, harness, [addendum]
+        SURVEY,
+        env,
+        agent_config(agent, model, kwargs=agent_kwargs or None),
+        material,
+        harness,
+        [addendum],
     )
     plan = next((o / "survey.json" for o in outs if (o / "survey.json").is_file()), None)
     if plan is None or not any(1.0 in r for r in _reward_runs(result).values()):

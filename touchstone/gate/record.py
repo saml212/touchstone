@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import tomllib
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -38,22 +40,127 @@ def solver_label(solver: dict[str, Any]) -> str:
 _solver_label = solver_label
 
 
+def _finite_metric_value(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) else None
+
+
+def summarize_metric_values(raw: Sequence[Any]) -> dict[str, Any] | None:
+    """Summarize a per-trial numeric series into ``{count, runs, rate, mean}``."""
+    if not raw:
+        return None
+    vals: list[float] = []
+    for item in raw:
+        num = _finite_metric_value(item)
+        if num is None:
+            return None
+        vals.append(num)
+    n = len(vals)
+    count = sum(1 for v in vals if v >= 1)
+    return {
+        "count": count,
+        "runs": n,
+        "rate": round(count / n, 4),
+        "mean": round(sum(vals) / n, 4),
+    }
+
+
+def _valid_metric_key(name: Any, include_reward: bool) -> bool:
+    return isinstance(name, str) and bool(name) and (include_reward or name != "reward")
+
+
+def summarize_metric_series(
+    series: Mapping[str, Sequence[Any]], *, include_reward: bool = False
+) -> dict[str, dict[str, Any]]:
+    """Summarize each valid metric series (excluding ``reward`` by default)."""
+    out: dict[str, dict[str, Any]] = {}
+    for name in sorted(k for k in series if _valid_metric_key(k, include_reward)):
+        raw = series[name]
+        if isinstance(raw, (list, tuple)) and (summary := summarize_metric_values(raw)) is not None:
+            out[name] = summary
+    return out
+
+
+def _clean_trial_metrics(raw: Any) -> dict[str, float]:
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        k: num
+        for k, v in raw.items()
+        if isinstance(k, str) and k and (num := _finite_metric_value(v)) is not None
+    }
+
+
+def metric_series_from_trials(trials: Sequence[Any]) -> dict[str, tuple[float, ...]]:
+    """Extract per-metric value series present across every graded trial."""
+    maps = [
+        _clean_trial_metrics(t.get("metrics"))
+        for t in trials
+        if isinstance(t, Mapping) and t.get("reward") is not None
+    ]
+    if not maps or not all(maps):
+        return {}
+    common = set(maps[0]).intersection(*(m.keys() for m in maps[1:]))
+    return {name: tuple(m[name] for m in maps) for name in sorted(common)}
+
+
+def kwargs_signature(raw: Any) -> str:
+    """Canonical JSON signature for optional agent kwargs (empty string when unset/empty)."""
+    if not isinstance(raw, Mapping) or not raw:
+        return ""
+    return json.dumps(dict(raw), sort_keys=True, separators=(",", ":"))
+
+
+def solve_rate_key(entry: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Identity key for one solve_rates entry: ``(agent, model, canonical_kwargs)``."""
+    return (
+        str(entry.get("agent") or ""),
+        str(entry.get("model") or ""),
+        kwargs_signature(entry.get("kwargs")),
+    )
+
+
+def toml_safe(value: Any) -> Any:
+    """Recursively drop ``None`` values so nested kwargs serialize cleanly to TOML."""
+    if isinstance(value, Mapping):
+        return {k: toml_safe(v) for k, v in value.items() if v is not None}
+    if isinstance(value, (list, tuple)):
+        return [toml_safe(v) for v in value if v is not None]
+    return value
+
+
+def _solver_metrics(task_extras: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
+    trials = task_extras.get("solver_trials") if isinstance(task_extras, Mapping) else None
+    if not isinstance(trials, list):
+        return {}
+    return summarize_metric_series(metric_series_from_trials(trials))
+
+
 def _solve_rates(
-    earlier: list[dict[str, Any]], record: dict[str, Any], rewards: dict[str, Any]
+    earlier: list[dict[str, Any]],
+    record: dict[str, Any],
+    rewards: dict[str, Any],
+    task_extras: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Measured solve rate per solver model: earlier measurements, with this run's added
-    (or replacing an earlier one for the same harness and model)."""
+    (or replacing an earlier one for the same harness, model, and kwargs)."""
     solver = record.get("solver")
     if not solver or "solver_passes" not in rewards:
         return earlier
-    rate = {
+    rate: dict[str, Any] = {
         "agent": solver_label(solver),
         "model": solver.get("model") or "",
         "passes": rewards["solver_passes"],
         "runs": solver["k"],
     }
-    same = (rate["agent"], rate["model"])
-    return [r for r in earlier if (r.get("agent"), r.get("model")) != same] + [rate]
+    if isinstance(kw := solver.get("kwargs"), Mapping) and kw:
+        rate["kwargs"] = dict(kw)
+    if metrics := _solver_metrics(task_extras):
+        rate["metrics"] = metrics
+    same = solve_rate_key(rate)
+    return [r for r in earlier if solve_rate_key(r) != same] + [rate]
 
 
 def publish_metadata(task: Path, attempts: int, rewards: dict[str, Any], rates: list) -> None:
@@ -65,7 +172,7 @@ def publish_metadata(task: Path, attempts: int, rewards: dict[str, Any], rates: 
     meta = cfg.setdefault("metadata", {})
     meta["verification"] = {"attempts": attempts, **checks}
     if rates:
-        meta["solve_rates"] = rates
+        meta["solve_rates"] = toml_safe(rates)
     text = toml.dumps(cfg)
     if tomllib.loads(text) != cfg:
         raise ValueError(f"cannot rewrite {toml_path}")
@@ -147,7 +254,7 @@ def _merge_manifest(
     task_extras: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     earlier = read_manifest(task)
-    rates = _solve_rates(earlier.get("solve_rates") or [], record, scores)
+    rates = _solve_rates(earlier.get("solve_rates") or [], record, scores, task_extras)
     manifest = {**earlier, **record, **(task_extras or {}), "rewards": scores}
     merged_policy = _merge_policy(earlier, record, gate_policy)
     if merged_policy:

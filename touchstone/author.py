@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from harbor.models.trial.config import ServiceVolumeConfig
 
-from .agents import agent_config
+from .agents import agent_config, validate_timeout_sec
 from .backends import Backend
 from .harness import Harness, _files, _run_template, _unique_dest, material_hashes
 from .packs import combine_prompt, load_pack
@@ -89,17 +90,25 @@ async def author(
     min_mutants: int = MIN_MUTANTS,
     backend: Backend | None = None,
     profile: str = DEFAULT_PROFILE,
+    timeout_sec: float | None = None,
+    agent_kwargs: Mapping[str, Any] | None = None,
 ) -> tuple[list[Path], Path]:
     """Run the author template once per addendum; return the produced task dirs."""
     if min_mutants < 0:
         raise ValueError("min_mutants must be at least 0")
+    effective_timeout = validate_timeout_sec(timeout_sec, label="timeout_sec")
     active_profile = get_profile(profile)
     effective_addenda, extra_mounts = _apply_pack(addenda, pack, active_profile.author_overlay)
     harness = Harness(env_type, jobs_dir, quiet, concurrent, backend=backend)
     outs, job_dir, _ = await _run_template(
         TEMPLATE,
         env,
-        agent_config(agent, model),
+        agent_config(
+            agent,
+            model,
+            kwargs=agent_kwargs or None,
+            override_timeout_sec=effective_timeout,
+        ),
         material,
         harness,
         effective_addenda,

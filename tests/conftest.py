@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
+from harbor.models.trial.config import AgentConfig
 
 # CLI help assertions need plain, unwrapped text. Typer and Rich read these at import,
 # and CI (GITHUB_ACTIONS) otherwise forces color and an 80-column width.
@@ -16,6 +18,7 @@ os.environ.update(
     NO_COLOR="1", COLUMNS="200", TERMINAL_WIDTH="200", _TYPER_FORCE_DISABLE_TERMINAL="1"
 )
 
+from touchstone.agents.auth import check_agents_credentials as _real_check_creds  # noqa: E402
 from touchstone.backends.base import CommandResult  # noqa: E402
 
 
@@ -63,3 +66,35 @@ def _offline_ec2_guard_isolation(monkeypatch: pytest.MonkeyPatch) -> Iterator[No
     assert not unexpected, (
         f"Offline test reached ec2_guard.ec2_client without stubbing it: {unexpected}"
     )
+
+
+@pytest.fixture(autouse=True)
+def _offline_credential_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip ambient host credential checks in unrelated offline CLI tests.
+
+    Tests exercising real CLI credential preflight use ``enable_credential_preflight``
+    with an explicit fake ``environ`` and ``tmp_path`` home directory.
+    """
+    monkeypatch.setattr("touchstone.cli.common.check_agents_credentials", lambda agents: None)
+
+
+@pytest.fixture
+def enable_credential_preflight(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Callable[..., None]:
+    """Enable real CLI credential preflight bound to an isolated env and fake home."""
+
+    def _enable(
+        environ: Mapping[str, str] | None = None,
+        *,
+        home: Path | None = None,
+    ) -> None:
+        env = dict(environ or {})
+        fake_home = tmp_path / "fake-home" if home is None else home
+
+        def _check(agents: Sequence[tuple[str, AgentConfig]]) -> None:
+            _real_check_creds(agents, environ=env, home=fake_home)
+
+        monkeypatch.setattr("touchstone.cli.common.check_agents_credentials", _check)
+
+    return _enable

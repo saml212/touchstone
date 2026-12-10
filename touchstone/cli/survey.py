@@ -13,6 +13,7 @@ from rich.markup import escape as _escape_markup
 from typer import Option
 
 from .. import survey as _survey
+from ..agents import agent_config
 from ..packs import load_pack, resolve_env
 from ..profiles import DEFAULT_PROFILE
 from . import app
@@ -27,8 +28,10 @@ from .common import (
     PackOption,
     ProfileOption,
     QuietOption,
+    SkipCredCheckOption,
     console,
     effective_env_type,
+    preflight_agent_credentials,
     prepare_backend,
     resolve_profile,
 )
@@ -42,24 +45,28 @@ def _survey_output_path(out: Path) -> Path:
 def survey(
     agent: AgentOption,
     env: EnvOption = None,
+    model: ModelOption = None,
     out: Annotated[
         Path,
         Option("-o", "--out", help="File or directory to write survey.json."),
     ] = Path("survey.json"),
-    model: ModelOption = None,
-    src: FromOption = None,
     pack: PackOption = None,
+    profile: ProfileOption = DEFAULT_PROFILE,
+    src: FromOption = None,
     backend: BackendOption = None,
     env_type: EnvTypeOption = None,
     jobs_dir: JobsDirOption = None,
     quiet: QuietOption = False,
-    profile: ProfileOption = DEFAULT_PROFILE,
+    skip_cred_check: SkipCredCheckOption = False,
 ) -> None:
     """Run stage 1 (survey) alone and write survey.json for `touchstone generate --survey`."""
     try:
         active_profile = resolve_profile(profile)
         loaded_pack = load_pack(pack) if pack is not None else None
         resolved_env = resolve_env(env, loaded_pack)
+        preflight_agent_credentials(
+            [("agent", agent_config(agent, model))], skip=skip_cred_check
+        )
         active_backend = prepare_backend(backend, env_type)
         eff_env_type = effective_env_type(active_backend, env_type)
         plan, job_dir = run_async(

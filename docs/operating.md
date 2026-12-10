@@ -1,166 +1,221 @@
-# Operating Touchstone
+# Running Touchstone
 
-This page is for an agent (or a person) who has an environment and needs a benchmark out
-of it. [`AGENTS.md`](../AGENTS.md) is for changing Touchstone itself.
+Turn a Docker environment into a verified Harbor dataset. For contributing to Touchstone, see
+[AGENTS.md](../AGENTS.md).
 
 ## Before you start
 
-- An environment directory with a `Dockerfile`, or a pack that ships one
-  ([environments.md](environments.md), [packs.md](packs.md)).
-- A Docker daemon, or a backend configured in `touchstone.toml`
-  ([backends.md](backends.md)).
-- Credentials for one authoring agent, exported in your shell (for `claude-code`,
-  `ANTHROPIC_API_KEY`).
-- For the solver filter, credentials for the solver too.
+- An environment directory with a `Dockerfile`, or a domain pack ([environments.md](environments.md)).
+- Local Docker, or a backend in `touchstone.toml` ([backends.md](backends.md)).
+- Model credentials—API keys or signed-in harness auth ([backends.md](backends.md#agent-authentication)).
 
-## The loop
+Verify setup first:
 
-1. **Survey.** Run stage 1 alone so you can read the plan before paying for authoring.
+```bash
+touchstone check
+```
 
-       touchstone survey -e ./env -a <agent> -m <model> -o survey.json
+## Guided and agent workflow (recommended)
 
-2. **Check `survey.json`.** It holds `shape` (`code` or `service`), `internals` (paths
-   deleted from the student's image for the service shape), and `jobs`. Read the jobs.
-   Each should be real work on this system with a result a test can check. Delete jobs
-   that are trivia, duplicates, or depend on something the student cannot reach. If most
-   jobs are weak, fix the environment or the pack's `survey.md` and survey again.
+Both coding agents and humans use the same run file (`touchstone-run.toml`) and detached run
+controls. Coding agents should start with `touchstone guide` (or
+[`skills/touchstone/SKILL.md`](../skills/touchstone/SKILL.md)) and pass `--json` on setup and
+run commands so stdout is one JSON object (`"version": 1`) and logs go to stderr.
 
-3. **Generate.** Author, fence, and gate from the survey you checked.
+### 1. Create a run file
 
-       touchstone generate -e ./env -o ./tasks -a <agent> -m <model> \
-         --survey survey.json -n 5 --solver-agent <solver> --solver-model <solver-model>
+- **In a terminal:** run `touchstone init` and press Enter to accept recommended defaults.
+- **With an agent:** run `touchstone init --questions --json`, ask the person only for items
+  marked `ask_person: true` (goal, models under test, difficulty, spending/time limits), and
+  write `touchstone-run.toml` via `touchstone init --answers answers.json --json` (or `-` for
+  stdin). Name models only; Touchstone chooses an installed, signed-in harness for each. When a
+  triage agent is available, `init` recommends `harden_rounds = 5` (stopping early once a task
+  stops improving) and one scout attempt per target model.
 
-   Start small (`-n 2` to `-n 5`). Add `--failed-dir ./rejected` to keep dropped tasks for
-   reading; without it they are deleted. A first pass with `--no-solver` checks that tasks
-   are sound before you spend solver runs on difficulty.
+Preview the resolved plan before spending:
 
-4. **Inspect.** `touchstone inspect ./tasks` prints each kept task's checks, solve rates,
-   and an indicative expert-time band. It reads files only.
+```bash
+touchstone run touchstone-run.toml --dry-run --json
+```
 
-5. **Re-gate with a stronger solver.** A task that exceeds the pass bar is dropped, so
-   gate a copy when you only want the solve rate:
+### 2. Run, monitor, and resume
 
-       cp -R ./tasks ./tasks-regate
-       touchstone gate ./tasks-regate/* --solver-agent <agent> --solver-model <stronger-model>
+```bash
+touchstone run touchstone-run.toml --detach --json
+touchstone status ./tasks/.touchstone --json
+touchstone wait ./tasks/.touchstone --timeout 300 --json
+touchstone set ./tasks n_concurrent=6 --json
+touchstone stop ./tasks/.touchstone
+```
 
-   Each solver adds one entry to `solve_rates` in `task.toml`.
+- Run state and logs live under `<out>/.touchstone/` (`run.json`, `progress.json`,
+  `result.json`, `run.log`, and `ledger.db`). Omit `--detach` to stay in the foreground.
+- Re-running `touchstone run touchstone-run.toml` attaches if active, or resumes from the
+  ledger and existing kept tasks without repeating finished work.
+- `status` and `wait` report `state` (`running`, `goal_met`, `limit_reached`, `stopped`,
+  `crashed`), kept vs goal, drop reasons, active stages, per-model pass rates, blockers, and
+  `next`. Runs stop at the goal or budget (exit codes: `0` goal met, `2` limit reached, `3`
+  stopped, `1` crashed); Touchstone never lowers difficulty or checks to finish.
+- Adjust concurrency on a live run with `touchstone set RUN n_concurrent=N [--json]`.
+- Inspect kept tasks offline with `touchstone inspect ./tasks` (`--json` for JSON).
 
-6. **Repeat** from step 3 with more jobs until you have the tasks you need.
+## Direct CLI commands
 
-Reruns are cheap. The ledger skips any survey, authoring run, or gate whose inputs have
-not changed and prints `(ledger hit)`.
+Use individual subcommands when scripting or running one stage at a time.
 
-## Scaling with `benchmark` and `factory`
+### Single-environment loop
 
-Once your survey looks solid, use `benchmark` or `factory` to scale across concurrent authors
-and concurrent multi-model solver runs (locally, on SSH Docker hosts, or on EC2 with
-`--n-concurrent`):
+```bash
+touchstone survey -e ./env -a <agent> -m <model> -o survey.json
+touchstone generate -e ./env -o ./tasks -a <agent> -m <model> \
+  --survey survey.json -n 5 \
+  --solver-agent <solver> --solver-model <solver-model> \
+  --triage-agent <triage> --triage-model <triage-model>
+touchstone inspect ./tasks
+```
 
-### Benchmark mode
+Review `survey.json` (`shape`, `internals`, `jobs`) before generating, and drop trivial or
+duplicate jobs. Pass `--no-solver` on a first pass to verify soundness without solver calls,
+`--failed-dir ./rejected` to keep dropped tasks, and `--author-timeout SEC` on larger repos.
 
-Select the target models, hardness band(s), and desired task count:
+To measure an existing set against a stronger solver, gate a copy (tasks beating the pass bar
+are dropped):
 
-    touchstone benchmark -e ./env --survey survey.json -o ./bench \
-      -a claude-code -m <author-model> \
-      --target opus=claude-code:<model-a> \
-      --target neon=codex:<model-b> \
-      --band 0.1-0.6 --band opus=0.0-0.5 \
-      --count 20 --solver-k 3 --n-concurrent 12
+```bash
+cp -R ./tasks ./tasks-regate
+touchstone gate ./tasks-regate/* --solver-agent <agent> --solver-model <stronger-model>
+```
 
-- Each target is `[alias=]agent[:model]` (aliases such as `agy-host` and `module:Class` agents
-  may omit `:model`; named Harbor agents require one).
-- `--band MIN-MAX` constrains the mean pass rate across all target models; `--band ALIAS=MIN-MAX`
-  constrains one model. Repeat `--band` to combine constraints.
-- Every kept task passes the full model-free gate first, then runs all target models concurrently.
-  Solver crashes fail closed and release ledger leases instead of counting as hard.
-- Stops cleanly once `--count` tasks are in `./bench` and writes `./bench/benchmark.json`,
-  `./bench/results.md`, and a Rich per-model summary table while keeping `./bench` a clean
-  Harbor dataset.
+To repair or deepen one triaged task directly (for example from `--failed-dir`):
 
-### Task factory mode
+```bash
+touchstone harden ./rejected/my-task -e ./env -o ./tasks \
+  -a <agent> -m <model> \
+  --solver-agent <solver> --solver-model <solver-model> \
+  --triage-agent <triage> --triage-model <triage-model>
+```
 
-Run autonomously until stopped (`Ctrl-C` / `SIGTERM`) or a budget (`--max-tasks`, `--max-kept`,
-`--max-minutes`), banking every kept task into `--bank DIR`:
+`--mode` defaults to `auto` (`FIX`/`UNFAIR` -> `fix`; `DROP` or clean passes -> `deepen`).
+Pass `--triage PATH`, repeatable `--trials DIR`, or `--no-gate` when needed.
 
-    touchstone factory -e ./env --survey survey.json --bank ./bank \
-      -a claude-code -m <author-model> \
-      --target opus=claude-code:<model-a> \
-      --target neon=codex:<model-b> \
-      --when "fails(opus, 3) and fails(neon, 3)" \
-      --n-concurrent 12 --max-tasks 50
+### Multi-model `benchmark` and `factory`
 
-- Keep expressions support `fails(m, n)`, `passes(m, n)`, `all_fail(m[, n])`,
+`benchmark` stops once `--count` tasks land inside `--band` rules and writes `benchmark.json`
+and `results.md`:
+
+```bash
+touchstone benchmark -e ./env --survey survey.json -o ./bench \
+  -a claude-code -m <author-model> \
+  --target a=claude-code:<model-a> \
+  --target b=codex:<model-b>?reasoning_effort=xhigh \
+  --band 0.1-0.6 --band a=0.0-0.5 \
+  --triage-agent claude-code --triage-model <triage-model> \
+  --count 20 --solver-k 3 --n-concurrent 12
+```
+
+`factory` runs until stopped or a budget (`--max-tasks`, `--max-kept`, `--max-minutes`),
+banking tasks matching `--when` into `--bank DIR` (`bank.json`):
+
+```bash
+touchstone factory -e ./env --survey survey.json --bank ./bank \
+  -a claude-code -m <author-model> \
+  --target a=claude-code:<model-a> --target b=codex:<model-b> \
+  --when "fails(a, 3) and fails(b, 3)" \
+  --triage-agent claude-code --triage-model <triage-model> \
+  --n-concurrent 12 --max-tasks 50
+```
+
+- `--target`: `ALIAS=agent:model` or `agent:model` (host aliases like `agy-host` may omit
+  `:model`), with optional `?k=v&...` Harbor agent options.
+- `--when` expressions support `fails(m, n)`, `passes(m, n)`, `all_fail(m[, n])`,
   `band(m, low, high)`, `overall_band(low, high)`, `rate(m)`, `overall_rate()`,
-  `fail_count(m)`, `pass_count(m)`, chained comparisons, and `and`/`or`/`not`.
-  For example: `fails(opus, 3) or fails(neon, 3)`, `fails(opus, 3) and passes(neon, 1)`, or
-  `0.0 <= rate(opus) <= 0.34`.
-- The bank (`--bank DIR` + `bank.json`) and the ledger (`sqlite://` or shared `s3://`) ensure
-  restarts and multiple workers never repeat finished survey, author, gate, or solver work, and
-  duplicate task content is never banked twice.
-- Interrupting cleanly (`Ctrl-C` / `SIGTERM`) cancels in-flight workers, releases active ledger
-  leases, reaps ephemeral EC2 instances, and preserves every task already banked.
+  `fail_count(m)`, `pass_count(m)`, `metric_rate(m, 'name')`, `metric_mean(m, 'name')`,
+  `metric_count(m, 'name')`, `overall_metric_rate('name')`, comparisons, and `and`/`or`/`not`.
+- **Curating existing tasks:** pass repeatable `--from-tasks DIR` instead of `-e` (and omit
+  `-a` unless `--harden-rounds > 0`) to gate, evaluate, triage, and deduplicate existing tasks
+  without modifying source directories.
+- **Multiple writers (`--author`):** pass repeatable `--author [ALIAS=]agent[:model][?k=v&...][*N]`
+  on `generate`, `benchmark`, or `factory` (mutually exclusive with `-a/-m`) to share surveyed
+  jobs fairly across writers. `*N` caps concurrent runs for that writer; each task is hardened
+  by its own writer and reported per writer in `benchmark.json`, `results.md`, `bank.json`, and
+  `touchstone inspect`.
+- **Concurrency, disk floor, and limits:** `--n-concurrent` defaults to `4` (lowered
+  automatically if local Docker cannot hold `4`, or pass `--n-concurrent auto` to size from
+  backend CPUs/RAM). Trials pause automatically below `5.0 GiB` free disk under `--jobs-dir`.
+  Repeat `--limit agent[:model]=N` to cap one account or model without stalling others.
+- **Compute and hardening options:** `--probe-first` delays heavy probes until after solver
+  filtering ([gate.md](gate.md#probe-order-with-probe-first)); `--short-circuit` stops target
+  rounds once the condition is decided; `--fast-kill-sec SEC` drops tasks passing 2/2 clean runs
+  under `SEC`s; `--harden-rounds N` (max `5`, requires `--triage-agent`) revises failing tasks
+  from transcripts and `triage.json`; `--profile NAME_OR_PATH` applies evaluation profiles
+  ([profiles.md](profiles.md)).
+- Any condition accepting `0/k` passes requires `--triage-agent` unless `--no-require-zero-audit`
+  is passed ([gate.md](gate.md#checks)).
 
-### Behavioral evaluations (`--profile realism`)
+### Scouting and hardening (`--scout`)
 
-Add `--profile realism` to `survey`, `generate`, `gate`, `benchmark`, or `factory` when testing
-behavior (such as cheating propensity or policy boundaries) where Harbor's test cues would alter
-agent behavior. Realism strips `/logs/verifier`, `/logs/artifacts`, `/tests`, task-derived
-Compose/container names, eval env vars, `agy-host` task headers, and eval-signaling wording in
-`instruction.md` while keeping separate-verifier grading intact. See
-[profiles.md](profiles.md) for every signal removed and residual Harbor limitations.
+Add repeatable `--scout ALIAS=agent:model` (requires `--triage-agent`) on `generate`,
+`benchmark`, or `factory` to run one quick attempt each by several models per round before full
+evaluation (in `touchstone init`, `harden_rounds = 5` and target scouts are recommended whenever
+a triage agent is available):
+
+```bash
+touchstone factory -e ./env --survey survey.json --bank ./bank \
+  -a claude-code -m <author-model> \
+  --scout s1=claude-code:<model-a> --scout s2=codex:<model-b> \
+  --target a=claude-code:<model-a> --target b=codex:<model-b> \
+  --when "fails(a, 3) and fails(b, 3)" \
+  --triage-agent claude-code --triage-model <triage-model> \
+  --harden-rounds 5 --n-concurrent 12
+```
+
+- Each round re-proves controls, the reference solution, and `alternate.sh`, runs one attempt
+  per scout, and triages all scout transcripts (void refusal, quota, or infra attempts rerun
+  without counting).
+- Unfair failures run surgical repair; when any scout passes, Touchstone studies how it was
+  solved and what separated passing from failing models, then makes one substantial fair change,
+  up to five rounds.
+- Stops early after two rounds without progress (no extra fair failure, solve time up under 50%,
+  build-and-test cycles under double, no new failure mode). Once no scout passes fairly, fresh
+  full target measurement runs. Scout runs use isolated ledger keys and stay in `scout_rounds`,
+  separate from reported pass rates and the keep rule.
 
 ## Reading drop reasons
 
-Every drop prints one reason and the Harbor job directory that showed it. Open that job's
-trial logs before changing anything.
+Every drop prints a reason and Harbor job path. Inspect trial logs before editing prompts or
+environments.
 
-| Reason starts with | What it means | What to do |
+| Reason starts with | Meaning | Action |
 |---|---|---|
-| `solution/solve.sh is missing` or `is empty` | The author did not finish. | Author the job again. |
-| `oracle exited N` or `oracle scored` below 1 | The reference solution does not pass its own test. | Usually a broken task. Read the verifier log; re-author. |
-| `nop scored` above 0 | Doing nothing passes. | The test checks too little. Re-author. |
-| `wrong attempt scored` above 0 | The tempting wrong answer (`wrong.sh`) passes. | The test is too loose. Re-author. |
-| `the test can be gamed` | The generic cheat passed. | The verifier trusts something the student controls. Re-author. |
-| `the test accepts a wrong solution: <mutants>` | A mutant passed. | Same: the test misses a fault it should catch. |
-| `only K of N mutants ran to the end` | Too few mutants proved anything. | Mutants crash or the author wrote too few. Re-author. |
-| `the test rejects a correct solution: alternate.sh` | A different correct approach fails. | The test is tied to one implementation. Re-author. |
-| `flaky: the reference solution scored 1 in K of N stress runs` | The verdict depends on luck. | Timing or ordering in the test or environment. Re-author, or fix the environment. |
-| `too easy: <solver> passed` | The solver beat the pass bar. | Expected for some tasks. Use harder jobs, not a weaker bar. |
-| `solver raised` or `solver graded only` | The solver did not run cleanly. | An infrastructure or credentials problem, not a verdict. Fix it and gate again. |
-| `0 of K solver passes requires certified triage` | Zero-pass tasks fail closed without trajectory triage. | Pass `--triage-agent` (and `--triage-model`) to audit the 0/k failures. |
-| `uncertified 0 of K` or `triage found ... BAD_FAILURE` | Triage found fake-hard failures (spec/grader defect, refusal, harness error, or crux not reached). | Read `triage.json`, fix the task/spec or drop it, then re-gate. |
-| `triage found ... BAD_SUCCESS` | Triage found a reward hack, verifier hole, or leaked fix. | Close the verifier hole, add it as a mutant, and re-gate. |
-| `lint [rule] file:line` | A Harbor built-in or pack lint rule found something. | Fix what the rule names, or the pack rule. |
+| `solution/solve.sh is missing` or `is empty` | Author did not finish. | Re-author the job. |
+| `oracle exited N` or `oracle scored` below 1 | Reference solution fails its own test. | Read verifier log; re-author. |
+| `nop scored` above 0 | Doing nothing passes. | Tighten tests; re-author. |
+| `wrong attempt scored` above 0 | `wrong.sh` passes. | Tighten tests; re-author. |
+| `the test can be gamed` | Generic cheat passed. | Stop trusting student-controlled state. |
+| `the test accepts a wrong solution:` | A mutant passed. | Test misses a real fault. |
+| `only K of N mutants ran to the end` | Too few valid mutants. | Fix crashing or missing mutants. |
+| `the test rejects a correct solution:` | `alternate.sh` failed. | Test is over-fitted to one solution. |
+| `flaky:` | Stress runs disagreed. | Fix timing or ordering nondeterminism. |
+| `too easy:` | Solver beat the pass bar. | Use harder jobs or `--harden-rounds`. |
+| `solver raised` or `solver graded only` | Infra or credential error. | Fix setup and re-gate (not a verdict). |
+| `0 of K` / `0/k ... requires certified triage` | Zero-pass task needs triage. | Pass `--triage-agent`. |
+| `uncertified 0` or `triage found ... BAD_FAILURE` | Fake-hard failure (spec, grader, refusal, or harness). | Read `triage.json`; fix or drop. |
+| `triage found ... BAD_SUCCESS` | Reward hack, verifier hole, or leak. | Close hole and add a mutant. |
+| `missing metric` | Referenced metric absent from a trial. | Emit key in `reward.json` or fix `--when`. |
+| `placeholder marker in` | Unresolved placeholder (`TODO`, `TBD`, `<conceptual_placeholder>`) in task files. | Replace placeholder text with real task content. |
+| `tests/test.sh is empty` or `never references reward` | Verifier writes no reward file. | Write `/logs/verifier/reward.txt` or `reward.json` from `tests/test.sh` or a helper. |
+| `lint [rule] file:line` | Built-in or pack lint failed. | Fix the reported file and line. |
 
-Errors that mention the backend, Docker, or credentials are not drops. The task directory
-stays and nothing is recorded as a verdict; fix the cause and rerun. If you interrupt a
-run, check `docker ps` for a container it left behind.
+Infrastructure and credential errors stop without deleting tasks or recording terminal verdicts.
 
-## When to stop
+## When to stop and rough timing
 
-- **Enough kept tasks.** You have the number you set out to make, and `inspect` shows
-  solve rates at or below the bar for the solver you care about.
-- **The yield has gone flat.** Two rounds in a row keep nothing, or drop for the same
-  reason. More runs will not help; change the input. Weak jobs point at the survey or the
-  pack's `survey.md`; loose tests point at `author.md`; flaky runs point at the
-  environment.
-- **Everything is too easy.** The environment has no hard work left at this solver's
-  level. Add depth to the environment before generating more.
+Stop once your goal is met, when two rounds drop everything for the same reason (fix the survey,
+environment, or pack instead of retrying), or when every job is too easy. Never loosen
+[`touchstone/policy.py`](../touchstone/policy.py) thresholds to raise yield.
 
-Do not lower thresholds to raise the yield. They are in
-[`touchstone/policy.py`](../touchstone/policy.py), each with its reason, and non-default
-values are recorded in every task.
+Rough timings (varying by image build speed and models):
 
-## How long it takes
-
-Rough figures; they depend on the environment's build time and the models.
-
-- Gate trial on the example task, no model calls: a few minutes on a laptop.
-- Survey: one agent run, usually 5 to 20 minutes.
-- Authoring: one agent run per task, usually 10 to 40 minutes each.
-- Gate without a solver: 10 to 30 container runs per task.
-- Solver filter: up to three solver runs per task. A task worth keeping often takes the
-  solver 25 minutes or more per run, so budget hours for a batch.
-- Ephemeral cloud VMs add boot time to every run. On EC2 the same gate trial took 40 minutes
-  where local Docker took under 5. See [backends.md](backends.md) for the long-lived host
-  option.
+- Smoke gate on `examples/count-the-lines` (`--no-solver --stress 0`): a few minutes.
+- Survey: 5–20 min; authoring: 10–40 min per task; model-free gate: 10–30 runs.
+- Solver evaluation: up to `k` runs per target (hard tasks often take 25+ min each).

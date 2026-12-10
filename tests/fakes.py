@@ -49,6 +49,7 @@ def _trial(
     trial_dir: Path | None = None,
     duration_sec: float | None = None,
     timing_field: str = "agent_execution",
+    rewards: dict[str, object] | None = None,
 ):
     path = Path(task)
     trial_name = f"{path.name}__{agent}"
@@ -61,12 +62,16 @@ def _trial(
         else:
             timing["started_at"] = t0
             timing["finished_at"] = t1
+    if rewards is not None:
+        verifier_result = NS(rewards=dict(rewards))
+    else:
+        verifier_result = None if reward is None else NS(rewards={"reward": reward})
     return NS(
         task_name=task_name or path.name,
         trial_name=trial_name,
         trial_uri=(trial_dir or Path("/nonexistent-trials") / trial_name).as_uri(),
         config=NS(task=NS(path=path), agent=NS(name=agent)),
-        verifier_result=None if reward is None else NS(rewards={"reward": reward}),
+        verifier_result=verifier_result,
         exception_info=(
             None if error is None else NS(exception_type="RuntimeError", exception_message=error)
         ),

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from harbor.models.trial.config import AgentConfig
 
@@ -33,6 +33,8 @@ from .probes import CHEAT
 from .record import Scorecard
 from .solver import _max_solver_passes
 
+GatePhase = Literal["all", "fast", "heavy"]
+
 
 @dataclass(frozen=True)
 class GateOptions:
@@ -50,10 +52,13 @@ class GateOptions:
     max_pass_rate: float = MAX_PASS_RATE
     fast_kill_sec: float | None = FAST_KILL_SEC
     probe_first: bool = False
+    phase: GatePhase = "all"
+    include_alternate: bool = False
     keep_on_drop: bool = False
     profile: str = DEFAULT_PROFILE
     triage: AgentConfig | None = None
     require_zero_audit: bool = True
+    trial_refs_out: dict[Path, list[dict[str, Any]]] | None = None
 
 
 class GateHook:
@@ -242,6 +247,7 @@ class LedgerGateHook(GateHook):
             model=self._cfg.solver.model_name,
             max_pass_rate=self._cfg.max_pass_rate, fast_kill_sec=self._cfg.fast_kill_sec,
             profile=self._cfg.profile,
+            kwargs=self._cfg.solver.kwargs or None,
         )
         return self._try_claim(
             "solver", s_key, retry_failed=True,

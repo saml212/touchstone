@@ -10,7 +10,7 @@ from harbor.job import Job
 from harbor.models.job.config import JobConfig
 
 from touchstone.author import ALTERNATE, REQUIRED, TEMPLATE, author, collect
-from touchstone.harness import SCIGRADE
+from touchstone.harness import SCIGRADE, UNPRIV
 from touchstone.policy import MIN_MUTANTS
 from touchstone.survey import SURVEY
 
@@ -55,9 +55,11 @@ class TestAuthor:
         assert [m["target"] for m in config.environment.mounts] == [
             "/privileged/environment",
             "/privileged/helpers/scigrade.py",
+            "/privileged/helpers/unpriv.sh",
             "/privileged/material",
         ]
         assert config.environment.mounts[1]["source"] == str(SCIGRADE.resolve())
+        assert config.environment.mounts[2]["source"] == str(UNPRIV.resolve())
         assert all(m["read_only"] for m in config.environment.mounts)
         assert produced == [produced_root / "refund-twice"]
         said = capsys.readouterr().out
@@ -74,6 +76,7 @@ class TestAuthor:
             ALTERNATE,
             "expert_time_estimate_hours",
             "/privileged/helpers/scigrade.py",
+            "/privileged/helpers/unpriv.sh",
         ):
             assert asked in brief
         assert "observed convergence order" in (SURVEY / "instruction.md").read_text()
@@ -127,6 +130,18 @@ class TestAuthor:
             "samples shipped to the student must never mirror hidden grader topologies",
             "declare every hidden input family",
             "neutral defensive framing for security tasks",
+            "single-threaded deterministic execution",
+            "multithreaded runs whose scheduling jitter",
+            "verify seed invariance across multiple deterministic seeds",
+            "seed_sweep_pass_rate()",
+            "all-continue multi-family reporting",
+            "CheckCollector",
+            "verifier-vs-student tool parity",
+            "divergent verifier-proxy options",
+            "live-duration resource headroom",
+            "container resource exhaustion",
+            "sh /tests/unpriv.sh",
+            "rewardkit.Worker",
         ):
             assert rule in brief
         assert "Design for experiment and investigation" not in brief
@@ -303,3 +318,80 @@ class TestAuthorDiagnostics:
             await author(
                 _env(tmp_path), "x", None, None, [""], "docker", None, True, min_mutants=-1
             )
+
+    @pytest.mark.asyncio
+    async def test_author_propagates_override_timeout_sec_and_preserves_default(self, tmp_path):
+        env = _env(tmp_path)
+        create_default, _ = _job(tmp_path / "d", [])
+        with patch.object(Job, "create", create_default):
+            await author(env, "claude-code", "m", None, [""], "docker", tmp_path / "j1", True)
+        assert create_default.call_args.args[0].agents[0].override_timeout_sec is None
+
+        create_override, _ = _job(tmp_path / "o", [])
+        with patch.object(Job, "create", create_override):
+            await author(
+                env,
+                "claude-code",
+                "m",
+                None,
+                [""],
+                "docker",
+                tmp_path / "j2",
+                True,
+                timeout_sec=7200,
+            )
+        assert create_override.call_args.args[0].agents[0].override_timeout_sec == 7200.0
+
+        for bad in (0, -60, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="positive finite"):
+                await author(
+                    env,
+                    "claude-code",
+                    "m",
+                    None,
+                    [""],
+                    "docker",
+                    tmp_path / "j3",
+                    True,
+                    timeout_sec=bad,
+                )
+
+    @pytest.mark.asyncio
+    async def test_author_and_survey_propagate_agent_kwargs(self, tmp_path):
+        from touchstone.survey import survey
+
+        env = _env(tmp_path)
+        create_a, _ = _job(tmp_path / "a", [])
+        with patch.object(Job, "create", create_a):
+            await author(
+                env,
+                "codex",
+                "openai/gpt-5",
+                None,
+                [""],
+                "docker",
+                tmp_path / "ja",
+                True,
+                agent_kwargs={"reasoning_effort": "xhigh"},
+            )
+        assert create_a.call_args.args[0].agents[0].kwargs == {"reasoning_effort": "xhigh"}
+
+        trial = _trial("shop-1", "codex", 1.0)
+        create_s, job_s = _job(tmp_path / "s", [trial])
+        out = job_s.job_dir / trial.trial_name / "artifacts" / "out"
+        out.mkdir(parents=True, exist_ok=True)
+        from fakes import _survey_json
+
+        (out / "survey.json").write_text(_survey_json(shape="code"))
+        with patch.object(Job, "create", create_s):
+            await survey(
+                env,
+                "codex",
+                "openai/gpt-5",
+                None,
+                "docker",
+                tmp_path / "js",
+                True,
+                agent_kwargs={"reasoning_effort": "high"},
+            )
+        assert create_s.call_args.args[0].agents[0].kwargs == {"reasoning_effort": "high"}

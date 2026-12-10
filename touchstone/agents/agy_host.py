@@ -17,9 +17,11 @@ from typing import Any
 
 from harbor.agents.base import BaseAgent
 from harbor.agents.installed.base import NonZeroAgentExitCodeError
+from harbor.agents.options import AgentOptions
 from harbor.environments.base import BaseEnvironment
 from harbor.environments.docker.docker import _sanitize_docker_compose_project_name
 from harbor.models.agent.context import AgentContext
+from pydantic import Field
 
 from ..harness import TEMP_TASK_PREFIXES
 
@@ -208,8 +210,25 @@ async def _resolve_main_container(environment: Any) -> str:
     return ids[0]
 
 
+class AgyHostOptions(AgentOptions):
+    """User-facing options accepted by ``AgyHost``."""
+
+    timeout_sec: float | None = Field(
+        default=None,
+        gt=0,
+        description="Override agy --print-timeout in seconds.",
+    )
+    realism: bool = Field(
+        default=False,
+        description="Use neutral workplace prompt and scratch directory.",
+    )
+
+
 class AgyHost(BaseAgent):
     """Harbor agent that runs host `agy -p` targeting the trial's `main` container."""
+
+    options_model = AgyHostOptions
+    options: AgyHostOptions
 
     def __init__(
         self,
@@ -220,9 +239,13 @@ class AgyHost(BaseAgent):
         realism: bool = False,
         **kwargs: Any,
     ) -> None:
-        super().__init__(Path(logs_dir), model_name=model_name or DEFAULT_MODEL, **kwargs)
-        self._timeout_sec = timeout_sec
-        self._realism = bool(realism)
+        merged = dict(kwargs)
+        if timeout_sec is not None:
+            merged["timeout_sec"] = timeout_sec
+        merged["realism"] = realism
+        super().__init__(Path(logs_dir), model_name=model_name or DEFAULT_MODEL, **merged)
+        self._timeout_sec = self.options.timeout_sec
+        self._realism = self.options.realism
 
     @staticmethod
     def name() -> str:

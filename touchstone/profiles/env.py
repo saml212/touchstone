@@ -43,8 +43,7 @@ _CLOUD_HARBOR_DIRS: tuple[str, ...] = ("/tests", "/solution")
 _OPTION_KEYS = frozenset(
     {"inner_type", "inner_kwargs", "profile", "hostname", "hide_agent_logs", "auto_mounting"}
 )
-_COMPOSE_TYPES = frozenset({EnvironmentType.DOCKER, EnvironmentType.PODMAN})
-_COMPOSE_LIKE_TYPES = frozenset(
+_COMPOSE_TYPES = frozenset(
     {EnvironmentType.DOCKER, EnvironmentType.PODMAN, EnvironmentType.EC2}
 )
 
@@ -139,7 +138,7 @@ def _write_hostname_compose(hostname: str) -> tuple[tempfile.TemporaryDirectory[
 
 def _cleanup_targets(inner_type: EnvironmentType, *, hide_agent_logs: bool) -> list[str]:
     targets = list(HIDDEN_EVAL_PATHS)
-    if inner_type not in _COMPOSE_LIKE_TYPES:
+    if inner_type not in _COMPOSE_TYPES:
         targets.extend(_CLOUD_HARBOR_DIRS)
     if hide_agent_logs:
         targets.extend(("/logs/agent", "/logs"))

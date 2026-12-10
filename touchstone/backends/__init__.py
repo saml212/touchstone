@@ -31,6 +31,7 @@ __all__ = [
     "backend_name_for_env_type",
     "load_backend",
     "normalize_arch",
+    "resolve_backend_name",
     "run_subprocess",
 ]
 
@@ -43,6 +44,17 @@ def backend_name_for_env_type(env_type: Any) -> str | None:
     if not raw:
         return None
     return "local" if raw == "docker" else raw
+
+
+def resolve_backend_name(
+    backend: str | None, env_type: EnvironmentType | None
+) -> str | None:
+    """Resolve --backend / --env-type flags into a backend name override (or None)."""
+    if backend is not None and env_type is not None:
+        raise ValueError("Pass either --backend or --env-type, not both.")
+    if backend is not None:
+        return backend
+    return backend_name_for_env_type(env_type)
 
 
 def load_backend(

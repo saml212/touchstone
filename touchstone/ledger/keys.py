@@ -1,4 +1,4 @@
-"""Deterministic content-hash keys for survey, author, gate, solver, and eval records."""
+"""Deterministic content-hash keys for survey, author, harden, gate, solver, and eval records."""
 
 from __future__ import annotations
 
@@ -10,11 +10,14 @@ from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any
 
+from ..harness import UNPRIV
 from ..packs import BUILTIN_LINT_RULES
 from ..policy import FAST_KILL_SEC, MAX_PASS_RATE
+from ..profiles import ProfileRef, profile_manifest_fields
 
 SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv"})
 SKIP_FILES = frozenset({".DS_Store"})
+_GATE_OUTPUT_FILES = frozenset({"generation.json", "triage.json"})
 _GATE_METADATA_KEYS = ("verification", "solve_rates")
 
 
@@ -87,7 +90,7 @@ def task_content_hash(task_dir: Path) -> str:
         raise FileNotFoundError(f"Task directory not found: {resolved}")
     digest = hashlib.sha256()
     for rel_posix, path in _iter_tree_files(resolved):
-        if rel_posix == "generation.json":
+        if rel_posix in _GATE_OUTPUT_FILES:
             continue
         file_digest = (
             _normalized_task_toml_sha256(path) if rel_posix == "task.toml" else file_sha256(path)
@@ -129,9 +132,26 @@ def canonical_job_key(job: Mapping[str, Any]) -> tuple[str, ...]:
     return (str(job["name"]),)
 
 
-def _profile_extra(profile: str) -> dict[str, str]:
-    normalized = (profile or "default").strip().lower()
-    return {"profile": normalized} if normalized != "default" else {}
+def _profile_extra(profile: ProfileRef | None) -> dict[str, str]:
+    return profile_manifest_fields(profile)
+
+
+def _kwargs_extra(kwargs: Mapping[str, Any] | None) -> dict[str, Any]:
+    return {"kwargs": dict(kwargs)} if kwargs else {}
+
+
+def _writer_extra(
+    agent: str | None,
+    model: str | None,
+    kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    if not agent and not model and not kwargs:
+        return {}
+    return {
+        "writer_agent": agent or "",
+        "writer_model": model or "",
+        **_kwargs_extra(kwargs),
+    }
 
 
 def survey_key(
@@ -140,7 +160,7 @@ def survey_key(
     survey_template: Path,
     material: Path | None = None,
     pack: Path | None = None,
-    profile: str = "default",
+    profile: ProfileRef = "default",
 ) -> str:
     """Content key for a stage-1 survey record."""
     return _hash_obj(
@@ -162,12 +182,16 @@ def author_key(
     *,
     author_template: Path,
     scigrade: Path,
+    unpriv: Path = UNPRIV,
     addendum: str = "",
     env_dir: Path | None = None,
     material: Path | None = None,
     pack: Path | None = None,
     occurrence: int = 0,
-    profile: str = "default",
+    profile: ProfileRef = "default",
+    agent: str | None = None,
+    model: str | None = None,
+    kwargs: Mapping[str, Any] | None = None,
 ) -> str:
     """Content key for a stage-2 author record."""
     if occurrence < 0:
@@ -186,9 +210,79 @@ def author_key(
             "addendum_hash": hashlib.sha256(addendum.encode("utf-8")).hexdigest(),
             "author_template_hash": tree_hash(author_template),
             "scigrade_hash": file_sha256(scigrade),
+            "unpriv_hash": file_sha256(unpriv),
             "pack_author_overlay_hash": _opt_file(pack_dir / "author.md") if pack_dir else "",
             "pack_tools_hash": _opt_tree(pack_dir / "tools") if pack_dir else "",
             **_profile_extra(profile),
+            **_writer_extra(agent, model, kwargs),
+        }
+    )
+
+
+_EPHEMERAL_TRIAGE_KEYS = frozenset({"task_dir", "triage_job"})
+
+
+def _triage_report_hash(triage_report: Mapping[str, Any] | Path) -> str:
+    if isinstance(triage_report, Path):
+        parsed = json.loads(triage_report.read_text(encoding="utf-8"))
+        if not isinstance(parsed, Mapping):
+            raise ValueError(f"triage report must be a JSON object: {triage_report}")
+        data: Mapping[str, Any] = parsed
+    elif isinstance(triage_report, Mapping):
+        data = triage_report
+    else:
+        raise TypeError(
+            f"triage_report must be a mapping or Path, got {type(triage_report).__name__}"
+        )
+    stable = {k: v for k, v in data.items() if k not in _EPHEMERAL_TRIAGE_KEYS}
+    return "sha256:" + hashlib.sha256(_canonical_json(stable)).hexdigest()
+
+
+def harden_key(
+    prior_task: Path,
+    triage_report: Mapping[str, Any] | Path,
+    *,
+    harden_template: Path,
+    round_num: int = 1,
+    mode: str = "fix",
+    addendum: str = "",
+    scigrade: Path | None = None,
+    unpriv: Path | None = UNPRIV,
+    env_dir: Path | None = None,
+    material: Path | None = None,
+    pack: Path | None = None,
+    profile: ProfileRef = "default",
+    agent: str | None = None,
+    model: str | None = None,
+    kwargs: Mapping[str, Any] | None = None,
+) -> str:
+    """Content key for a harden/repair stage record."""
+    if round_num < 1:
+        raise ValueError(f"harden_key round_num must be >= 1, got {round_num}")
+    pack_dir = Path(pack) if pack is not None else None
+    extra = (
+        {"addendum_hash": hashlib.sha256(addendum.encode("utf-8")).hexdigest()}
+        if addendum
+        else {}
+    )
+    return _hash_obj(
+        {
+            "v": 1,
+            "kind": "harden",
+            "prior_task_hash": task_content_hash(prior_task),
+            "triage_hash": _triage_report_hash(triage_report),
+            "harden_template_hash": tree_hash(harden_template),
+            "mode": mode,
+            "round": round_num,
+            "env_hash": tree_hash(env_dir),
+            "material_hash": tree_hash(material),
+            "scigrade_hash": file_sha256(scigrade) if scigrade is not None else "",
+            "unpriv_hash": file_sha256(unpriv) if unpriv is not None else "",
+            "pack_author_overlay_hash": _opt_file(pack_dir / "author.md") if pack_dir else "",
+            "pack_tools_hash": _opt_tree(pack_dir / "tools") if pack_dir else "",
+            **_profile_extra(profile),
+            **_writer_extra(agent, model, kwargs),
+            **extra,
         }
     )
 
@@ -200,7 +294,7 @@ def gate_key(
     cheat: Path,
     pack: Path | None = None,
     thresholds: Mapping[str, Any] | None = None,
-    profile: str = "default",
+    profile: ProfileRef = "default",
 ) -> str:
     """Content key for a model-free gate record."""
     return _hash_obj(
@@ -226,7 +320,8 @@ def solver_key(
     model: str | None = None,
     max_pass_rate: float = MAX_PASS_RATE,
     fast_kill_sec: float | None = FAST_KILL_SEC,
-    profile: str = "default",
+    profile: ProfileRef = "default",
+    kwargs: Mapping[str, Any] | None = None,
 ) -> str:
     """Content key for a solver-filter record."""
     return _hash_obj(
@@ -240,6 +335,7 @@ def solver_key(
             "max_pass_rate": float(max_pass_rate),
             "fast_kill_sec": float(fast_kill_sec) if fast_kill_sec else 0.0,
             **_profile_extra(profile),
+            **_kwargs_extra(kwargs),
         }
     )
 
@@ -250,7 +346,8 @@ def eval_key(
     arch: str,
     agent: str,
     model: str | None = None,
-    profile: str = "default",
+    profile: ProfileRef = "default",
+    kwargs: Mapping[str, Any] | None = None,
 ) -> str:
     """Content key for a benchmark/factory target model evaluation record."""
     return _hash_obj(
@@ -262,5 +359,30 @@ def eval_key(
             "agent": agent,
             "model": model or "",
             **_profile_extra(profile),
+            **_kwargs_extra(kwargs),
+        }
+    )
+
+
+def scout_key(
+    task_dir: Path,
+    *,
+    arch: str,
+    agent: str,
+    model: str | None = None,
+    profile: ProfileRef = "default",
+    kwargs: Mapping[str, Any] | None = None,
+) -> str:
+    """Content key for a single-attempt scout run (isolated from eval/solver keys)."""
+    return _hash_obj(
+        {
+            "v": 1,
+            "kind": "scout",
+            "task_hash": task_content_hash(task_dir),
+            "arch": arch,
+            "agent": agent,
+            "model": model or "",
+            **_profile_extra(profile),
+            **_kwargs_extra(kwargs),
         }
     )
