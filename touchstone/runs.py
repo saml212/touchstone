@@ -29,6 +29,7 @@ from harbor.models.job.result import JobResult
 
 from .backends import Backend, CommandRunner, HarborBackend, LocalBackend, run_subprocess
 from .backends.base import env_with_docker_host
+from .cleanup import remove_trial_leftovers, trial_project_prefixes
 from .gate.record import read_manifest
 from .ledger import LedgerStore, open_ledger
 from .modes.engine import EngineOptions, EngineSummary, run_engine
@@ -53,6 +54,7 @@ RUN_CONTAINER_LABEL = "touchstone.run"
 RUN_ID_ENV = "TOUCHSTONE_RUN_ID"
 
 DEFAULT_STALL_SEC = 1800.0
+_JOB_OUTPUT_GLOBS = ("*.log", "*/*.log", "*/agent/*", "*/agent/*/*")
 STATUS_MAX_BYTES = 2048
 _REASON_LIMIT = 64
 _TOP_REASONS = 5
@@ -362,7 +364,8 @@ class _ObservingBackend:
         round_num = _infer_round(config, stage)
         job_id = config.job_name or uuid.uuid4().hex[:8]
         prepared = _with_run_label(config, self._compose_path)
-        self._tracker.job_started(job_id, stage, round_num)
+        job_dir = prepared.jobs_dir / config.job_name if config.job_name else None
+        self._tracker.job_started(job_id, stage, round_num, job_dir)
         try:
             return await self._run_with_rate_limit_wait(prepared, job_id)
         finally:
@@ -573,12 +576,15 @@ class ProgressTracker:
             bucket["passes"] += passes
             bucket["runs"] += runs
 
-    def job_started(self, job_id: str, stage: str, round_num: int) -> None:
+    def job_started(
+        self, job_id: str, stage: str, round_num: int, job_dir: Path | None = None
+    ) -> None:
         now = time.time()
         self._active_jobs[job_id] = {
             "id": job_id,
             "stage": stage,
             "round": round_num,
+            "job_dir": str(job_dir.absolute()) if job_dir is not None else None,
             "started_at": now,
             "updated_at": now,
         }
@@ -870,13 +876,28 @@ def _summarize_in_progress(active_jobs: Sequence[Any]) -> dict[str, int]:
     return dict(sorted(counts.items()))
 
 
+def _last_output_at(job_dir: Any) -> float:
+    """Return when a job last wrote a log or agent transcript on this machine (0 if never)."""
+    if not isinstance(job_dir, str) or not job_dir:
+        return 0.0
+    root = Path(job_dir)
+    latest = 0.0
+    for pattern in _JOB_OUTPUT_GLOBS:
+        for path in root.glob(pattern):
+            with contextlib.suppress(OSError):
+                latest = max(latest, path.lstat().st_mtime)
+    return latest
+
+
 def _stalled_entry(job: Any, *, now: float, stall_after_sec: float) -> dict[str, Any] | None:
     if not isinstance(job, Mapping):
         return None
     updated = job.get("updated_at") or job.get("started_at")
     if isinstance(updated, bool) or not isinstance(updated, (int, float)):
         return None
-    idle = int(max(0.0, now - float(updated)))
+    if now - float(updated) < stall_after_sec:
+        return None
+    idle = int(max(0.0, now - max(float(updated), _last_output_at(job.get("job_dir")))))
     if idle < stall_after_sec:
         return None
     return {
@@ -911,7 +932,10 @@ def _next_for_running(
         return f"Free disk space on the backend; watch with: touchstone wait {out_label} --json"
     if stalled:
         log = _display_path(run_dir / LOG_FILE)
-        return f"Job stalled; check {log} or stop and resume: touchstone stop {out_label}"
+        return (
+            f"A job has been quiet for a while; long jobs end at their own time limit. Check {log} "
+            f"or keep waiting: touchstone wait {out_label} --timeout 300 --json"
+        )
     return f"touchstone wait {out_label} --timeout 300 --json"
 
 
@@ -1393,6 +1417,15 @@ def _update_run_meta(
     _write_json_atomic(meta_path, updated)
 
 
+def _clean_up_after_crash(
+    run_id: str, meta_map: Mapping[str, Any], prog_map: Mapping[str, Any]
+) -> None:
+    """Remove what a worker left in Docker if it died while still marked running."""
+    if prog_map.get("state") == "running":
+        with contextlib.suppress(RuntimeError, OSError, subprocess.SubprocessError):
+            _maybe_reap_containers(run_id, meta_map, prog_map, None)
+
+
 def start_detached(
     run_file: Path | str,
     *,
@@ -1416,6 +1449,7 @@ def start_detached(
         resumed = bool(meta or progress or discover_dataset_tasks(out_dir))
         run_id = _first_str(meta_map, prog_map, "run_id") or new_run_id()
         resumes = _int_val(meta_map, "resumes") + (1 if resumed else 0)
+        _clean_up_after_crash(run_id, meta_map, prog_map)
         pid = _spawn_detached_worker(run_file_path, run_dir, run_id, resumed=resumed, env=env)
         _update_run_meta(
             run_dir,
@@ -1646,7 +1680,8 @@ def _meaningful_fingerprint(status: Mapping[str, Any]) -> str:
         "in_progress": status.get("in_progress"),
         "models": status.get("models"),
         "waiting": status.get("waiting"),
-        "stalled": status.get("stalled"),
+        # Leave out idle_sec: it grows every second and would end every wait at once.
+        "stalled": [(job["stage"], job["round"]) for job in status.get("stalled") or ()],
         "stopped_reason": status.get("stopped_reason"),
         "kept_tasks": status.get("kept_tasks"),
     }
@@ -1804,17 +1839,24 @@ def _stop_target_ids(
 
 
 def _maybe_reap_containers(
-    run_id: str, meta_map: Mapping[str, Any], runner: CommandRunner | None
+    run_id: str,
+    meta_map: Mapping[str, Any],
+    prog_map: Mapping[str, Any],
+    runner: CommandRunner | None,
 ) -> list[str]:
     runtime = _str_val(meta_map, "container_runtime")
     if runtime not in ("docker", "podman") and runner is None:
         return []
-    return _reap_run_containers(
-        run_id,
-        runtime=runtime or "docker",
-        docker_host=_str_val(meta_map, "docker_host") or None,
-        runner=runner or run_subprocess,
+    runtime, run = runtime or "docker", runner or run_subprocess
+    docker_host = _str_val(meta_map, "docker_host") or None
+    labelled = _reap_run_containers(run_id, runtime=runtime, docker_host=docker_host, runner=run)
+    # The run label only reaches the agent's container, so find graders by trial name.
+    jobs = _active_jobs_for(prog_map, "running")
+    prefixes = trial_project_prefixes(
+        job.get("job_dir") for job in jobs if isinstance(job, Mapping)
     )
+    env = env_with_docker_host(docker_host)
+    return labelled + remove_trial_leftovers(prefixes, runtime=runtime, env=env, runner=run)
 
 
 def _has_active_worker(
@@ -1839,7 +1881,7 @@ def _stop_locked(
     was_running = _has_active_worker(resolved_dir, prog_map, pid, pgid)
     if was_running:
         _terminate_run_processes(resolved_dir, pid, pgid, grace_sec)
-    containers_removed = _maybe_reap_containers(run_id, meta_map, runner)
+    containers_removed = _maybe_reap_containers(run_id, meta_map, prog_map, runner)
     if was_running or prog_map.get("state") == "running":
         _mark_stopped(resolved_dir, meta_map)
     return was_running, containers_removed

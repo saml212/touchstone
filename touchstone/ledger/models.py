@@ -49,6 +49,20 @@ def make_owner() -> str:
     return f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 
 
+def is_owner_gone(owner: str) -> bool:
+    """Return True if ``owner`` was a worker on this machine whose process has exited."""
+    host, _, pid = owner.rpartition(":")[0].rpartition(":")
+    if host != socket.gethostname() or not pid.isdigit():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return False
+
+
 @dataclass(frozen=True)
 class LedgerRecord:
     """One pipeline work item recorded in the task ledger."""
@@ -140,7 +154,9 @@ def inspect_existing(
 ) -> ClaimResult | None:
     if existing.status == "done" and (satisfies is None or satisfies(existing)):
         return ClaimResult("already_done", existing, etag=etag)
-    if existing.status == "claimed" and is_lease_active(existing.lease_until, now_dt):
+    # A stopped or crashed run leaves its claims behind; resuming must not wait out the lease.
+    held = is_lease_active(existing.lease_until, now_dt) and not is_owner_gone(existing.owner)
+    if existing.status == "claimed" and held:
         return ClaimResult("busy", existing, etag=etag)
     if existing.status == "failed" and not retry_failed:
         return ClaimResult("already_done", existing, etag=etag)

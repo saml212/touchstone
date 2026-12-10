@@ -197,8 +197,46 @@ class TestStatusFixtures:
         assert status["models"]["b"] == {"passes": 2, "runs": 9, "rate": 0.222}
         assert status["waiting"] == {"slot": 2, "rate_limit": 1}
         assert status["stalled"] == [{"stage": "author", "round": 0, "idle_sec": 2400}]
-        assert "stalled" in status["next"].lower()
+        assert "quiet" in status["next"]
+        assert "touchstone wait" in status["next"]
+        assert "touchstone stop" not in status["next"]
         assert "exit_code" not in status
+
+    def test_job_still_writing_its_transcript_is_not_stalled(self, tmp_path: Path) -> None:
+        run_dir = tmp_path / "bench" / RUN_DIR_NAME
+        transcript = tmp_path / "jobs" / "j1" / "trial__a" / "agent" / "agy.txt"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text("working", encoding="utf-8")
+        now = 1_700_000_000.0
+        job = {
+            "id": "j1",
+            "stage": "harden",
+            "round": 1,
+            "job_dir": str(tmp_path / "jobs" / "j1"),
+            "started_at": now - 4000,
+            "updated_at": now - 4000,
+        }
+        _write_progress(
+            run_dir,
+            {"run_id": "r", "state": "running", "pid": os.getpid(), "active_jobs": [job]},
+        )
+
+        os.utime(transcript, (now - 60, now - 60))
+        assert read_status(run_dir, stall_after_sec=1800, now=now)["stalled"] == []
+
+        os.utime(transcript, (now - 2000, now - 2000))
+        stalled = read_status(run_dir, stall_after_sec=1800, now=now)["stalled"]
+        assert stalled == [{"stage": "harden", "round": 1, "idle_sec": 2000}]
+
+    def test_wait_keeps_waiting_while_a_job_stays_stalled(self, tmp_path: Path) -> None:
+        run_dir = tmp_path / "bench" / RUN_DIR_NAME
+        job = {"id": "j1", "stage": "author", "round": 0, "updated_at": time.time() - 4000}
+        _write_progress(
+            run_dir,
+            {"run_id": "r", "state": "running", "pid": os.getpid(), "active_jobs": [job]},
+        )
+        status = wait_for_change(run_dir, timeout=2.2, poll_interval=0.05)
+        assert status["stalled"] and status["timed_out"] is True
 
     @pytest.mark.parametrize(
         "state, stopped_reason, expected_exit, next_substr",
